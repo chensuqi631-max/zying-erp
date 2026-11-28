@@ -925,20 +925,41 @@ const SEARCH_UI = 'https://branddb.wipo.int/en/similarname';
 
 async function searchWipoBrand(term, opts = {}) {
   const limit = Math.max(1, Math.min(100, Number(opts.limit) || 30));
-  // ★ 不按 office 过滤(接口的 office 只能单值), 拉多一些再按「目标市场保护范围」筛:
-  //   上英国站时 GB 记录可能排在几十条之后, 只取 30 条会漏。上限 100 是接口允许的最大页。
   const rows = Math.max(50, Math.min(100, limit * 3));
-  /* ★ 2026-11-03 用户要求：WIPO 必须按「精确」查。API 的 strategy 取 Exact（比 Simple 更严），
-     *   再用 isExactBrand 做结果层过滤 —— 因为 Exact 仍会带出 "APPLE APPLE APPLE" 这类重复词变形。 */
-    const strategy = opts.strategy === 'Fuzzy' ? 'Fuzzy' : (opts.strategy === 'Simple' ? 'Simple' : 'Exact');
-    const wantExact = opts.exact !== false;
-  const key = 'wipo-brand|' + normTerm(term) + '|' + rows + '|' + strategy;
+  const strategy = opts.strategy === 'Fuzzy' ? 'Fuzzy' : (opts.strategy === 'Simple' ? 'Simple' : 'Exact');
+  const wantExact = opts.exact !== false;
+  const offices = Array.isArray(opts.offices) ? opts.offices.map((x) => String(x || '').toUpperCase()).filter(Boolean) : [];
+  const primaryOffice = offices.length ? offices[0] : '';
+  const key = 'wipo-brand|' + normTerm(term) + '|' + rows + '|' + strategy + '|' + (offices.join(',') || '*');
   const hit = cacheGet(key);
   if (hit) return { ...hit, cached: true };
 
-  const r = await enqueue('api.branddb.wipo.int', () => withRetry(() => wipoBrand.searchBrand(term, { rows, strategy })));
-    let items = (r.docs || []).map(mapWipoRow);
-    if (wantExact) items = items.filter((it) => isExactBrand(it.title, term));   // ★ 精确：只留同一词集合
+  // ★ 2026-11-25 按目标市场主局别优先检索（解决 US/GB 热门品牌前 50 条被他国记录挤掉导致的漏报）
+  const docs = [];
+  const seenKey = new Set();
+  let numFound = 0;
+  const addDocs = (arr) => {
+    for (const d of (arr || [])) {
+      const k = String((d && (d.id || d.registrationNumber || d.applicationNumber)) || '') + '|' + String((d && d.office) || '');
+      if (k !== '|' && seenKey.has(k)) continue;
+      if (k !== '|') seenKey.add(k);
+      docs.push(d);
+    }
+  };
+  if (primaryOffice && primaryOffice !== 'WO') {
+    const rNat = await enqueue('api.branddb.wipo.int', () => withRetry(() => wipoBrand.searchBrand(term, { rows: 50, strategy, office: primaryOffice }))).catch(() => null);
+    if (rNat) {
+      addDocs(rNat.docs);
+      numFound = Math.max(numFound, Number(rNat.numFound) || 0);
+    }
+  }
+  if (docs.length < limit || offices.includes('EM') || offices.includes('WO') || !primaryOffice) {
+    const rAll = await enqueue('api.branddb.wipo.int', () => withRetry(() => wipoBrand.searchBrand(term, { rows, strategy })));
+    addDocs(rAll.docs);
+    numFound = Math.max(numFound, Number(rAll.numFound) || 0);
+  }
+  let items = docs.map(mapWipoRow);
+  if (wantExact) items = items.filter((it) => isExactBrand(it.title, term));   // ★ 精确：只留同一词集合
 
   if (Array.isArray(opts.nice) && opts.nice.length) {
     const want = new Set(opts.nice.map(Number));
@@ -949,7 +970,7 @@ async function searchWipoBrand(term, opts = {}) {
    *   把两者都带出来，界面/日志才分得清"库里共多少" vs "本次取样里精确多少"。 */
   const out = {
     source: 'wipo-brand', sourceName: 'WIPO 全球品牌库',
-    total: r.numFound || items.length, numFound: r.numFound || items.length,
+    total: numFound || items.length, numFound: numFound || items.length,
     exactMode: wantExact, exactSampled: items.length,
     items, cached: false,
   };
@@ -988,6 +1009,13 @@ const PROVIDERS = {
     note: '★ 英国/澳洲/国际注册(WO) 唯一可用的商标源；Altcha PoW 握手 + AES 解密已在本地实现，每 2s 一次、约 10 次重建会话。',
     run: searchWipoBrand,
   },
+  uspto: {
+    id: 'uspto', name: 'USPTO 美国专利商标局', short: '美国商标', scope: '美国',
+    kind: 'trademark', method: 'api', ready: true,
+    home: 'https://tmsearch.uspto.gov/',
+    note: '★ 美国官方直连源：免 Key 免验证码 JSON 检索（alive/registered/尼斯分类）。',
+    run: searchUspto,
+  },
   'ipa-au': {
     id: 'ipa-au', name: 'IP Australia 澳大利亚知识产权局', short: '澳洲商标', scope: '澳大利亚',
     kind: 'trademark', method: 'html', ready: true,
@@ -1015,7 +1043,7 @@ const PROVIDERS = {
  * search() 会按目标站点自动裁剪(上英国站会自动跳过欧盟局, 上德国站会自动跳过美国局)。
  * ★ 2026-10-19: tmview 不再列为默认 —— 本机 tmdn.org 网络不可达(fetch failed), 放进默认会让
  *   每次查重白等 34s; 且它失败时旧逻辑会误报「无冲突」。WIPO 已能覆盖它的全球范围(含 GB/AU)。 */
-const DEFAULT_SOURCES = ['wipo-brand', 'euipo-tm', 'euipo-rcd', 'ipa-au', 'ukipo'];   // ★ 2026-11-03: 移除 uspto/cnipa, 加澳/英官方库
+const DEFAULT_SOURCES = ['wipo-brand', 'uspto', 'euipo-tm', 'euipo-rcd', 'ipa-au', 'ukipo'];   // ★ 2026-11-26 启用美国 USPTO 直连源
 
 function providerList() {
   return Object.values(PROVIDERS).map((p) => ({
@@ -1285,6 +1313,7 @@ function assess(hits, opt = {}) {
 const SOURCE_REGIONS = {
   tmview: null,            // null = 全球聚合, 永远要查
   'wipo-brand': null,      // 全球(含马德里指定国) → 永远要查
+  uspto: 'US',             // 美国站才查 USPTO
   'ipa-au': 'AU',        // ★ 2026-11-03 澳大利亚官方库（AU 站才查）
   ukipo: 'GB',           // ★ 2026-11-03 英国官方库（GB 站才查；目前 ready=false）
   'euipo-tm': 'EM',
@@ -1347,27 +1376,32 @@ async function search(term, opt = {}) {
 
   const limit = Math.max(1, Math.min(100, Number(opt.limit) || 30));
   let attachedFallback = null;      // ★ 2026-11-03 兜底记录（原选源 → 补查 wipo）
+  const _ipBreaker = global.__ipSourceBreaker || (global.__ipSourceBreaker = new Map());
   const runOne = async (id) => {
     const P = PROVIDERS[id];
     if (!P.ready || !P.run) return { id, ok: false, error: '该数据源未接入：' + (String(P.note || '').replace(/^⚠️?\s*/, '').slice(0, 120) || '需要浏览器自动化'), items: [], total: 0 };
+    const bUntil = _ipBreaker.get(id) || 0;
+    if (bUntil > Date.now()) {
+      return { id, ok: false, breakerOpen: true, error: '数据源网络不可达，已熔断跳过(10分钟后恢复)', items: [], total: 0, sourceName: P.name };
+    }
     try {
       const r = await P.run(q, {
         offices: wantOffices, nice: opt.nice, locarno: opt.locarno, limit,
         aliveOnly: opt.aliveOnly !== false, registeredOnly: !!opt.registeredOnly,
       });
+      _ipBreaker.delete(id);
       return { id, ok: true, ...r };
     } catch (e) {
-      return { id, ok: false, error: (e && e.message) || String(e), items: [], total: 0, sourceName: P.name };
+      const msg = (e && e.message) || String(e);
+      if (/fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|timeout|abort/i.test(msg)) {
+        _ipBreaker.set(id, Date.now() + 10 * 60 * 1000);
+      }
+      return { id, ok: false, error: msg, items: [], total: 0, sourceName: P.name };
     }
   };
   let settled = srcIds.length ? await Promise.all(srcIds.map(runOne)) : [];
-  /* ★ 2026-11-03 失败源自动重试一次（用户看到「❓ 无法判定」的真实原因）：
-   *   判定 unknown 的条件是"全部数据源失败"。实测只要 WIPO 会话抖动、或 UKIPO 会话刚过期，
-   *   一次瞬时失败就会把整条判成"无法判定"（明明数据源能查、商品也没冲突）。
-   *   这里对失败且 ready 的源串行重试一次（间隔 900ms），重试成功就采用新结果；
-   *   仍失败才在错误信息后标注「（已重试仍失败）」，让界面能区分"真的查不了"和"暂时没查成"。 */
   const __failedIdx = settled
-    .map((s0, i) => (s0 && !s0.ok && PROVIDERS[s0.id] && PROVIDERS[s0.id].ready && PROVIDERS[s0.id].run ? i : -1))
+    .map((s0, i) => (s0 && !s0.ok && !s0.breakerOpen && !(_ipBreaker.get(s0.id) > Date.now()) && PROVIDERS[s0.id] && PROVIDERS[s0.id].ready && PROVIDERS[s0.id].run ? i : -1))
     .filter((i) => i >= 0);
   const retried = [];
   if (__failedIdx.length) {

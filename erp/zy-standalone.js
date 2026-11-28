@@ -25,7 +25,7 @@ const os = require('os');
 const DATA = process.env.ZYING_DATA || path.join(os.homedir(), '.zying-erp', 'data');
 const WASM_FILE = path.join(__dirname, 'tools', 'zy-security.wasm');
 const TOKEN_FILE = path.join(DATA, 'zy-token.json');
-const AMZ = 'https://amazon.zying.net/api';
+const AMZ = process.env.ZYING_AMZ_API || 'https://erp.zying.net/api';
 const SELLER = 'https://seller.zying.net/api';
 const MELI = 'https://meli.zying.net/api';
 const ERP_API = 'https://erp.zying.net/api';
@@ -307,15 +307,17 @@ function buildSignedPath(baseUrl, p) {
 }
 
 async function call(baseUrl, p, data, method = 'POST', tokenOverride, timeoutMs) {
-  const st = readToken();
-  const token = tokenOverride || (st && st.token);
-  if (!token) { const e = new Error('还没有 token：请先 POST /api/zy/token {bootstrap:true} 或 {token:"..."}'); e.needToken = true; throw e; }
+  const allowNoToken = (tokenOverride === '');
+  const st = allowNoToken ? null : readToken();
+  const token = tokenOverride != null ? String(tokenOverride) : ((st && st.token) || '');
+  if (!token && !allowNoToken) { const e = new Error('还没有 token：请先 POST /api/zy/token {bootstrap:true} 或 {token:"..."}'); e.needToken = true; throw e; }
   const ts = String(Math.round(Date.now() / 1000));
   const body = data ? JSON.stringify(data) : '';
   const sig = signer().sign({ body, method: String(method).toUpperCase(), path: buildSignedPath(baseUrl, p), timestamp: ts, token });
-  const headers = { token, timestamp: ts, signature: sig, appclient: '3', version: 'v1.1',
+  const headers = { timestamp: ts, signature: sig, appclient: '3', version: 'v1.1',
     /* ★ 智赢服务端会校验插件版本（/authv2/Login 会直接拒绝低版本）*/ 
     ext_version: (process.env.ZYING_EXT_VERSION || '5.2.0'), 'Content-Type': 'application/json' };
+  if (token) headers.token = token;
   /* ★ 2026-11-14 必须带超时：实测接口被限流后会长时间不返回，无超时会把整轮采集挂死 */
   const ac = new AbortController();
   const tid = setTimeout(() => ac.abort(), Math.max(3000, Number(timeoutMs) || 30000));
@@ -367,15 +369,27 @@ async function quota() {
   return r.json && r.json.data !== undefined ? r.json.data : null;
 }
 
+/* ★ 2026-11-24 上游 zbig/MoreAboutAsin 熔断器：连续失败 2 次后熔断 60s，避免每次面板/列表都空等 3.5s 超时 */
+const _zbigBreaker = { fails: 0, openUntil: 0, lastErr: null };
+function _zbigIsOpen() { return Date.now() < _zbigBreaker.openUntil; }
+function _zbigRecord(ok, err) {
+  if (ok) { _zbigBreaker.fails = 0; _zbigBreaker.openUntil = 0; _zbigBreaker.lastErr = null; return; }
+  _zbigBreaker.fails++;
+  _zbigBreaker.lastErr = err || 'upstream-fail';
+  if (_zbigBreaker.fails >= 2) _zbigBreaker.openUntil = Date.now() + 60000;
+}
+
 /** 原始记录批量拉取（智赢原始结构，供 server 的 mergeZyApiRecord 直接合并）
  *  单批上限 20（实测 30 起 500）→ 内部分片 + 小间隔 */
 async function moreAboutAsinRaw(asins, site, opts) {
   const o = opts || {};
   const list = (asins || []).map((a) => String(a).toUpperCase()).filter((a) => /^[A-Z0-9]{10}$/.test(a));
+  if (!o.force && _zbigIsOpen()) return { data: {}, failedAsins: list, circuitOpen: true };
   const gap = o.gapMs == null ? 120 : Math.max(0, Number(o.gapMs));
   const data = {};
   const failedAsins = [];
   const retries = o.retries == null ? 2 : Math.max(0, Number(o.retries));
+  const stat = { v2ok: 0, v1: 0, v3: 0, fail: 0, fallbackBatches: 0 };
   for (let i = 0; i < list.length; i += 20) {
     const chunk = list.slice(i, i + 20);
     let ok = false;
@@ -387,28 +401,88 @@ async function moreAboutAsinRaw(asins, site, opts) {
         if (r.status === 200 && got > 0) {
           for (const [asin, rec] of Object.entries(d)) if (rec && typeof rec === 'object') data[asin] = rec;
           ok = true;
+          stat.v2ok += got;
+          _zbigRecord(true);
+        } else {
+          _zbigRecord(false, 'status=' + r.status);
         }
-      } catch (e) { /* 超时/网络错误 → 退避重试 */ }
-      if (!ok && attempt < retries) await new Promise((r2) => setTimeout(r2, 600 * (attempt + 1)));
+      } catch (e) { _zbigRecord(false, e && e.message); }
+      if (!ok && !_zbigIsOpen() && attempt < retries) await new Promise((r2) => setTimeout(r2, 600 * (attempt + 1)));
+      if (!ok && _zbigIsOpen()) break;
     }
-    if (!ok) for (const a of chunk) failedAsins.push(a);
+    /* ★ 2026-11-25: v2 当前服务端固定 500「获取超时」→ 自动降级
+     *   v1（插件真实路径；需 Brand/Categories/FirstCategory/BSR）
+     *   + v3（尺寸/重量/变体/五点，无需额外参数）
+     *   合并结果字段口径与 server.js mergeZyApiRecord 对齐。 */
+    if (!ok) {
+      stat.fallbackBatches++;
+      const meta = o.meta || {};
+      const v1params = [];
+      for (const a of chunk) {
+        const m = meta[a] || {};
+        if (!m.brand && !(m.categories && m.categories.length)) continue;
+        v1params.push({
+          Asin: a,
+          Brand: m.brand || undefined,
+          Categories: m.categories || undefined,
+          FirstCategory: m.firstCategory || undefined,
+          BSR: m.bsr == null ? undefined : String(m.bsr).replace(/,/g, ''),
+        });
+      }
+      let v1d = {};
+      if (v1params.length) {
+        try {
+          const r1 = await callAuto(AMZ, '/zbig/MoreAboutAsin/' + site, v1params, 'POST', null, o.timeoutMs || 20000);
+          v1d = (r1.json && r1.json.data) || {};
+        } catch (e) {}
+      }
+      let v3d = {};
+      try {
+        const r3 = await callAuto(AMZ, '/zbig/MoreAboutAsin/v3/' + site, chunk.map((a) => ({ Asin: a })), 'POST', null, o.timeoutMs || 20000);
+        v3d = (r3.json && r3.json.data) || {};
+      } catch (e) {}
+      for (const a of chunk) {
+        const m1 = v1d[a] || {};
+        const m3 = v3d[a] || {};
+        const rec = {};
+        if (Object.keys(m3).length) {
+          for (const k of ['Variations', 'Dimensions', 'DimensionsUnit', 'PackageDimensions', 'PackageDimensionsUnit', 'BulletPoint', 'ShipByAmazon', 'Weight', 'WeightUnit', 'PackageWeight', 'PackageWeightUnit']) {
+            if (m3[k] !== undefined) rec[k] = m3[k];
+          }
+          stat.v3++;
+        }
+        if (Object.keys(m1).length) {
+          if (m1.HasRecord !== undefined) rec.BrandHasRecord = m1.HasRecord === true;
+          if (m1.Sales !== undefined) rec.Sales = m1.Sales;
+          if (m1.BrandSources !== undefined) rec.BrandSources = m1.BrandSources;
+          if (m1.BrandSourceDetails !== undefined) rec.BrandSourceDetails = m1.BrandSourceDetails;
+          if (m1.SuggestMarket !== undefined) rec.SuggestMarket = m1.SuggestMarket;
+          rec._src = 'v1';
+          stat.v1++;
+        }
+        if (Object.keys(rec).length) data[a] = rec; else { failedAsins.push(a); stat.fail++; }
+      }
+      if (stat.v1 || stat.v3) _zbigRecord(true);
+    }
     if (i + 20 < list.length && gap) await new Promise((r2) => setTimeout(r2, gap));
   }
-  return { data, failedAsins };
+  return { data, failedAsins, stat };
 }
 
 /** 商品数据（无浏览器）：品牌/制造商/BSR/变体/尺寸/重量/上架日/卖点/报价/卖家/月销/品牌备案
  *  ★ 单批上限 20（实测 40 条整批返回 0/500）→ 内部自动分片 */
 async function moreAboutAsin(asins, site) {
+  if (_zbigIsOpen()) return {};
   const list = (asins || []).map((a) => String(a).toUpperCase());
   const out = {};
   for (let i = 0; i < list.length; i += 20) {
     const chunk = list.slice(i, i + 20);
     let d = {};
     try {
-      const r = await callAuto(AMZ, '/zbig/MoreAboutAsin/v2/' + site, chunk.map((a) => ({ asin: a })));
+      const r = await callAuto(AMZ, '/zbig/MoreAboutAsin/v2/' + site, chunk.map((a) => ({ asin: a })), 'POST', null, 3500);
       d = (r.json && r.json.data) || {};
-    } catch (e) { /* 单批失败跳过 */ }
+      _zbigRecord(r.status === 200 && Object.keys(d).length > 0, 'v2-' + r.status);
+    } catch (e) { _zbigRecord(false, e && e.message); }
     for (const [asin, rec] of Object.entries(d)) {
       const o = (rec.Offers || []).find((x) => x.IsBuyBoxWinner) || (rec.Offers || [])[0] || null;
       out[asin] = {
@@ -436,14 +510,16 @@ async function moreAboutAsin(asins, site) {
 
 /** 标题 + 主图（simple 接口，每批 ≤2） */
 async function titlesImages(asins, site) {
+  if (_zbigIsOpen()) return {};
   const out = {};
   for (let i = 0; i < asins.length; i += 3) {
     const chunk = asins.slice(i, i + 3);
     try {
-      const r = await callAuto(AMZ, '/zbig/MoreAboutAsin/simple/' + site, chunk);
+      const r = await callAuto(AMZ, '/zbig/MoreAboutAsin/simple/' + site, chunk, 'POST', null, 3500);
       const d = (r.json && r.json.data) || [];
+      _zbigRecord(r.status === 200 && d.length > 0, 'simple-' + r.status);
       for (const x of d) if (x && x.Asin) out[x.Asin] = { title: x.Title || null, image: x.Image || null };
-    } catch (e) { /* 单批失败不影响整体 */ }
+    } catch (e) { _zbigRecord(false, e && e.message); }
     if (i + 3 < asins.length) await new Promise((r) => setTimeout(r, 110));
   }
   return out;
@@ -562,7 +638,7 @@ async function loginV2(opts) {
       body.codeId = String(o.codeId);
     }
   }
-  const r = await call(SELLER, '/authv2/Login', body, 'POST');
+  const r = await call(SELLER, '/authv2/Login', body, 'POST', '');
   const j = r.json || {};
   const out = {
     ok: j.success === true,
@@ -589,7 +665,7 @@ async function loginV2(opts) {
 /** 发送短信验证码 → { ok, codeId, message } */
 async function sendSms(phone) {
   if (!phone) throw new Error('需要手机号');
-  const r = await call(SELLER, '/authv2/SendSms', { phone: String(phone).trim() }, 'POST');
+  const r = await call(SELLER, '/authv2/SendSms', { phone: String(phone).trim() }, 'POST', '');
   const j = r.json || {};
   return { ok: j.success === true, codeId: j.codeId || null, message: j.message || null, raw: j };
 }

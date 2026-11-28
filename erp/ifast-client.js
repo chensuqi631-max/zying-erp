@@ -199,10 +199,26 @@ async function login(username, password, remember) {
 }
 
 /* ---------- 请求 ---------- */
+async function autoEnsureLogin() {
+  const o = acctLoad();
+  const target = o.active || (o.accounts[0] && o.accounts[0].username) || '';
+  if (!target) return false;
+  try {
+    await acctLogin(target);
+    return !!loadCookie().cookie;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function req(p, opts) {
   const o = opts || {};
-  const { cookie } = loadCookie();
-  if (!cookie) throw new Error('还没有 ifast 登录态：先在浏览器登录 ifast.top，然后点「同步登录态」');
+  let { cookie } = loadCookie();
+  if (!cookie) {
+    await autoEnsureLogin();
+    cookie = loadCookie().cookie;
+  }
+  if (!cookie) throw new Error('还没有 ifast 登录态：请先在下方登录并保存 iFast 账号');
   const headers = { cookie, 'user-agent': 'Mozilla/5.0', 'x-requested-with': 'XMLHttpRequest' };
   let body;
   if (o.json) { headers['content-type'] = 'application/json'; body = JSON.stringify(o.json); }
@@ -219,7 +235,11 @@ async function req(p, opts) {
   } finally { clearTimeout(tid); }
   let j = null;
   try { j = JSON.parse(text); } catch (e) { /* 非 JSON = 被踢回登录页 */ }
-  if (!j) throw new Error('ifast 返回的不是 JSON（登录态可能已过期，请重新同步 Cookie）');
+  if (!j && !o._retried) {
+    const okRelogin = await autoEnsureLogin();
+    if (okRelogin) return req(p, Object.assign({}, o, { _retried: true }));
+  }
+  if (!j) throw new Error('ifast 返回的不是 JSON（登录态可能已过期，请重新登录）');
   if (j.code !== 0 && j.code !== '' && j.code !== undefined && j.code !== null) {
     const err = new Error(j.msg || ('ifast 返回 code=' + j.code));
     err.code = j.code; err.msg = j.msg;
@@ -319,7 +339,12 @@ async function duplicates(asins, siteId) {
 }
 
 async function status() {
-  const { cookie, at } = loadCookie();
+  let { cookie, at } = loadCookie();
+  if (!cookie) {
+    await autoEnsureLogin();
+    const cur = loadCookie();
+    cookie = cur.cookie; at = cur.at;
+  }
   const out = { ok: false, cookieSet: !!cookie, cookieAt: at, shops: [], sites: [], error: null };
   if (!cookie) { out.error = '还没有保存 ifast 登录态'; return out; }
   try {

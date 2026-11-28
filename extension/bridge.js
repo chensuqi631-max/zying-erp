@@ -1427,7 +1427,7 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     say('   [多变体] ⑥ 待提交表里 ' + items.length + ' 行');
 
     // ⑦ 公共字段
-    const siteId = f.siteId || SITE_ID[String(f.site || task.site || '').toLowerCase()];
+    const siteId = f.siteId || siteIdOf(f.site || task.site, pane.querySelector('select[name=siteId]'));
     const sellPick = f.sellingId ? { id: f.sellingId, how: '任务自带' } : sellingIdOf(f, pane.querySelector('select[name=sellingId]'));
     out.fields.push(MV.setSelect(doc, pane.querySelector('select[name=siteId]'), siteId, '站点'));
     out.fields.push(MV.setSelect(doc, pane.querySelector('select[name=sellingId]'), sellPick.id, '跟卖时间'));
@@ -2000,13 +2000,14 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     },
     /** 站点 / 跟卖时间选项 —— 用接口取, 覆盖【全部已启用站点】(不再依赖硬编码的 6 个 id), 抗改版 */
     async options() {
-      if (IFAPI._opt) return IFAPI._opt;
+      if (IFAPI._opt && IFAPI._opt.sites.length && IFAPI._opt.sells.length) return IFAPI._opt;
       const [s, g] = await Promise.all([IFAPI.get('/amazon/site/enable'), IFAPI.get('/amazon/selling//user/selling.json')]);
-      IFAPI._opt = {
+      const opt = {
         sites: ((s && s.data) || []).map((x) => ({ value: String(x.id), text: '【' + String(x.country || '').toUpperCase() + '】' + (x.name || '') })),
         sells: ((g && g.data) || []).map((x) => ({ value: String(x.id), text: (x.name || '') + '(' + (x.onSaleDesc || '') + '--' + (x.offSaleDesc || '') + ')' })),
       };
-      return IFAPI._opt;
+      if (opt.sites.length && opt.sells.length) IFAPI._opt = opt;
+      return opt;
     },
     /** 变体主图。站点用的是 images[0].images[0], 但那个数组顺序【两次请求之间会变】
      *   (实测 15 条 = MAIN/PT01..PT04 共 5 组 × 3 种尺寸 2000/500/75px, 站点有时拿到 500px 那张)。
@@ -2882,18 +2883,21 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
   async function refreshShop() {
     const info = await detectShop();
     if (!info.loggedIn) {
-      curShop = null;
-      try { chrome.storage.local.set({ currentShop: null }); } catch (e) {}
+      const transient = /网络|页面还没就绪|无响应/.test(String(info.reason || ''));
+      if (!transient) {
+        curShop = null;
+        try { chrome.storage.local.set({ currentShop: null }); } catch (e) {}
+      }
       const m = document.getElementById('zying-br-meta');
-      if (m) m.innerHTML = '<span style="color:#e0b25c">未登录 ifast —— 请先登录后再使用上架器</span>';
-      /* ★ 2026-10-07: 同时让表体也显示登录提示(而不是停留在上一次的记录/空表) */
+      if (m) m.innerHTML = '<span style="color:#e0b25c">' + (transient ? '店铺检测中，请稍候…' : '未登录 ifast —— 请先登录后再使用上架器') + '</span>';
       try { render(); } catch (e) {}
       return { loggedIn: false, reason: info.reason };
     }
     recordShop(info, (shop) => {
       curShop = shop;
       const m = document.getElementById('zying-br-meta');
-      if (m) m.innerHTML = '店铺: <b>' + shop.name + '</b>' + (shop.countries.length ? (' · ' + shop.countries.join('/')) : '') + (shop.listedCount != null ? (' · 已上架 ' + shop.listedCount) : '');
+      const escHtml = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      if (m) m.innerHTML = '店铺: <b>' + escHtml(shop.name) + '</b>' + (shop.countries.length ? (' · ' + escHtml(shop.countries.join('/'))) : '') + (shop.listedCount != null ? (' · 已上架 ' + shop.listedCount) : '');
       /* ★ 2026-10-07: 登录态到位后【立刻】拉一次记录。
        *   原来只有 20 秒的定时刷新, 所以刚打开页面时会看到"0 条 · 待填 0 · 已上架 0 · 失败 0",
        *   用户会以为【上架器根本没有记录 / 上架任务没执行】(实测踩到)。 */

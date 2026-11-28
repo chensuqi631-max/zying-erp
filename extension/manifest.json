@@ -32,6 +32,13 @@
     "https://www.amazon.sa/*",
     "https://www.ifast.top/*",
     "https://ifast.top/*",
+    "https://*.media-amazon.com/*",
+    "https://*.ssl-images-amazon.com/*",
+    "https://*.taobao.com/*",
+    "https://*.1688.com/*",
+    "https://*.alibaba.com/*",
+    "https://*.yangkeduo.com/*",
+    "https://*.pinduoduo.com/*",
     "http://*/*"
   ],
   "background": {
@@ -97,6 +104,19 @@
       ],
       "js": [
         "zy-list.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.taobao.com/*",
+        "https://*.1688.com/*",
+        "https://*.alibaba.com/*",
+        "https://*.yangkeduo.com/*",
+        "https://*.pinduoduo.com/*"
+      ],
+      "js": [
+        "img-search-helper.js"
       ],
       "run_at": "document_idle"
     }

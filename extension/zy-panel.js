@@ -146,28 +146,30 @@ try {
     try {
       if (!S || !S.variants || !S.variants.length) return;
       var MAP = [['data-r-w','weight'],['data-r-cost','cost'],['data-r-margin','margin'],['data-r-tax','tax'],['data-r-fx','fx'],['data-r-adj','adj'],['data-r-bp','bear'],['data-r-ip','ip'],['data-r-ipadj','ipAdj']];
-      var act = document.activeElement;
+      var act = root.activeElement || document.activeElement;
+      if (act && act.tagName === 'INPUT' && root.contains(act)) return;
       MAP.forEach(function (pair) {
         root.querySelectorAll('[' + pair[0] + ']').forEach(function (el) {
-          var raw = String(el.value || '').trim();
+          var raw = String(el.value || '').trim().replace(/^\+/, '');
           if (el.__lkSeen !== 1) { el.__lkSeen = 1; el.__lkLast = raw; return; }
           if (el.__lkLast === raw) return;
-          el.__lkLast = raw;
           if (act === el) return;
+          if (raw !== '' && !isFinite(Number(raw))) return;
+          el.__lkLast = raw;
           var asin = el.getAttribute(pair[0]);
           if (!asin) return;
           var f = pair[1];
           var v = S.variants.find(function (x) { return String(x.asin) === String(asin); });
           if (!v) return;
-          if (f === 'weight') v.weight = (raw === '' ? null : Math.max(1, Math.round(Number(raw) || 0)));
-          else if (f === 'bear') v.manualPrice = (raw === '' ? null : Number(raw));
-          else if (f === 'ip') v.price = (raw === '' ? null : (Number(raw) - (Number(S.initAdj) || 0)));
-          else if (f === 'ipAdj') v.ipAdj = (raw === '' ? null : Number(raw));
-          else v[f] = (raw === '' ? null : Number(raw));
+          var numVal = raw === '' ? null : Number(raw);
+          if (f === 'weight') v.weight = (numVal == null ? null : Math.max(1, Math.round(numVal)));
+          else if (f === 'bear') v.manualPrice = numVal;
+          else if (f === 'ip') v.price = (numVal == null ? null : (numVal - (Number(S.initAdj) || 0)));
+          else if (f === 'ipAdj') v.ipAdj = numVal;
+          else v[f] = numVal;
           saveFieldLock(asin, f, raw);
           el.style.borderColor = raw === '' ? '' : '#4c9aff';
           el.style.boxShadow = raw === '' ? '' : '0 0 0 1px rgba(76,154,255,.35)';
-          try { render(); } catch (eR) {}
         });
       });
     } catch (e) {}
@@ -324,7 +326,7 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
     else if (a === 'collapse') { S.collapsed = true; wrap.classList.add('mini'); fab.style.display = 'flex'; }
     else if (a === 'close') { wrap.style.display = 'none'; fab.style.display = 'flex'; }
   });
-fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.remove('mini'); wrap.style.display = 'flex'; fab.style.display = 'none'; });
+fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.remove('mini'); wrap.style.display = 'flex'; fab.style.display = 'none'; try { applyPanelBox(); } catch (e) {} });
 
   /* ---------- 计算 ---------- */
   /* ★ 2026-11-21 税率替代到手比例：锁定=按国家税率，未锁定=可用行内税率，默认取国家税率 */
@@ -431,8 +433,31 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         }
       } catch (e) {}
       S.dbg = { ifast: JSON.stringify(ifs).slice(0, 300) };
+      /* ★ 2026-11-25 嵌入网页 DOM/HTML 详情解析：补齐标题/主图/品牌/价格/BSR/尺寸重量/FBA/卖家 */
+      try {
+        var domD = parsePageDetailDom();
+        if (domD) {
+          if (!prod.ok && (domD.title || domD.image)) prod.ok = true;
+          if (!prod.source && domD.title) prod.source = 'page-dom';
+          if (!prod.title && domD.title) prod.title = domD.title;
+          if (!prod.image && domD.image) prod.image = domD.image;
+          if (!prod.brand && domD.brand) prod.brand = domD.brand;
+          if (prod.price == null && domD.price != null) { prod.price = domD.price; prod.currency = prod.currency || domD.currency; }
+          if ((!Array.isArray(prod.bsr) || !prod.bsr.length) && domD.bsr && domD.bsr.length) prod.bsr = domD.bsr;
+          if (!prod.dims && domD.dims) prod.dims = domD.dims;
+          if (prod.weight == null && domD.weightG != null) { prod.weight = domD.weightG; prod.weightUnit = 'g'; }
+          if (prod.isFba == null && domD.isFba != null) prod.isFba = domD.isFba;
+          if (!prod.shipByAmazon && domD.shipByAmazon) prod.shipByAmazon = true;
+          if (!prod.sellerId && domD.sellerId) prod.sellerId = domD.sellerId;
+          if (!prod.firstAvailable && domD.firstAvailable) prod.firstAvailable = domD.firstAvailable;
+        }
+      } catch (eDom) {}
       S.product = prod;
       S.price = num(prod.price);
+      if (prod.weight != null && isFinite(Number(prod.weight)) && Number(prod.weight) > 0 && !S.weightG) {
+        S.weightG = Math.round(Number(prod.weight));
+        S.weightSrc = prod.source === 'amazon-detail-html' ? 'HTML直采' : '页面';
+      }
       S.ifast = { ok: !!ifs.ok, shops: ifs.shops || [], sites: ifs.sites || [] };
       if (S.ifast.shops.length && !S.shopId) {
         var match = S.ifast.shops.find(function (x) { return x.name && /全天/.test(x.name); }) || S.ifast.shops[0];
@@ -646,6 +671,68 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     if (/oz|unze|ounce/.test(u)) return Math.round(v * 28.3495);
     return null;
   }
+  function parsePageDetailDom() {
+    var out = { title: null, image: null, brand: null, price: null, currency: null, bsr: [], dims: null, weightG: null, isFba: null, shipByAmazon: false, sellerId: null, firstAvailable: null };
+    try {
+      var tEl = document.querySelector('#productTitle, #title');
+      if (tEl) out.title = (tEl.textContent || '').replace(/\s+/g, ' ').trim() || null;
+      var imgEl = document.querySelector('#landingImage, #imgBlkFront, #main-image');
+      if (imgEl) out.image = imgEl.getAttribute('data-old-hires') || imgEl.getAttribute('src') || null;
+      var byEl = document.querySelector('#bylineInfo');
+      if (byEl) {
+        out.brand = (byEl.textContent || '').replace(/\s+/g, ' ').trim()
+          .replace(/^Visit the\s+/i, '').replace(/\s+Store$/i, '').replace(/^Brand:\s*/i, '')
+          .replace(/^Besuchen Sie den\s+/i, '').replace(/-Store$/i, '').replace(/^Marke:\s*/i, '')
+          .replace(/^Marque\s*:\s*/i, '').replace(/^Marca\s*:\s*/i, '').trim() || null;
+      }
+      var pf = pageFacts();
+      out.price = pf.mainPrice;
+      out.currency = pf.mainCur;
+      out.weightG = pf.weightG;
+      out.dims = pf.dimsText || null;
+
+      /* BSR 提取（兼容 #1,030 in ... 与无 # 的 1,030 in ...） */
+      var bsrHost = document.querySelector('#productDetails_detailBullets_sections1, #detailBulletsWrapper_feature_div, #SalesRank');
+      if (bsrHost) {
+        var btxt = (bsrHost.innerText || bsrHost.textContent || '').replace(/[\u200e\u200f]/g, ' ').replace(/\s+/g, ' ');
+        var bIdx = btxt.search(/Best Sellers Rank|Amazon Bestseller-Rang|Classement des meilleures ventes|Posizione nella classifica Bestseller|Clasificación en los más vendidos/i);
+        var sub = bIdx >= 0 ? btxt.slice(bIdx, bIdx + 600) : btxt.slice(0, 600);
+        var re = /(?:^|[:\s(])(?:#|Nr\.?\s*|n[°º.]\s*)?([\d.,]+)\s+(?:in|en)\s+([^()\n]{2,60}?)(?=\s*\((?:See|Siehe|Voir|Visualizza|Ver)|(?:\s+(?:#|Nr\.?\s*|n[°º.]\s*)?[\d.,]+\s+(?:in|en)\s+)|Customer reviews|$)/gi;
+        var m, seenB = {};
+        while ((m = re.exec(sub)) !== null) {
+          var rk = parseInt(String(m[1]).replace(/[^\d]/g, ''), 10);
+          var cat = String(m[2] || '').trim().replace(/^[-:：\s]+|[-:：\s]+$/g, '');
+          if (!rk || !cat || /customer reviews/i.test(cat)) continue;
+          var k = rk + '::' + cat;
+          if (seenB[k]) continue;
+          seenB[k] = 1;
+          out.bsr.push({ rank: rk, title: cat, id: null });
+          if (out.bsr.length >= 4) break;
+        }
+      }
+
+      /* FBA / FBM / 卖家 */
+      var midEl = document.querySelector('#merchantID');
+      if (midEl && midEl.value) out.sellerId = String(midEl.value).trim();
+      var fulEl = document.querySelector('[offer-display-feature-name="desktop-fulfiller-info"] .offer-display-feature-text-message');
+      var merEl = document.querySelector('[offer-display-feature-name="desktop-merchant-info"] .offer-display-feature-text-message, #sellerProfileTriggerId');
+      var shipsFrom = fulEl ? (fulEl.textContent || '').trim() : '';
+      var soldBy = merEl ? (merEl.textContent || '').trim() : '';
+      if (/^amazon(?:\.|$|\s)/i.test(soldBy)) { out.shipByAmazon = true; out.isFba = true; }
+      else if (/^amazon(?:\.|$|\s)/i.test(shipsFrom)) { out.isFba = true; }
+      else if (shipsFrom || soldBy) { out.isFba = false; }
+
+      /* 上架日期 */
+      document.querySelectorAll('#detailBullets_feature_div li, #productDetails_detailBullets_sections1 tr').forEach(function (el) {
+        if (out.firstAvailable) return;
+        var t = (el.textContent || '').replace(/[\u200e\u200f]/g, '').replace(/\s+/g, ' ').trim();
+        var fm = t.match(/(?:Date First Available|Release date|Im Angebot von Amazon\.de seit|Date de mise en ligne)\s*:\s*(.+)$/i);
+        if (fm) out.firstAvailable = fm[1].trim();
+      });
+    } catch (e) {}
+    return out;
+  }
+
   function pageFacts() {
     var out = { weightG: null, weightText: '', dimsText: '', mainPrice: null, mainCur: null, prices: {} };
     try {
@@ -657,9 +744,9 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       for (var i = 0; i < rows.length && i < 120; i++) {
         var t = rows[i];
         if (!out.weightG) {
-          var mw = t.match(/(?:gewicht|weight|artikelgewicht|item weight)[^0-9]{0,20}([\d.,]+)\s*(kg|kgs|kilogram(?:s|m)?|g|gr|gram(?:s|m)?|lb|lbs|pound(?:s)?|oz|ounce(?:s)?|pfund|unzen?)/i);
+          var mw = t.match(/(?:gewicht|weight|artikelgewicht|item weight|;\s*)[^0-9]{0,20}([\d.,]+)\s*(kg|kgs|kilogram(?:s|m)?|g|gr|gram(?:s|m)?|lb|lbs|pound(?:s)?|oz|ounce(?:s)?|pfund|unzen?)\b/i);
           if (mw) {
-            var g = toGrams(String(mw[1]).replace(/\./g, '').replace(',', '.'), mw[2]);
+            var g = toGrams(parseMoney(mw[1]), mw[2]);
             if (g && g > 0) { out.weightG = g; out.weightText = t.slice(0, 60); }
           }
         }
@@ -1149,12 +1236,20 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     var b = SET.panelBox;
     var wrap = root.querySelector('.wrap');
     if (!wrap) return;
-    if (b && b.w) { wrap.style.width = b.w + 'px'; }
-    if (b && b.h) { wrap.style.height = b.h + 'px'; }
-    if (!b) { wrap.style.width = Math.min(1180, Math.max(420, window.innerWidth - 48)) + 'px'; }
+    var vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+    var w = (b && b.w) ? Math.min(Number(b.w) || 600, Math.max(320, vw - 24)) : Math.min(1180, Math.max(420, vw - 48));
+    wrap.style.width = w + 'px';
+    if (b && b.h) {
+      var h = Math.min(Number(b.h) || 500, Math.max(240, vh - 24));
+      wrap.style.height = h + 'px';
+    }
     if (b && b.left != null && b.top != null) {
-      host.style.left = b.left + 'px';
-      host.style.top = b.top + 'px';
+      var maxL = Math.max(8, vw - Math.min(w, 240));
+      var maxT = Math.max(8, vh - 80);
+      var cl = Math.max(8, Math.min(Number(b.left) || 8, maxL));
+      var ct = Math.max(8, Math.min(Number(b.top) || 8, maxT));
+      host.style.left = cl + 'px';
+      host.style.top = ct + 'px';
       host.style.right = 'auto';
     }
   }
@@ -1246,7 +1341,16 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     root.appendChild(box);
   }
 
+  var _deferRenderTimer = null;
   function render() {
+    var actEl = root.activeElement;
+    if (actEl && actEl.tagName === 'INPUT' && actEl.type !== 'checkbox' && bd.contains(actEl)) {
+      if (!_deferRenderTimer) {
+        _deferRenderTimer = setTimeout(function () { _deferRenderTimer = null; render(); }, 300);
+      }
+      return;
+    }
+    if (_deferRenderTimer) { clearTimeout(_deferRenderTimer); _deferRenderTimer = null; }
     if (S.view === 'settings') { bd.innerHTML = settingsHtml(); bindSettings(); panelChrome(); return; }
     var p = S.product || {};
     var html = '';
@@ -1264,6 +1368,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       + ['DE','UK','FR','IT','ES','AU','US'].map(function (s2) { return '<option value="' + s2 + '"' + (String(S.site).toUpperCase() === s2 ? ' selected' : '') + '>' + s2 + '</option>'; }).join('')
       + '</select>'
       + ' ' + bgBadge
+      + (p.source === 'amazon-detail-html' ? ' <span class="bg" style="color:#7aa2ff;background:#162033;border-color:#2b4168">HTML直采</span>' : (p.source === 'page-dom' ? ' <span class="bg" style="color:#5fd08a;background:#12281c;border-color:#235238">页面直采</span>' : ''))
       + '<a class="note" href="' + esc('https://www.amazon.' + (S.site === 'UK' ? 'co.uk' : S.site.toLowerCase()) + '/dp/' + S.asin) + '" target="_blank" style="margin-left:auto;color:#7aa2ff">Amazon ↗</a></h4>';
 
     /* 顶部速览条 */
@@ -1298,7 +1403,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     html += '<div class="kv"><span>品牌</span><b>' + esc(p.brand || '-') + '</b>'
       + '<span class="note">' + (p.brandHasRecord ? ('备案 ' + esc((p.brandSources || []).slice(0, 1).join(','))) : '备案 未查到') + '</span></div>';
     if (p.sellerId || p.offers != null) html += '<div class="kv"><span>跟卖/卖家</span><b>' + (p.offers != null ? (p.offers + ' 家') : '-') + '</b><span class="note">' + esc(p.sellerId || '') + '</span></div>';
-    var dims = Array.isArray(p.dims) && p.dims.length ? (p.dims.join(' × ') + ' ' + (p.dimsUnit || '')) : '';
+    var dims = Array.isArray(p.dims) && p.dims.length ? (p.dims.join(' × ') + ' ' + (p.dimsUnit || '')) : (typeof p.dims === 'string' && p.dims.trim() ? p.dims.trim() : '');
     if (dims || p.weight != null) html += '<div class="kv"><span>尺寸/重量</span><b>' + esc(dims) + (p.weight != null ? (' · ' + esc(p.weight + ' ' + (p.weightUnit || ''))) : '') + '</b></div>';
     /* BG 店铺可售（并入商品信息） */
     if (S.bg && S.bg.length) {
@@ -1323,6 +1428,26 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         var m = it ? (BG[it.status] || { t: it.status, c: '#8c8c8c', bg: '#1f1f26', b: '#444' }) : null;
         var __sk = String(sg[0]).toLowerCase();
         var __st = (S.bgSiteStats || {})[__sk] || null;
+        if (__sk === String(S.site || '').toLowerCase()) {
+          var __curV = (S.variants || []).filter(function (v) { return v.asin === S.asin; })[0] || (S.variants || [])[0] || null;
+          var __pRank = null;
+          if (p && Array.isArray(p.bsr) && p.bsr.length) {
+            p.bsr.forEach(function (b) { if (b && b.rank != null && (__pRank == null || Number(b.rank) > __pRank)) __pRank = Number(b.rank); });
+          }
+          var __pPrice = (__curV && __curV.price != null) ? __curV.price : (p && p.price != null ? p.price : (S.pageFacts && S.pageFacts.mainPrice != null ? S.pageFacts.mainPrice : null));
+          var __pCur = (__curV && __curV.cur) || (p && p.currency) || (S.pageFacts && S.pageFacts.mainCur) || CUR_SITE[__sk] || '';
+          var __pFul = (p && p.shipByAmazon) ? 'AMZ' : ((p && p.isFba === true) ? 'FBA' : ((p && p.isFba === false) ? 'FBM' : null));
+          __st = Object.assign({
+            amazonSell: !!(p && p.shipByAmazon),
+            fulfill: __pFul,
+            rankParent: __pRank,
+            price: __pPrice,
+            currency: __pCur,
+          }, __st || {});
+          if (__st.fulfill == null && __pFul) __st.fulfill = __pFul;
+          if (__st.rankParent == null && __pRank != null) __st.rankParent = __pRank;
+          if (__st.price == null && __pPrice != null) { __st.price = __pPrice; __st.currency = __st.currency || __pCur; }
+        }
         var __lst = (S.bgSiteListed || {})[__sk] || null;
         var ful = __st ? (__st.amazonSell ? 'AMZ' : (__st.fulfill || '—')) : '—';
         var rk = (__st && __st.rankParent != null) ? ('#' + Number(__st.rankParent).toLocaleString('en-US')) : '—';
@@ -1435,15 +1560,15 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
                 ? ' title="已锁定（切网页也保留）：清空即解锁" style="border-color:#4c9aff;box-shadow:0 0 0 1px rgba(76,154,255,.35)"'
                 : ' title="填入数字即锁定：边框变蓝，切网页不会丢"';
             })() + '></td>'
-          + '<td><input class="inp sm" data-r-ipadj="' + esc(v.asin) + '" value="' + (v.ipAdj != null ? v.ipAdj : '') + '" placeholder="' + (Number(S.initAdj) || 0) + '" title="输入 ± 数：改这个变体的初始价"></td>'
-          + '<td><input class="inp num" data-r-w="' + esc(v.asin) + '" value="' + (v.weight != null ? v.weight : '') + '" placeholder="' + (S.weightG > 0 ? S.weightG : '') + '"' + lockStyle(v.asin, 'weight') + '></td>'
+          + '<td><input class="inp sm" data-r-ipadj="' + esc(v.asin) + '" value="' + (v.ipAdj != null && isFinite(Number(v.ipAdj)) ? v.ipAdj : '') + '" placeholder="' + (Number(S.initAdj) || 0) + '" title="输入 ± 数：改这个变体的初始价"></td>'
+          + '<td><input class="inp num" data-r-w="' + esc(v.asin) + '" value="' + (v.weight != null && isFinite(Number(v.weight)) ? v.weight : '') + '" placeholder="' + (S.weightG > 0 ? S.weightG : '') + '"' + lockStyle(v.asin, 'weight') + '></td>'
           + '<td><span class="note"' + (v.weight != null ? ' style="color:#8ab4ff"' : '') + '>' + (v.freight != null ? ('¥' + v.freight) : (shipNow != null ? ('¥' + shipNow) : '…')) + '</span></td>'
-          + '<td><input class="inp num" data-r-cost="' + esc(v.asin) + '" value="' + (v.cost != null ? v.cost : '') + '" placeholder="' + (Number(S.cost) || 0) + '"' + lockStyle(v.asin, 'cost') + '></td>'
-          + '<td><input class="inp sm" data-r-margin="' + esc(v.asin) + '" value="' + (v.margin != null ? v.margin : '') + '" placeholder="' + (Number(S.margin) || 0) + '"' + lockStyle(v.asin, 'margin') + '></td>'
-          + '<td style="white-space:nowrap"><input class="inp sm" data-r-tax="' + esc(v.asin) + '" value="' + (v.tax != null ? v.tax : '') + '" placeholder="' + effTaxPct(v) + '"' + (SET.taxLock ? ' readonly style="opacity:.85" title="税率已锁定（在设置里改）"' : '') + '></td>'
-          + '<td><input class="inp sm" data-r-fx="' + esc(v.asin) + '" value="' + (v.fx != null ? v.fx : r2(Number(S.fx) || 7.8)) + '"' + lockStyle(v.asin, 'fx') + '></td>'
-          + '<td><input class="inp num" data-r-bp="' + esc(v.asin) + '" value="' + r2(c.now) + '"' + lockStyle(v.asin, 'bear') + '></td>'
-          + '<td><input class="inp sm" data-r-adj="' + esc(v.asin) + '" value="' + (v.adj != null ? v.adj : '') + '" placeholder="' + (Number(S.adj) || 0) + '"' + lockStyle(v.asin, 'adj') + '></td>'
+          + '<td><input class="inp num" data-r-cost="' + esc(v.asin) + '" value="' + (v.cost != null && isFinite(Number(v.cost)) ? v.cost : '') + '" placeholder="' + (Number(S.cost) || 0) + '"' + lockStyle(v.asin, 'cost') + '></td>'
+          + '<td><input class="inp sm" data-r-margin="' + esc(v.asin) + '" value="' + (v.margin != null && isFinite(Number(v.margin)) ? v.margin : '') + '" placeholder="' + (Number(S.margin) || 0) + '"' + lockStyle(v.asin, 'margin') + '></td>'
+          + '<td style="white-space:nowrap"><input class="inp sm" data-r-tax="' + esc(v.asin) + '" value="' + (v.tax != null && isFinite(Number(v.tax)) ? v.tax : '') + '" placeholder="' + effTaxPct(v) + '"' + (SET.taxLock ? ' readonly style="opacity:.85" title="税率已锁定（在设置里改）"' : '') + '></td>'
+          + '<td><input class="inp sm" data-r-fx="' + esc(v.asin) + '" value="' + (v.fx != null && isFinite(Number(v.fx)) ? v.fx : r2(Number(S.fx) || 7.8)) + '"' + lockStyle(v.asin, 'fx') + '></td>'
+          + '<td><input class="inp num" data-r-bp="' + esc(v.asin) + '" value="' + (isFinite(c.now) ? r2(c.now) : '') + '"' + lockStyle(v.asin, 'bear') + '></td>'
+          + '<td><input class="inp sm" data-r-adj="' + esc(v.asin) + '" value="' + (v.adj != null && isFinite(Number(v.adj)) ? v.adj : '') + '" placeholder="' + (Number(S.adj) || 0) + '"' + lockStyle(v.asin, 'adj') + '></td>'
           + '<td>' + (Math.abs(c.now - c.base) >= 0.005
               ? (c.now > c.base
                 ? '<span style="color:#5fd08a;font-weight:600">+' + r2(c.now - c.base) + '</span>'
@@ -1690,8 +1815,11 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       el.addEventListener('change', function () {
         var v = rowOf(el.getAttribute('data-r-ip'));
         if (v) {
+          var rawIp = String(el.value || '').trim();
+          if (rawIp !== '' && !isFinite(Number(rawIp))) { el.style.borderColor = '#e06c72'; return; }
+          el.style.borderColor = '';
           var adjUse = (v.ipAdj != null && isFinite(Number(v.ipAdj))) ? Number(v.ipAdj) : (Number(S.initAdj) || 0);
-          v.price = el.value === '' ? null : (Number(el.value) - adjUse);
+          v.price = rawIp === '' ? null : (Number(rawIp) - adjUse);
         /* ★ 2026-11-23 隐式锁定（每行独立）：只锁当前行 ASIN，不同步其他变体（同步只由「一键填充」做） */
         try {
           if (!SET.initPriceByAsin || typeof SET.initPriceByAsin !== 'object') SET.initPriceByAsin = {};
@@ -1721,8 +1849,11 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         el.addEventListener('change', function () {
           var v = rowOf(el.getAttribute(pair[0]));
           if (!v) return;
-          var val = el.value.trim();
+          var val = el.value.trim().replace(/^\+/, '');
+          if (val !== '' && !isFinite(Number(val))) { el.style.borderColor = '#e06c72'; return; }
+          el.style.borderColor = '';
           v[pair[1]] = (val === '') ? null : Number(val);
+          saveFieldLock(v.asin, pair[1], val);
           render();
         });
       });

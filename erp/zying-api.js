@@ -25,7 +25,7 @@
  *   唯一真实硬约束: 单批 **不能超过 20 个** (30 → code:500 Specified argument was out of the range)。
  */
 const CDP_PORT = Number(process.env.ZYING_CDP_PORT || 9222);
-const BASE = 'https://amazon.zying.net/api';
+const BASE = process.env.ZYING_AMZ_API || 'https://erp.zying.net/api';
 
 /** 列 CDP 标签页 */
 async function listTabs() {

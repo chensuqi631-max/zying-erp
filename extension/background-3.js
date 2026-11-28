@@ -30,7 +30,7 @@ async function apiBase() {
   return __apiBase;
 }
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, timeoutMs } = {}) {
   let r;
   const base = await apiBase();
   try {
@@ -38,8 +38,10 @@ async function api(path, { method = 'GET', body } = {}) {
       method,
       headers: body ? { 'Content-Type': 'application/json' } : undefined,
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(Number(timeoutMs) || 35000),
     });
   } catch (e) {
+    if (e && e.name === 'TimeoutError') throw new Error('本地智赢ERP响应超时 (' + base + ')');
     throw new Error('连不上本地智赢ERP (' + base + ') — 请确认 ERP 后端已启动');
   }
   const text = await r.text();
@@ -257,6 +259,58 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (t === 'ZY_CARDS') {
         const r = await api('/api/zy/cards', { method: 'POST', body: { asins: msg.asins || [], site: msg.site || 'de' } });
         sendResponse(r);
+        return;
+      }
+      if (t === 'ZY_ASIN_SITES_FULL') {
+        const asin = String(msg.asin || '').toUpperCase();
+        const sites = String(msg.sites || 'uk,de,fr,it,es,au');
+        const brand = String(msg.brand || '').trim();
+        const [sRes, iRes, tRes] = await Promise.all([
+          api('/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + encodeURIComponent(sites)).catch(() => ({})),
+          api('/api/ifast/asin-status?asin=' + encodeURIComponent(asin)).catch(() => ({})),
+          brand ? api('/api/ip/brand-matrix?brand=' + encodeURIComponent(brand) + '&sites=' + encodeURIComponent(sites)).catch(() => ({})) : Promise.resolve({}),
+        ]);
+        sendResponse({ ok: true, siteStats: (sRes && sRes.items) || {}, ifast: (iRes && iRes.items) || {}, tm: (tRes && tRes.items) || {} });
+        return;
+      }
+      if (t === 'IMAGE_SEARCH') {
+        const plat = String(msg.platform || '').toLowerCase();
+        const imgUrl = String(msg.imgUrl || '');
+        const title = String(msg.title || '');
+        const host = String(msg.host || '');
+        let targetUrl = 'https://www.1688.com/';
+        if (plat === 'taobao') targetUrl = 'https://www.taobao.com/';
+        else if (plat === 'alibaba') targetUrl = 'https://www.1688.com/';
+        else if (plat === 'pdd') targetUrl = 'https://mobile.yangkeduo.com/';
+        else if (plat === 'amazon') {
+          targetUrl = imgUrl
+            ? ('https://www.amazon.com/stylesnap?q=' + encodeURIComponent(imgUrl))
+            : ('https://' + (host || 'www.amazon.com') + '/s?k=' + encodeURIComponent(title));
+          await chrome.tabs.create({ url: targetUrl });
+          sendResponse({ ok: true, url: targetUrl });
+          return;
+        }
+        let dataUrl = '';
+        if (imgUrl) {
+          try {
+            const resp = await fetch(imgUrl, { signal: AbortSignal.timeout(10000) });
+            if (resp.ok) {
+              const buf = await resp.arrayBuffer();
+              const bytes = new Uint8Array(buf);
+              let bin = '';
+              for (let i = 0; i < bytes.length; i += 0x8000) {
+                bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+              }
+              const mime = resp.headers.get('content-type') || 'image/jpeg';
+              dataUrl = 'data:' + mime + ';base64,' + btoa(bin);
+            }
+          } catch (eImg) {}
+        }
+        if (dataUrl) {
+          await chrome.storage.local.set({ pendingImageSearch: { platform: plat, dataUrl, imgUrl, title, at: Date.now() } });
+        }
+        await chrome.tabs.create({ url: targetUrl });
+        sendResponse({ ok: true, hasImage: !!dataUrl, url: targetUrl });
         return;
       }
       if (t === 'ZY_BG_MULTI') {

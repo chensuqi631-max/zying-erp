@@ -188,36 +188,57 @@ function parseChannels(body) {
 }
 
 /* ---------- 实时取表 ---------- */
+let inflight = null;
 function fetchChannels(opts) {
   const o = opts || {};
   if (!o.refresh && cache.channels && Date.now() - cache.at < TTL_MS) return Promise.resolve(cache.channels);
+  if (inflight) return inflight;
   const lf = loadFrame();
-  return new Promise((resolve, reject) => {
+  inflight = new Promise((resolve, reject) => {
     const sock = net.connect({ host: SERVER.host, port: SERVER.port });
-    let acc = Buffer.alloc(0), done = false;
-    const finish = (err, val) => {
-      if (done) return; done = true;
-      try { sock.destroy(); } catch (e) {}
-      if (err) { lastError = String(err.message || err); return reject(err); }
-      cache = { at: Date.now(), channels: val }; lastError = null; resolve(val);
+    let acc = Buffer.alloc(0), done = false, idleTimer = null, hardTimer = null;
+    const clearTimers = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
     };
-    sock.setTimeout(15000, () => finish(new Error('智赢服务器超时（帧可能失效）')));
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      clearTimers();
+      try { sock.destroy(); } catch (e) {}
+      if (err) {
+        lastError = String(err.message || err);
+        if (o.fallback && cache.channels) return resolve(cache.channels);
+        return reject(err);
+      }
+      cache = { at: Date.now(), channels: val };
+      lastError = null;
+      resolve(val);
+    };
+    const tryParse = () => {
+      const fr = splitFrames(acc);
+      if (!fr.length) return false;
+      const body = fr[fr.length - 1].payload.slice(36);
+      const channels = parseChannels(body);
+      if (channels.length < 3) return false;
+      finish(null, channels);
+      return true;
+    };
+    hardTimer = setTimeout(() => finish(new Error('智赢服务器超时（帧可能失效）')), 15000);
     sock.on('error', (e) => finish(new Error('连接智赢失败: ' + e.message)));
-    sock.on('data', (d) => { acc = Buffer.concat([acc, d]); });
-    sock.on('connect', () => {
-      sock.write(wrap(lf.frame));
-      setTimeout(() => {
-        const fr = splitFrames(acc);
-        if (!fr.length) return finish(new Error('智赢无响应（抓包帧已失效，需要重新抓一次）'));
-        const body = fr[fr.length - 1].payload.slice(36);
-        const channels = parseChannels(body);
-        if (channels.length < 3) {
-          return finish(new Error('运价表异常（仅 ' + channels.length + ' 条，帧可能失效；重新抓包即可）'));
-        }
-        finish(null, channels);
-      }, 6000);
+    sock.on('close', () => { if (!done && !tryParse()) finish(new Error('智赢无响应（抓包帧已失效，需要重新抓一次）')); });
+    sock.on('data', (d) => {
+      acc = Buffer.concat([acc, d]);
+      if (tryParse()) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (tryParse()) return;
+        finish(new Error('智赢无响应（抓包帧已失效，需要重新抓一次）'));
+      }, 800);
     });
-  });
+    sock.on('connect', () => { sock.write(wrap(lf.frame)); });
+  }).finally(() => { inflight = null; });
+  return inflight;
 }
 
 /* ---------- 算价 ---------- */

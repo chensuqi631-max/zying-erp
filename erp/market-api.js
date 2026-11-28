@@ -23,7 +23,7 @@ const MARKET_DIR = path.join(DATA_DIR, 'market');
 const ERP_DIR = __dirname;
 const PREPARE = path.join(ERP_DIR, 'market-prepare.js');
 const METRICS_PY = process.env.ZYING_MARKET_PY ||
-  'D:\\智赢erp\\_ref\\x\\AI-Cross-Border-Ecommerce-Agent-Toolkit-main\\Agents\\01_Market_Research_Agent\\scripts\\market_metrics.py';
+  (fs.existsSync(path.join(ERP_DIR, 'tools', 'market_metrics.py')) ? path.join(ERP_DIR, 'tools', 'market_metrics.py') : '');
 
 const SITE_CCY = { au: 'AUD', uk: 'GBP', de: 'EUR', us: 'USD', fr: 'EUR', it: 'EUR', es: 'EUR', jp: 'JPY', ca: 'CAD' };
 const SITE_HINT = { au: '澳洲', uk: '英国', de: '德国', us: '美国', fr: '法国', it: '意大利', es: '西班牙', jp: '日本', ca: '加拿大' };
