@@ -4578,6 +4578,37 @@ async function hcBrandAsins(brand, site, pages, maxItems) {
   const arr = [...set];
   return maxItems ? arr.slice(0, maxItems) : arr;
 }
+/* ★ 2026-11-29 采集专用高可靠两轮详情补抓：
+ *   第 1 轮 3 并发稳抓；对非 404 的失败 ASIN 冷却 1.8s 后再 2 并发强制 fresh 重抓一轮，
+ *   优先保证采集数据完整与准确，宁可多花几秒也不轻易漏采。 */
+async function hcFetchDetailsReliable(asins, site) {
+  const st = String(site || 'de').toLowerCase();
+  const out = {};
+  if (!Array.isArray(asins) || !asins.length) return out;
+  const runPass = async (list, conc, fresh) => {
+    let cur = 0;
+    const workers = Array.from({ length: Math.min(conc, list.length) }, async () => {
+      while (cur < list.length) {
+        const a = list[cur++];
+        const dp = await fetchAndParseDetailHttp(a, st, fresh ? { fresh: true } : undefined).catch(() => null);
+        if (dp) out[a] = dp;
+      }
+    });
+    await Promise.all(workers);
+  };
+  await runPass(asins, 3, false);
+  const retryList = asins.filter((a) => {
+    if (out[a]) return false;
+    const c = hcDetailCache.get(String(a).toUpperCase() + '@' + st);
+    return !(c && c.notFound); // 确认 404 未上架的不浪费时间重试
+  });
+  if (retryList.length) {
+    await new Promise((r) => setTimeout(r, 1800));
+    await runPass(retryList, 2, true);
+  }
+  return out;
+}
+
 /** 批量入库（复用直连采集的字段合并逻辑） */
 async function hcSaveAsins(asins, site, opts) {
   const o = opts || {};
@@ -4601,23 +4632,15 @@ async function hcSaveAsins(asins, site, opts) {
         bsr: __it.bsrCat || __it.bsrShop || null,
       };
     }
-    const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, site, { gapMs: 120, retries: 0, timeoutMs: 4000, meta: __meta }).catch(() => ({ data: {}, failedAsins: chunk }));
+    const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, site, { gapMs: 150, retries: 2, timeoutMs: 10000, meta: __meta }).catch(() => ({ data: {}, failedAsins: chunk }));
     const rawMap = rawRes.data || {};
     const _hasUsefulZy = (r) => !!(r && (r.Brand || r.brand) && (r.price != null || (Array.isArray(r.Offers) && r.Offers[0] && r.Offers[0].Listing != null)) && ((Array.isArray(r.bsr) && r.bsr.length) || (Array.isArray(r.BSR) && r.BSR.length)));
-    /* ★ 2026-11-25 智赢数据源不可用或返回空壳记录时，直接抓取 Amazon /dp/ASIN 详情页 HTML 解析完整商品数据（并发 3） */
-    const missingDetailMap = {};
+    /* ★ 2026-11-29 采集优先完整与准确：对缺失/空壳 ASIN 走两轮高可靠 HTTP 详情补抓（非 404 自动二次重试） */
+    let missingDetailMap = {};
     if (o.fetchDetail !== false) {
       const missingAsins = chunk.filter((a) => !_hasUsefulZy(rawMap[a]));
       if (missingAsins.length) {
-        let cursor = 0;
-        const workers = Array.from({ length: Math.min(3, missingAsins.length) }, async () => {
-          while (cursor < missingAsins.length) {
-            const a = missingAsins[cursor++];
-            const parsed = await fetchAndParseDetailHttp(a, site).catch(() => null);
-            if (parsed) missingDetailMap[a] = parsed;
-          }
-        });
-        await Promise.all(workers);
+        missingDetailMap = await hcFetchDetailsReliable(missingAsins, site);
       }
     }
     for (const asin of chunk) {
@@ -5258,22 +5281,11 @@ async function hcPrefilterAsins(asins, site, filter) {
 
   for (let i = 0; i < survivors.length; i += 20) {
     const chunk = survivors.slice(i, i + 20);
-    const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, st, { gapMs: 120, retries: 0, timeoutMs: 4000 }).catch(() => ({ data: {} }));
+    const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, st, { gapMs: 150, retries: 2, timeoutMs: 10000 }).catch(() => ({ data: {} }));
     const map = (rawRes && rawRes.data) || {};
     const _hasUsefulRec = (r) => !!(r && (r.Brand || r.brand) && (r.price != null || (Array.isArray(r.Offers) && r.Offers[0] && r.Offers[0].Listing != null)) && ((Array.isArray(r.bsr) && r.bsr.length) || (Array.isArray(r.BSR) && r.BSR.length)));
     const missing = chunk.filter((a) => !_hasUsefulRec(map[a]));
-    const dpMap = {};
-    if (missing.length) {
-      let cur = 0;
-      const workers = Array.from({ length: Math.min(3, missing.length) }, async () => {
-        while (cur < missing.length) {
-          const a = missing[cur++];
-          const dp = await fetchAndParseDetailHttp(a, st).catch(() => null);
-          if (dp) dpMap[a] = dp;
-        }
-      });
-      await Promise.all(workers);
-    }
+    const dpMap = missing.length ? await hcFetchDetailsReliable(missing, st) : {};
     for (const a of chunk) {
       const rec = _hasUsefulRec(map[a]) ? map[a] : null;
       const tmp = { asin: a, site: st };
