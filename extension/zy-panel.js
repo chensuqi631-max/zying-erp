@@ -245,6 +245,7 @@ try {
     ifast: { ok: false, shops: [], sites: [] },
     tokens: { activeId: null, accounts: [] },   // ★ 智赢多账号（ERP /api/zy/tokens）
     siteStats: null,                            // ★ 各站点 大排名/配送方式（ERP /api/zy/asin-sites）
+    searchTerms: null,                          // ★ 商品核心搜索词（ERP /api/zy/search-terms）
     listing: null,                              // ★ 各站点已上架记录（ERP /api/listing/check）
     panelBox: (SET.panelBox || null),           // ★ 面板位置/尺寸（拖动/缩放后记忆）
     shopsSel: {}, bg: [], bgStat: {}, accounts: [], accSel: {}, product: null,
@@ -483,9 +484,10 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
             if (j && j.ok) { S.listing[st] = { duplicated: !!j.duplicated, where: j.where || [] }; render(); }
           }).catch(function () {});
         });
-        if (siteList0.length && asin) {
-          erp('GET', '/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + siteList0.join(',')).then(function (j) {
-            if (j && j.ok) { S.siteStats = j.items || {}; render(); }
+        var allSites6 = ['uk', 'de', 'fr', 'it', 'es', 'au'];
+        if (asin) {
+          erp('GET', '/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + allSites6.join(',')).then(function (j) {
+            if (j && j.ok) { S.siteStats = j.items || {}; if (!S.bgSiteStats) S.bgSiteStats = j.items || {}; render(); }
           }).catch(function () {});
         }
       } catch (e) {}
@@ -613,6 +615,9 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
           }).catch(function () {});
           erp('GET', '/api/ifast/asin-status?asin=' + encodeURIComponent(S.asin)).then(function (j4) {
             if (j4 && j4.ok) { S.ifastAsin = j4.items || {}; S.ifastAsinLive = !!j4.live; S.ifastAsinErr = j4.liveError || ''; render(); }
+          }).catch(function () {});
+          erp('GET', '/api/zy/search-terms?asin=' + encodeURIComponent(S.asin) + '&site=' + encodeURIComponent(S.site)).then(function (j5) {
+            if (j5 && j5.ok) { S.searchTerms = j5.items || []; render(); }
           }).catch(function () {});
         })();
       } catch (eBGE) {}
@@ -1427,7 +1432,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         var it = src[sg[1]] || null;
         var m = it ? (BG[it.status] || { t: it.status, c: '#8c8c8c', bg: '#1f1f26', b: '#444' }) : null;
         var __sk = String(sg[0]).toLowerCase();
-        var __st = (S.bgSiteStats || {})[__sk] || null;
+        var __st = (S.bgSiteStats && S.bgSiteStats[__sk]) || (S.siteStats && S.siteStats[__sk]) || null;
         if (__sk === String(S.site || '').toLowerCase()) {
           var __curV = (S.variants || []).filter(function (v) { return v.asin === S.asin; })[0] || (S.variants || [])[0] || null;
           var __pRank = null;
@@ -1450,8 +1455,11 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         }
         var __lst = (S.bgSiteListed || {})[__sk] || null;
         var ful = __st ? (__st.amazonSell ? 'AMZ' : (__st.fulfill || '—')) : '—';
-        var rk = (__st && __st.rankParent != null) ? ('#' + Number(__st.rankParent).toLocaleString('en-US')) : '—';
-        var pr = (__st && __st.price != null) ? (__st.price + ' ' + (__st.currency || '')) : '—';
+        var __checked = !!(__st && (__st.noRank || __st.price != null || __st.fulfill || __st.amazonSell));
+        var rk = (__st && __st.rankParent != null)
+          ? ('#' + Number(__st.rankParent).toLocaleString('en-US') + (__st.rankFromParent ? '(父)' : ''))
+          : ((__st && !__st.error && !__st.unavailable && __checked) ? '无排名' : '—');
+        var pr = (__st && __st.price != null) ? (__st.price + ' ' + (__st.currency || '')) : ((__st && __st.unavailable) ? '无货' : '—');
         var __if = (S.ifastAsin || {})[__sk] || null;
         var IF_MAP = { 0: '待上传', 10: '检查中', 20: '已上架', 30: '失败', 40: '暂停' };
         var lsd = __if ? ((__if.statusText || IF_MAP[__if.itemStatus] || '已上架') + (__if.storeName ? (' · ' + __if.storeName) : '')) : '未上架';
@@ -1606,12 +1614,13 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
           var sk = (ab === 'GB' ? 'uk' : ab.toLowerCase());
           var st = S.siteStats ? S.siteStats[sk] : null;
           if (st && !st.error) {
-            var rp = (st.rankParent != null) ? ('#' + Number(st.rankParent).toLocaleString('en-US')) : '未上榜';
+            var rp = (st.rankParent != null) ? ('#' + Number(st.rankParent).toLocaleString('en-US') + (st.rankFromParent ? '(父)' : '')) : '无排名';
             var fm = st.amazonSell ? 'AMZ自营' : (st.fulfill || '-');
             var fmColor = st.amazonSell ? '#c9a227' : (st.fulfill === 'FBA' ? '#3f8600' : (st.fulfill === 'FBM' ? '#2f6fed' : '#8c8c8c'));
             statB += '<span class="note" title="该站点大排名">· 大类 ' + rp + '</span>'
               + '<span class="note" style="color:' + fmColor + ';font-weight:600" title="配送方式">· ' + esc(fm) + '</span>';
             if (st.price != null) statB += '<span class="note">· ' + esc(st.price) + ' ' + esc(st.currency || '') + '</span>';
+            else if (st.unavailable) statB += '<span class="note">· 无货</span>';
           } else if (S.siteStats) {
             statB += '<span class="note" title="该站点没有数据">· 无该站数据</span>';
           } else {
@@ -1645,6 +1654,24 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       + '<span class="note">跟卖方案 <b style="color:#e7eaf0">' + esc(shopName || '-') + '</b></span>'
       + '<span class="note">库存/备货 见设置</span></div>'
       + '<div class="note">上架时按所选店铺的站点提交；跟卖方案用默认（见 ⑦）</div></div>';
+
+    /* 🔍 搜索词 / 关键词（智赢 SearchTerm） */
+    if (S.searchTerms && S.searchTerms.length) {
+      html += '<div class="sec"><h4>🔍 核心搜索词 <span class="note">共 ' + S.searchTerms.length + ' 个（' + esc(S.site.toUpperCase()) + '）</span></h4>';
+      html += S.searchTerms.slice(0, 8).map(function (kw) {
+        var meta = [];
+        if (kw.rank != null) meta.push('词排名 #' + kw.rank);
+        if (kw.competeCount != null) meta.push('竞品 ' + kw.competeCount);
+        if (kw.page != null && kw.sort != null) meta.push('P' + kw.page + '-' + kw.sort);
+        return '<div class="row" style="margin:2px 0">'
+          + '<b>' + esc(kw.term) + '</b>'
+          + (kw.translate ? ('<span class="note">（' + esc(kw.translate) + '）</span>') : '')
+          + '<span style="margin-left:auto"></span>'
+          + (meta.length ? ('<span class="note">' + esc(meta.join(' · ')) + '</span>') : '')
+          + '</div>';
+      }).join('');
+      html += '</div>';
+    }
 
     /* 🏪 店铺管理：智赢账号（登录/切换）+ 亚马逊店铺（站点/BG） */
     var tokLis = (S.tokens && S.tokens.accounts) || [];

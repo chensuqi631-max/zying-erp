@@ -18,7 +18,7 @@
     OK: { t: '可售', c: '#237804', bg: '#f6ffed', b: '#b7eb8f' },
     APPROVAL_REQUIRED: { t: '需批准', c: '#d46b08', bg: '#fffbe6', b: '#ffd591' },
     NOT_ELIGIBLE: { t: '不可售', c: '#cf1322', bg: '#fff1f0', b: '#ffa39e' },
-    ASIN_NOT_FOUND: { t: 'ASIN无', c: '#595959', bg: '#f5f5f5', b: '#d9d9d9' },
+    ASIN_NOT_FOUND: { t: '无此ASIN', c: '#595959', bg: '#f5f5f5', b: '#d9d9d9' },
     ERROR: { t: '失败', c: '#cf1322', bg: '#fff1f0', b: '#ffa39e' },
   };
 
@@ -126,18 +126,32 @@
 
   /* ---------- 缓存 ---------- */
   var TTL = 10 * 60 * 1000;
-  function cacheKey(a) { return 'zyl2_' + siteOf() + '_' + a; }
+  function cacheKey(a) { return 'zyl3_' + siteOf() + '_' + a; }
+  function hasAnyBg(v) {
+    if (!v) return false;
+    if (v.bg && v.bg.status && v.bg.status !== 'ERROR') return true;
+    var bs = v.bgSites || {};
+    for (var k in bs) { if (bs[k] && bs[k].status && bs[k].status !== 'ERROR') return true; }
+    var mx = v.siteMatrix || {};
+    for (var s in mx) { if (mx[s] && mx[s].bg && mx[s].bg !== 'ERROR') return true; }
+    return false;
+  }
   function cacheGet(a) {
     try {
       var raw = sessionStorage.getItem(cacheKey(a));
       if (!raw) return null;
       var o = JSON.parse(raw);
-      if (!o || !o.at || (Date.now() - o.at) > TTL) return null;
+      var ttl = (o && o.ttl) || TTL;
+      if (!o || !o.at || (Date.now() - o.at) > ttl) return null;
+      if (!hasAnyBg(o.v)) return null;
       return o.v;
     } catch (e) { return null; }
   }
   function cacheSet(a, v) {
-    try { sessionStorage.setItem(cacheKey(a), JSON.stringify({ at: Date.now(), v: v })); } catch (e) {}
+    try {
+      var ttl = hasAnyBg(v) ? TTL : 30 * 1000;
+      sessionStorage.setItem(cacheKey(a), JSON.stringify({ at: Date.now(), ttl: ttl, v: v }));
+    } catch (e) {}
   }
 
   function cardDomMeta(node) {
@@ -149,6 +163,56 @@
       if (imgEl) img = imgEl.getAttribute('src') || '';
     } catch (e) {}
     return { title: title, img: img };
+  }
+
+  /* ★ 2026-11-29 列表页 DOM 0ms 直读：当前站 售价 / Prime(FBA) / 品牌，先渲染，后台再补齐 */
+  var CUR_BY_SITE = { uk: 'GBP', de: 'EUR', fr: 'EUR', it: 'EUR', es: 'EUR', au: 'AUD', us: 'USD' };
+  function parseDomPrice(txt) {
+    var s = String(txt || '').replace(/[^\d.,]/g, '');
+    if (!s) return null;
+    var lastC = s.lastIndexOf(','), lastD = s.lastIndexOf('.');
+    if (lastC > lastD) s = s.replace(/\./g, '').replace(',', '.');
+    else s = s.replace(/,/g, '');
+    var n = parseFloat(s);
+    return isFinite(n) && n > 0 ? n : null;
+  }
+  function domInfo(node, asin) {
+    var st = siteOf();
+    var info = { asin: asin, _fromDom: true, siteMatrix: {} };
+    try {
+      var pEl = node.querySelector('.a-price:not(.a-text-price) .a-offscreen') || node.querySelector('.a-price .a-offscreen');
+      var price = pEl ? parseDomPrice(pEl.textContent) : null;
+      var prime = !!node.querySelector('i.a-icon-prime, .a-icon-prime, [aria-label*="Prime" i], .s-prime');
+      var bEl = node.querySelector('[data-cy="title-recipe"] h2.a-size-mini span, .s-title-instructions-style h2 span, h5 .a-size-base-plus');
+      var brand = bEl ? String(bEl.textContent || '').replace(/^\s*(by|von|de|di|par)\s+/i, '').trim() : '';
+      if (brand && brand.length <= 40) info.brand = brand;
+      if (price != null) { info.price = price; info.currency = CUR_BY_SITE[st] || null; }
+      if (prime) info.isFba = true;
+      info.siteMatrix[st] = {
+        site: st, abbr: st === 'uk' ? 'GB' : st.toUpperCase(), label: st.toUpperCase(),
+        exists: true, price: price, currency: price != null ? (CUR_BY_SITE[st] || null) : null,
+        fulfill: prime ? 'FBA' : null, rankParent: null, _dom: true,
+      };
+    } catch (e) {}
+    return info;
+  }
+  /* 后端结果与 DOM 结果合并：后端有值优先，后端缺失时保留 DOM 值 */
+  function mergeDomInfo(info, dom) {
+    if (!dom) return info;
+    if (!info) return dom;
+    if (!info.brand && dom.brand) info.brand = dom.brand;
+    if (info.price == null && dom.price != null) { info.price = dom.price; info.currency = info.currency || dom.currency; }
+    if (info.isFba == null && dom.isFba != null) info.isFba = dom.isFba;
+    var st = siteOf();
+    var d = dom.siteMatrix && dom.siteMatrix[st];
+    if (d) {
+      info.siteMatrix = info.siteMatrix || {};
+      var r = info.siteMatrix[st] || { site: st, abbr: d.abbr, label: d.label, exists: true };
+      if (r.price == null && d.price != null) { r.price = d.price; r.currency = r.currency || d.currency; }
+      if (!r.fulfill && !r.amazonSell && d.fulfill) r.fulfill = d.fulfill;
+      info.siteMatrix[st] = r;
+    }
+    return info;
   }
 
   function buildSearchUrls(asin, meta) {
@@ -209,7 +273,8 @@
       var abbr = row.abbr || (st === 'uk' ? 'GB' : st.toUpperCase());
       var bgSrc = row.bg ? { status: row.bg, title: row.bgTitle || '' } : ((info.bgSites && info.bgSites[abbr]) || (info.bg && String(info.bg.abbr || '').toUpperCase() === abbr ? info.bg : null));
       var bgStatusVal = bgSrc && bgSrc.status ? bgSrc.status : null;
-      var missingAsin = (row.exists === false) || (bgStatusVal === 'ASIN_NOT_FOUND');
+      var hasAnyLive = !!(row.price != null || row.fulfill || row.amazonSell || row.rankParent != null || (bgStatusVal && bgStatusVal !== 'ASIN_NOT_FOUND' && bgStatusVal !== 'ERROR'));
+      var missingAsin = !hasAnyLive && ((row.exists === false) || (bgStatusVal === 'ASIN_NOT_FOUND'));
       var asinCell = missingAsin
         ? '<span style="color:#999">无ASIN</span>'
         : ('<a href="' + esc('https://www.' + (SITE_DOMAINS[st] || ('amazon.' + st)) + '/dp/' + asin) + '" target="_blank" rel="noopener" style="color:#1677ff;text-decoration:none">' + esc(asin) + '</a>');
@@ -222,7 +287,10 @@
       }
       var fulTxt = row.amazonSell ? 'AMZ' : (row.fulfill || '—');
       var fulCol = fulTxt === 'AMZ' ? '#1677ff' : (fulTxt === 'FBA' ? '#cf1322' : (fulTxt === 'FBM' ? '#237804' : '#999'));
-      var rkTxt = row.rankParent != null ? ('#' + Number(row.rankParent).toLocaleString('en-US')) : '—';
+      var siteChecked = !!(row.noRank || row.price != null || row.fulfill || row.amazonSell || info._mxDone);
+      var rkHtml = row.rankParent != null
+        ? (esc('#' + Number(row.rankParent).toLocaleString('en-US')) + (row.rankFromParent ? '<span style="color:#888;font-size:9px;margin-left:1px" title="子变体无独立排名，已借用父体排名">(父)</span>' : ''))
+        : ((!missingAsin && !row.unavailable && siteChecked) ? '<span style="color:#aaa">无排名</span>' : '—');
       var prTxt = row.price != null ? (esc(row.price) + ' ' + esc(row.currency || '')) : (row.unavailable ? '<span style="color:#999">无货</span>' : '—');
 
       var tmHtml = '<span style="color:#aaa">—</span>';
@@ -246,15 +314,29 @@
         '<td><b>' + esc(row.label || st.toUpperCase()) + '</b>' + (isCur ? '<span style="color:#1677ff;font-size:9px;margin-left:2px">●</span>' : '') + '</td>' +
         '<td>' + bgHtml + '</td>' +
         '<td style="color:' + fulCol + ';font-weight:600">' + esc(fulTxt) + '</td>' +
-        '<td>' + esc(rkTxt) + '</td>' +
+        '<td>' + rkHtml + '</td>' +
         '<td>' + prTxt + '</td>' +
         '<td>' + tmHtml + '</td>' +
         '<td style="color:' + ifCol + '">' + esc(ifTxt) + '</td>' +
       '</tr>';
     }).join('');
+    var ALL6_BTN = ['uk', 'de', 'fr', 'it', 'es', 'au'];
+    var _missSites = ALL6_BTN.filter(function (st) {
+      var r = mx[st];
+      if (!r) return true;
+      if (r.exists === false || r.unavailable) return false;
+      return r.price == null || (!r.fulfill && !r.amazonSell) || (r.rankParent == null && !r.noRank);
+    });
+    var _missBg = ['uk', 'de', 'fr', 'it', 'es'].some(function (st) {
+      var r = mx[st];
+      return !r || !r.bg || r.bg === 'ERROR';
+    });
+    var _btnLabel = info._mxLoading
+      ? '补全中…'
+      : ((_missSites.length || _missBg) ? '⟳ 补全数据' : '✓ 数据完整');
     var mxHtml = '<div class="zyl-mx-wrap">' +
       '<div class="zyl-mx-hd"><span>各国家站点实时数据</span>' +
-      '<button type="button" class="zyl-btn" data-mx-refresh="' + esc(asin) + '" style="padding:0 6px;line-height:15px;font-size:10px">' + (info._mxDone ? '✓ 已全站补全' : (info._mxLoading ? '自动补全中…' : '⟳ 补全全站')) + '</button></div>' +
+      '<button type="button" class="zyl-btn" data-mx-refresh="' + esc(asin) + '" title="二次补全缺失/获取失败的站点数据与BG（已完整时点击可强制重拉）" style="padding:0 6px;line-height:15px;font-size:10px">' + _btnLabel + '</button></div>' +
       '<div class="zyl-mx-scroll"><table class="zyl-mx-tbl"><thead><tr><th>ASIN</th><th>国家</th><th>BG</th><th>配送</th><th>排名</th><th>售价</th><th>商标</th><th>ifast上架</th></tr></thead><tbody>' + mxRows + '</tbody></table></div>' +
     '</div>';
 
@@ -291,26 +373,51 @@
         ev.preventDefault(); ev.stopPropagation();
         var a = btn.getAttribute('data-mx-refresh');
         if (!a) return;
+        var mxCur = info.siteMatrix || {};
+        var ALL6 = ['uk', 'de', 'fr', 'it', 'es', 'au'];
+        /* ★ 2026-11-29 仅补全获取失败或缺失的站点数据 + 缺失/失败的 BG */
+        var failedSites = ALL6.filter(function (st) {
+          var r = mxCur[st];
+          if (!r) return true;
+          if (r.exists === false || r.unavailable) return false;
+          return r.price == null || (!r.fulfill && !r.amazonSell) || (r.rankParent == null && !r.noRank);
+        });
+        var needBg = ['uk', 'de', 'fr', 'it', 'es'].some(function (st) {
+          var r = mxCur[st];
+          return !r || !r.bg || r.bg === 'ERROR';
+        });
+        var reqSites = failedSites.length ? failedSites : ALL6;
+        var reqBg = failedSites.length ? needBg : true;
         btn.disabled = true;
-        btn.textContent = '抓取中…';
-        send('ZY_ASIN_SITES_FULL', { asin: a, sites: 'uk,de,fr,it,es,au', brand: info.brand || '' }, function (res) {
+        btn.textContent = '补全中…';
+        send('ZY_ASIN_SITES_FULL', { asin: a, sites: reqSites.join(','), brand: info.brand || '', fresh: true, withBg: reqBg }, function (res) {
           btn.disabled = false;
-          if (!res || !res.ok) { btn.textContent = '⟳ 重试'; return; }
+          if (!res || !res.ok) { btn.textContent = '⟳ 重试补全'; return; }
           var mx0 = info.siteMatrix || {};
           var ss0 = res.siteStats || {};
+          var bg0 = res.bgSites || {};
           var if0 = res.ifast || {};
           var tm0 = res.tm || {};
-          ['uk', 'de', 'fr', 'it', 'es', 'au'].forEach(function (st) {
-            var cur = mx0[st] || { site: st, abbr: st === 'uk' ? 'GB' : st.toUpperCase(), label: st.toUpperCase() };
+          info.bgSites = Object.assign({}, info.bgSites || {}, bg0);
+          ALL6.forEach(function (st) {
+            var abbr = st === 'uk' ? 'GB' : st.toUpperCase();
+            var cur = mx0[st] || { site: st, abbr: abbr, label: st.toUpperCase() };
             var sv = ss0[st];
             if (sv && sv.error === '无数据') {
               cur.exists = false;
             } else if (sv && !sv.error) {
               cur.exists = true;
-              if (sv.rankParent != null) cur.rankParent = sv.rankParent;
-              if (sv.price != null) { cur.price = sv.price; cur.currency = sv.currency || cur.currency; }
+              cur.unavailable = !!sv.unavailable;
+              if (sv.rankParent != null) { cur.rankParent = sv.rankParent; cur.rankFromParent = !!sv.rankFromParent; cur.noRank = false; }
+              else if (sv.noRank) { cur.noRank = true; }
+              if (sv.price != null) { cur.price = sv.price; cur.currency = sv.currency || cur.currency; cur.unavailable = false; }
               if (sv.amazonSell) cur.amazonSell = true;
-              if (sv.fulfill || sv.amazonSell) cur.fulfill = sv.amazonSell ? 'AMZ' : sv.fulfill;
+              if (sv.fulfill || sv.amazonSell) { cur.fulfill = sv.amazonSell ? 'AMZ' : sv.fulfill; cur.unavailable = false; }
+            }
+            var bv = bg0[abbr];
+            if (bv && bv.status && bv.status !== 'ERROR') {
+              cur.bg = bv.status;
+              cur.bgTitle = (bv.name ? bv.name + ' ' : '') + (bv.at || '');
             }
             if (if0[st]) cur.ifast = if0[st];
             if (tm0[st]) cur.tm = tm0[st];
@@ -365,7 +472,8 @@
           } else if (sv && !sv.error) {
             cur.exists = true;
             cur.unavailable = !!sv.unavailable;
-            if (sv.rankParent != null) cur.rankParent = sv.rankParent;
+            if (sv.rankParent != null) { cur.rankParent = sv.rankParent; cur.rankFromParent = !!sv.rankFromParent; cur.noRank = false; }
+            else if (sv.noRank) { cur.noRank = true; }
             if (sv.price != null) { cur.price = sv.price; cur.currency = sv.currency || cur.currency; cur.unavailable = false; }
             if (sv.amazonSell) cur.amazonSell = true;
             if (sv.fulfill || sv.amazonSell) { cur.fulfill = sv.amazonSell ? 'AMZ' : sv.fulfill; cur.unavailable = false; }
@@ -461,7 +569,10 @@
       if (cached) { ensureBlock(c, cached); return; }
       if (processed[c.asin]) return;
       processed[c.asin] = true;
-      ensureBlock(c, null);   // 先占位显示"检测中"
+      ensureBlock(c, null);
+      /* ★ 0ms 首屏：先用页面 DOM 已有的 售价/Prime/品牌 渲染当前站这一行 */
+      c.dom = domInfo(c.node, c.asin);
+      try { var b0 = blockOf(c.node); if (b0) { renderBlock(b0, c.dom); b0.setAttribute('data-zyl', '1'); } } catch (eDom) {}
       todo.push(c);
     });
 
@@ -482,6 +593,7 @@
           chunk.forEach(function (c) {
             var info = res.items[c.asin];
             if (!info) { var b0 = blockOf(c.node); if (b0) b0.style.display = 'none'; return; }
+            info = mergeDomInfo(info, c.dom);
             cacheSet(c.asin, info);
             var b = blockOf(c.node);
             renderBlock(b, info);
@@ -537,7 +649,7 @@
       }
     });
   } catch (e) {}
-  setTimeout(run, 1500);
+  setTimeout(run, 300);
   var lastRun = 0;
   function throttledRun() {
     var now = Date.now();

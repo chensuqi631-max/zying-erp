@@ -1,0 +1,271 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const BASE_URL = 'https://www.sellersprite.com';
+const EXT_VER = '5.0.6';
+const EXT_ID = 'ecanjpklimgeijdcdpdfoooofephbbln';
+
+const SITE_CURRENCY = {
+  uk: 'GBP', gb: 'GBP', de: 'EUR', fr: 'EUR', it: 'EUR', es: 'EUR',
+  au: 'AUD', us: 'USD', ca: 'CAD', jp: 'JPY', mx: 'MXN', in: 'INR',
+};
+
+const SITE_MAP = {
+  uk: 'UK', gb: 'UK', de: 'DE', fr: 'FR', it: 'IT', es: 'ES',
+  au: 'AU', us: 'US', ca: 'CA', jp: 'JP',
+};
+
+let _authCache = { path: null, mtimeMs: 0, auth: null };
+
+function candidateAuthPaths() {
+  const list = [];
+  if (process.env.SS_AUTH_FILE) list.push(process.env.SS_AUTH_FILE);
+  if (process.env.ZYING_DATA) list.push(path.join(process.env.ZYING_DATA, 'ss-auth.json'));
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  if (home) list.push(path.join(home, 'ss-auth.json'));
+  return list;
+}
+
+function readAuth() {
+  for (const p of candidateAuthPaths()) {
+    try {
+      const st = fs.statSync(p);
+      if (_authCache.path === p && _authCache.mtimeMs === st.mtimeMs && _authCache.auth) {
+        return _authCache.auth;
+      }
+      const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const token = (j && j.user && j.user.token) || j.token || '';
+      const fp = (j && j.fp && j.fp.value) || j.authFp || '';
+      if (token && fp) {
+        const auth = {
+          path: p,
+          token: String(token),
+          fp: String(fp),
+          fpExpire: (j && j.fp && j.fp.expire) || null,
+          email: (j && j.user && j.user.email) || null,
+          nickname: (j && j.user && j.user.nickname) || null,
+          guest: !!(j && j.user && j.user.guest),
+        };
+        _authCache = { path: p, mtimeMs: st.mtimeMs, auth };
+        return auth;
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+function normalizeItem(raw, site) {
+  if (!raw || typeof raw !== 'object') return null;
+  const asin = String(raw.asin || raw.ASIN || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{10}$/.test(asin)) return null;
+  const st = String(site || 'uk').toLowerCase();
+  const currency = SITE_CURRENCY[st] || null;
+
+  const priceNum = raw.price != null && raw.price !== '' && isFinite(Number(raw.price)) && Number(raw.price) > 0
+    ? Number(raw.price) : null;
+
+  const fulRaw = String(raw.fulfillment || '').trim().toUpperCase();
+  let fulfill = null;
+  let amazonSell = false;
+  if (fulRaw === 'AMZ' || fulRaw === 'AMAZON') {
+    fulfill = 'AMZ';
+    amazonSell = true;
+  } else if (fulRaw === 'FBA') {
+    fulfill = 'FBA';
+  } else if (fulRaw === 'FBM') {
+    fulfill = 'FBM';
+  }
+
+  let rankParent = null;
+  let rankChild = null;
+  let catParent = null;
+  let catChild = null;
+  const bsrOut = [];
+  if (Array.isArray(raw.bsr_list) && raw.bsr_list.length) {
+    for (const b of raw.bsr_list) {
+      const rk = b && b.rank != null && isFinite(Number(b.rank)) && Number(b.rank) > 0 ? Number(b.rank) : null;
+      const cat = (b && (b.label || b.cat || b.title)) ? String(b.label || b.cat || b.title).trim() : '';
+      if (rk != null) bsrOut.push({ rank: rk, cat, category: cat, main: !!(b && b.main) });
+    }
+    const mainB = bsrOut.find((x) => x.main) || bsrOut[0];
+    const subB = bsrOut.find((x) => x !== mainB) || null;
+    if (mainB) { rankParent = mainB.rank; catParent = mainB.cat || null; }
+    if (subB) { rankChild = subB.rank; catChild = subB.cat || null; }
+  }
+  if (rankParent == null && raw.bsr != null && isFinite(Number(raw.bsr)) && Number(raw.bsr) > 0) {
+    rankParent = Number(raw.bsr);
+    catParent = raw.bsr_label ? String(raw.bsr_label).trim() : null;
+    if (!bsrOut.length) bsrOut.push({ rank: rankParent, cat: catParent || '', category: catParent || '', main: true });
+  }
+
+  return {
+    asin,
+    parent: raw.parent ? String(raw.parent).trim().toUpperCase() : null,
+    site: st,
+    brand: raw.brand ? String(raw.brand).trim() : null,
+    title: raw.title ? String(raw.title).trim() : null,
+    image: raw.image || raw.image_zoom || null,
+    price: priceNum,
+    currency: priceNum != null ? currency : null,
+    fulfill,
+    amazonSell,
+    isFba: fulfill === 'FBA' ? true : (fulfill === 'FBM' ? false : null),
+    rankParent,
+    rankChild,
+    catParent,
+    catChild,
+    bsr: bsrOut,
+    sellers: raw.sellers != null && isFinite(Number(raw.sellers)) ? Number(raw.sellers) : null,
+    sellerId: raw.seller_id ? String(raw.seller_id).trim() : null,
+    sellerName: raw.seller_name ? String(raw.seller_name).trim() : null,
+    unavailable: !!raw.unavailable,
+    weight: raw.weight || null,
+    dimensions: raw.dimensions || null,
+    rating: raw.rating != null && isFinite(Number(raw.rating)) ? Number(raw.rating) : null,
+    reviews: raw.reviews != null && isFinite(Number(raw.reviews)) ? Number(raw.reviews) : null,
+    firstAvailable: raw.first_available_day || null,
+    source: 'sellersprite',
+  };
+}
+
+async function fetchAsinsChunk(chunk, site, opts) {
+  const auth = readAuth();
+  if (!auth) return { ok: false, error: 'NO_SS_AUTH', items: {} };
+  const st = String(site || 'uk').toLowerCase();
+  const stUp = SITE_MAP[st] || st.toUpperCase();
+  const timeoutMs = (opts && opts.timeoutMs) || 8000;
+  const qs = new URLSearchParams({
+    asins: chunk.join(','),
+    version: EXT_VER,
+    language: 'en',
+    extension: EXT_ID,
+    source: 'extension',
+  });
+  const url = `${BASE_URL}/v2/extension/asin/${stUp}?${qs.toString()}`;
+  const t0 = Date.now();
+  try {
+    const r = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'Auth-Token': auth.token,
+        'Auth-FP': auth.fp,
+        'Random-Token': crypto.randomUUID(),
+        'Accept': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await r.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) {}
+    const ms = Date.now() - t0;
+    if (r.status !== 200 || !json) {
+      return { ok: false, status: r.status, ms, error: (json && json.message) || ('HTTP ' + r.status), items: {} };
+    }
+    if (json.code && String(json.code) !== 'OK' && String(json.code) !== '200') {
+      return { ok: false, status: r.status, code: json.code, ms, error: json.message || String(json.code), items: {} };
+    }
+    const list = Array.isArray(json.data) ? json.data : (Array.isArray(json) ? json : []);
+    const items = {};
+    for (const raw of list) {
+      const n = normalizeItem(raw, st);
+      if (n) items[n.asin] = n;
+    }
+    return { ok: true, status: r.status, ms, count: Object.keys(items).length, items };
+  } catch (e) {
+    return { ok: false, status: 0, ms: Date.now() - t0, error: String((e && e.message) || e), items: {} };
+  }
+}
+
+/** 批量拉取单个站点（自动按 20/批并发分片） */
+async function fetchAsins(asins, site, opts) {
+  const list = [...new Set((asins || []).map((a) => String(a || '').trim().toUpperCase()).filter((a) => /^[A-Z0-9]{10}$/.test(a)))];
+  if (!list.length) return { ok: true, site: String(site || 'uk').toLowerCase(), ms: 0, count: 0, items: {} };
+  const t0 = Date.now();
+  const chunks = [];
+  for (let i = 0; i < list.length; i += 20) chunks.push(list.slice(i, i + 20));
+  const results = await Promise.all(chunks.map((c) => fetchAsinsChunk(c, site, opts)));
+  const items = {};
+  let anyOk = false;
+  let lastErr = null;
+  for (const r of results) {
+    if (r.ok) anyOk = true;
+    else if (r.error) lastErr = r.error;
+    if (r.items) Object.assign(items, r.items);
+  }
+  /* ★ 2026-11-29 子变体无独立 BSR 时，自动批量查父 ASIN(parent) 借用大类排名 */
+  if (!opts || opts.parentFallback !== false) {
+    const needParent = [];
+    const parentSet = new Set();
+    for (const it of Object.values(items)) {
+      if (it && it.rankParent == null && it.parent && /^[A-Z0-9]{10}$/.test(it.parent) && it.parent !== it.asin) {
+        needParent.push(it);
+        if (!items[it.parent]) parentSet.add(it.parent);
+      }
+    }
+    if (needParent.length) {
+      const pMap = {};
+      for (const it of Object.values(items)) if (it && it.rankParent != null) pMap[it.asin] = it;
+      const pList = [...parentSet];
+      if (pList.length) {
+        const pChunks = [];
+        for (let i = 0; i < pList.length; i += 20) pChunks.push(pList.slice(i, i + 20));
+        const pRes = await Promise.all(pChunks.map((c) => fetchAsinsChunk(c, site, opts)));
+        for (const pr of pRes) if (pr && pr.items) Object.assign(pMap, pr.items);
+      }
+      for (const it of needParent) {
+        const pIt = pMap[it.parent];
+        if (pIt && pIt.rankParent != null) {
+          it.rankParent = pIt.rankParent;
+          it.catParent = it.catParent || pIt.catParent || null;
+          if (it.rankChild == null && pIt.rankChild != null) { it.rankChild = pIt.rankChild; it.catChild = it.catChild || pIt.catChild || null; }
+          if ((!it.bsr || !it.bsr.length) && Array.isArray(pIt.bsr) && pIt.bsr.length) it.bsr = pIt.bsr;
+          it.rankFromParent = true;
+        }
+      }
+    }
+  }
+  return {
+    ok: anyOk,
+    site: String(site || 'uk').toLowerCase(),
+    ms: Date.now() - t0,
+    requested: list.length,
+    count: Object.keys(items).length,
+    error: anyOk ? null : lastErr,
+    items,
+  };
+}
+
+/** 并发拉取多个站点 */
+async function fetchMultiSites(asins, sites, opts) {
+  const stList = (sites || ['uk', 'de', 'fr', 'it', 'es']).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean);
+  const t0 = Date.now();
+  const perSite = {};
+  const byAsin = {};
+  await Promise.all(stList.map(async (st) => {
+    const r = await fetchAsins(asins, st, opts);
+    perSite[st] = { ok: r.ok, ms: r.ms, count: r.count, error: r.error || null };
+    for (const [asin, item] of Object.entries(r.items || {})) {
+      byAsin[asin] = byAsin[asin] || {};
+      byAsin[asin][st] = item;
+    }
+  }));
+  return { ok: Object.values(perSite).some((x) => x.ok), ms: Date.now() - t0, perSite, byAsin };
+}
+
+function status() {
+  const auth = readAuth();
+  if (!auth) return { configured: false };
+  return {
+    configured: true,
+    path: auth.path,
+    email: auth.email,
+    nickname: auth.nickname,
+    guest: auth.guest,
+    fpExpire: auth.fpExpire,
+  };
+}
+
+module.exports = { readAuth, fetchAsins, fetchMultiSites, status };

@@ -12,8 +12,7 @@
  * 能力（实测）：
  *   amazon_acc.sum                  授权店铺列表
  *   zbig/APILimitStatus             配额
- *   zbig/MoreAboutAsin/v2/{site}    商品数据（品牌/制造商/BSR/变体/尺寸/重量/上架日/卖点/报价/卖家/月销/品牌备案）
- *   zbig/MoreAboutAsin/simple/{site} 标题 + 主图（每批 ≤2）
+ *   zbig/MoreAboutAsin/{site}       商品基础数据 v1（月销/品牌备案/建议站点，需 Categories）
  *   ZBig/BrandStatusWithSource      品牌各站点备案
  *   CmdHandler?cmd=amazon_hub_restriction.get  BG 门控检测（需可用 aid）
  */
@@ -21,6 +20,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
+let sellerSprite = null;
+try { sellerSprite = require('./sellersprite-api.js'); } catch (e) {}
 
 const DATA = process.env.ZYING_DATA || path.join(os.homedir(), '.zying-erp', 'data');
 const WASM_FILE = path.join(__dirname, 'tools', 'zy-security.wasm');
@@ -381,129 +382,167 @@ function _zbigRecord(ok, err) {
 
 /** 原始记录批量拉取（智赢原始结构，供 server 的 mergeZyApiRecord 直接合并）
  *  单批上限 20（实测 30 起 500）→ 内部分片 + 小间隔 */
+function _fmtSpriteDate(v) {
+  if (!v) return null;
+  if (typeof v === 'number' && v > 1e11) {
+    const d = new Date(v);
+    if (!isNaN(d.getTime())) {
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      return `${d.getUTCFullYear()}/${m}/${day}`;
+    }
+  }
+  const s = String(v).trim();
+  return s ? s.replace(/-/g, '/') : null;
+}
+
+/** 原始记录批量拉取（统一多源：卖家精灵 价格/排名/配送/品牌/重量尺寸 + 智赢 v1 月销/品牌备案）
+ *  单批上限 20 → 内部分片 */
 async function moreAboutAsinRaw(asins, site, opts) {
   const o = opts || {};
   const list = (asins || []).map((a) => String(a).toUpperCase()).filter((a) => /^[A-Z0-9]{10}$/.test(a));
-  if (!o.force && _zbigIsOpen()) return { data: {}, failedAsins: list, circuitOpen: true };
-  const gap = o.gapMs == null ? 120 : Math.max(0, Number(o.gapMs));
+  if (!list.length) return { data: {}, failedAsins: [], stat: { sprite: 0, v1: 0, fail: 0 } };
+  const gap = o.gapMs == null ? 80 : Math.max(0, Number(o.gapMs));
   const data = {};
   const failedAsins = [];
-  const retries = o.retries == null ? 2 : Math.max(0, Number(o.retries));
-  const stat = { v2ok: 0, v1: 0, v3: 0, fail: 0, fallbackBatches: 0 };
-  for (let i = 0; i < list.length; i += 20) {
-    const chunk = list.slice(i, i + 20);
-    let ok = false;
-    for (let attempt = 0; attempt <= retries && !ok; attempt++) {
-      try {
-        const r = await callAuto(AMZ, '/zbig/MoreAboutAsin/v2/' + site, chunk.map((a) => ({ asin: a })), 'POST', null, o.timeoutMs || 25000);
-        const d = (r.json && r.json.data) || {};
-        const got = Object.keys(d).length;
-        if (r.status === 200 && got > 0) {
-          for (const [asin, rec] of Object.entries(d)) if (rec && typeof rec === 'object') data[asin] = rec;
-          ok = true;
-          stat.v2ok += got;
-          _zbigRecord(true);
-        } else {
-          _zbigRecord(false, 'status=' + r.status);
-        }
-      } catch (e) { _zbigRecord(false, e && e.message); }
-      if (!ok && !_zbigIsOpen() && attempt < retries) await new Promise((r2) => setTimeout(r2, 600 * (attempt + 1)));
-      if (!ok && _zbigIsOpen()) break;
-    }
-    /* ★ 2026-11-25: v2 当前服务端固定 500「获取超时」→ 自动降级
-     *   v1（插件真实路径；需 Brand/Categories/FirstCategory/BSR）
-     *   + v3（尺寸/重量/变体/五点，无需额外参数）
-     *   合并结果字段口径与 server.js mergeZyApiRecord 对齐。 */
-    if (!ok) {
-      stat.fallbackBatches++;
-      const meta = o.meta || {};
-      const v1params = [];
-      for (const a of chunk) {
+  const retries = o.retries == null ? 1 : Math.max(0, Number(o.retries));
+  const stat = { sprite: 0, v1: 0, fail: 0 };
+  const meta = o.meta || {};
+
+  /* ① 卖家精灵批量直取（~200ms/批）：价格/排名/配送/品牌/卖家数/重量/尺寸/上架日 */
+  let spriteMap = {};
+  if (!o.skipSprite && sellerSprite) {
+    try {
+      const sr = await sellerSprite.fetchAsins(list, site, { timeoutMs: Math.min(6000, o.timeoutMs || 6000) });
+      if (sr && sr.ok && sr.items) spriteMap = sr.items;
+    } catch (e) {}
+  }
+
+  /* ② 智赢 v1 批量拉取（带上卖家精灵/调用方提供的真实 Brand + Categories + BSR）：月销 + 品牌备案 */
+  const skipV1 = !o.force && _zbigIsOpen();
+  const v1All = {};
+  if (!skipV1) {
+    for (let i = 0; i < list.length; i += 20) {
+      const chunk = list.slice(i, i + 20);
+      const v1params = chunk.map((a) => {
         const m = meta[a] || {};
-        if (!m.brand && !(m.categories && m.categories.length)) continue;
-        v1params.push({
+        const sp = spriteMap[a] || null;
+        const cat = (Array.isArray(m.categories) && m.categories.length)
+          ? m.categories
+          : (m.firstCategory ? [m.firstCategory] : (sp && sp.catParent ? [sp.catParent] : ['General']));
+        const bsrVal = m.bsr != null ? m.bsr : (sp && sp.rankParent != null ? sp.rankParent : undefined);
+        return {
           Asin: a,
-          Brand: m.brand || undefined,
-          Categories: m.categories || undefined,
-          FirstCategory: m.firstCategory || undefined,
-          BSR: m.bsr == null ? undefined : String(m.bsr).replace(/,/g, ''),
-        });
-      }
-      let v1d = {};
-      if (v1params.length) {
+          Brand: m.brand || (sp && sp.brand) || undefined,
+          Categories: cat,
+          FirstCategory: m.firstCategory || cat[0],
+          BSR: bsrVal == null ? undefined : String(bsrVal).replace(/,/g, ''),
+        };
+      });
+      let ok = false;
+      for (let attempt = 0; attempt <= retries && !ok; attempt++) {
         try {
-          const r1 = await callAuto(AMZ, '/zbig/MoreAboutAsin/' + site, v1params, 'POST', null, o.timeoutMs || 20000);
-          v1d = (r1.json && r1.json.data) || {};
-        } catch (e) {}
-      }
-      let v3d = {};
-      try {
-        const r3 = await callAuto(AMZ, '/zbig/MoreAboutAsin/v3/' + site, chunk.map((a) => ({ Asin: a })), 'POST', null, o.timeoutMs || 20000);
-        v3d = (r3.json && r3.json.data) || {};
-      } catch (e) {}
-      for (const a of chunk) {
-        const m1 = v1d[a] || {};
-        const m3 = v3d[a] || {};
-        const rec = {};
-        if (Object.keys(m3).length) {
-          for (const k of ['Variations', 'Dimensions', 'DimensionsUnit', 'PackageDimensions', 'PackageDimensionsUnit', 'BulletPoint', 'ShipByAmazon', 'Weight', 'WeightUnit', 'PackageWeight', 'PackageWeightUnit']) {
-            if (m3[k] !== undefined) rec[k] = m3[k];
+          const r1 = await callAuto(AMZ, '/zbig/MoreAboutAsin/' + site, v1params, 'POST', null, o.timeoutMs || 12000);
+          if (r1.status === 200 && r1.json && r1.json.data && typeof r1.json.data === 'object') {
+            Object.assign(v1All, r1.json.data);
+            ok = true;
+            _zbigRecord(true);
+          } else {
+            _zbigRecord(false, 'v1-status=' + r1.status);
           }
-          stat.v3++;
-        }
-        if (Object.keys(m1).length) {
-          if (m1.HasRecord !== undefined) rec.BrandHasRecord = m1.HasRecord === true;
-          if (m1.Sales !== undefined) rec.Sales = m1.Sales;
-          if (m1.BrandSources !== undefined) rec.BrandSources = m1.BrandSources;
-          if (m1.BrandSourceDetails !== undefined) rec.BrandSourceDetails = m1.BrandSourceDetails;
-          if (m1.SuggestMarket !== undefined) rec.SuggestMarket = m1.SuggestMarket;
-          rec._src = 'v1';
-          stat.v1++;
-        }
-        if (Object.keys(rec).length) data[a] = rec; else { failedAsins.push(a); stat.fail++; }
+        } catch (e) { _zbigRecord(false, e && e.message); }
+        if (!ok && !_zbigIsOpen() && attempt < retries) await new Promise((r2) => setTimeout(r2, 400 * (attempt + 1)));
+        if (!ok && _zbigIsOpen()) break;
       }
-      if (stat.v1 || stat.v3) _zbigRecord(true);
+      if (i + 20 < list.length && gap) await new Promise((r2) => setTimeout(r2, gap));
     }
-    if (i + 20 < list.length && gap) await new Promise((r2) => setTimeout(r2, gap));
+  }
+
+  /* ③ 合并卖家精灵 + 智赢 v1，字段口径与 mergeZyApiRecord 完全对齐 */
+  for (const a of list) {
+    const sp = spriteMap[a] || null;
+    const m1 = v1All[a] || {};
+    const rec = {};
+    if (sp) {
+      rec._src = 'sellersprite';
+      if (sp.brand) rec.Brand = sp.brand;
+      if (sp.title) rec.Title = sp.title;
+      if (sp.image) rec.Image = sp.image;
+      if (Array.isArray(sp.bsr) && sp.bsr.length) {
+        rec.BSR = sp.bsr.map((b) => ({ Title: b.cat || '', Rank: b.rank }));
+      }
+      if (sp.sellerId) rec.SellerId = sp.sellerId;
+      if (sp.sellerName) rec.SellerName = sp.sellerName;
+      if (sp.sellers != null) rec.SellerCount = sp.sellers;
+      if (sp.amazonSell) rec.ShipByAmazon = true;
+      else if (sp.fulfill === 'FBA' || sp.fulfill === 'FBM') rec.ShipByAmazon = false;
+      if (sp.price != null || sp.fulfill || sp.sellerId) {
+        rec.Offers = [{
+          SellerId: sp.sellerId || 'SP_BUYBOX',
+          SellerName: sp.sellerName || null,
+          Listing: sp.price != null ? sp.price : null,
+          Currency: sp.currency || null,
+          Shipping: null,
+          IsFba: sp.fulfill === 'FBA' || sp.amazonSell === true,
+          IsBuyBoxWinner: true,
+          IsPrime: sp.fulfill === 'FBA' || sp.amazonSell === true,
+        }];
+      }
+      if (sp.weight) rec.Weight = sp.weight;
+      if (sp.dimensions) rec.Dimensions = sp.dimensions;
+      const ft = _fmtSpriteDate(sp.firstAvailable);
+      if (ft) rec.FirstTime = ft;
+      if (sp.rating != null) rec.Rating = sp.rating;
+      if (sp.reviews != null) rec.Reviews = sp.reviews;
+      if (sp.unavailable) rec.Unavailable = true;
+      stat.sprite++;
+    }
+    if (Object.keys(m1).length) {
+      if (m1.HasRecord !== undefined) rec.BrandHasRecord = m1.HasRecord === true;
+      if (m1.Sales !== undefined) rec.Sales = m1.Sales;
+      if (m1.BrandSources !== undefined) rec.BrandSources = m1.BrandSources;
+      if (m1.BrandSourceDetails !== undefined) rec.BrandSourceDetails = m1.BrandSourceDetails;
+      if (m1.SuggestMarket !== undefined) rec.SuggestMarket = m1.SuggestMarket;
+      if (!rec._src) rec._src = 'v1';
+      stat.v1++;
+    }
+    if (Object.keys(rec).length) data[a] = rec;
+    else { failedAsins.push(a); stat.fail++; }
   }
   return { data, failedAsins, stat };
 }
 
-/** 商品数据（无浏览器）：品牌/制造商/BSR/变体/尺寸/重量/上架日/卖点/报价/卖家/月销/品牌备案
- *  ★ 单批上限 20（实测 40 条整批返回 0/500）→ 内部自动分片 */
-async function moreAboutAsin(asins, site) {
-  if (_zbigIsOpen()) return {};
-  const list = (asins || []).map((a) => String(a).toUpperCase());
+/** 商品基础数据（统一多源：卖家精灵 价格/排名/配送/品牌 + 智赢 v1 月销/品牌备案） */
+async function moreAboutAsin(asins, site, opts) {
+  const { data } = await moreAboutAsinRaw(asins, site, opts);
   const out = {};
-  for (let i = 0; i < list.length; i += 20) {
-    const chunk = list.slice(i, i + 20);
-    let d = {};
-    try {
-      const r = await callAuto(AMZ, '/zbig/MoreAboutAsin/v2/' + site, chunk.map((a) => ({ asin: a })), 'POST', null, 3500);
-      d = (r.json && r.json.data) || {};
-      _zbigRecord(r.status === 200 && Object.keys(d).length > 0, 'v2-' + r.status);
-    } catch (e) { _zbigRecord(false, e && e.message); }
-    for (const [asin, rec] of Object.entries(d)) {
-      const o = (rec.Offers || []).find((x) => x.IsBuyBoxWinner) || (rec.Offers || [])[0] || null;
-      out[asin] = {
-        brand: rec.Brand || null,
-        manufacturer: rec.Manufacturer || null,
-        bsr: (rec.BSR || []).map((b) => ({ title: b.Title, id: b.Id, rank: b.Rank })),
-        variations: rec.Variations || null,
-        dims: rec.Dimensions || null, dimsUnit: rec.DimensionsUnit || null,
-        weight: rec.Weight != null ? rec.Weight : null, weightUnit: rec.WeightUnit || null,
-        firstAvailable: rec.FirstTime || null,
-        bullets: rec.BulletPoint || [],
-        price: o ? o.Listing : null, currency: o ? o.Currency : null,
-        shipping: o ? o.Shipping : null, isFba: o ? !!o.IsFba : null,
-        sellerId: rec.SellerId || null, offers: (rec.Offers || []).length,
-        sales: rec.Sales || null, shipByAmazon: !!rec.ShipByAmazon,
-        brandHasRecord: rec.BrandHasRecord === true,
-        brandSources: rec.BrandSources || [],
-        trademarkCount: (rec.BrandSourceDetails || []).length,
-      };
-    }
-    if (i + 20 < list.length) await new Promise((r) => setTimeout(r, 150));
+  for (const [asin, rec] of Object.entries(data || {})) {
+    const o = (rec.Offers || []).find((x) => x.IsBuyBoxWinner) || (rec.Offers || [])[0] || null;
+    out[asin] = {
+      brand: rec.Brand || null,
+      title: rec.Title || null,
+      image: rec.Image || null,
+      manufacturer: rec.Manufacturer || null,
+      bsr: (rec.BSR || []).map((b) => ({ title: b.Title, id: b.Id, rank: b.Rank })),
+      variations: rec.Variations || null,
+      dims: rec.Dimensions || null, dimsUnit: rec.DimensionsUnit || null,
+      weight: rec.Weight != null ? rec.Weight : null, weightUnit: rec.WeightUnit || null,
+      firstAvailable: rec.FirstTime || null,
+      bullets: rec.BulletPoint || [],
+      price: o && o.Listing != null ? o.Listing : null,
+      currency: o ? o.Currency : null,
+      shipping: o ? o.Shipping : null,
+      isFba: o ? !!o.IsFba : null,
+      sellerId: rec.SellerId || null,
+      offers: rec.SellerCount != null ? rec.SellerCount : (rec.Offers || []).length,
+      sales: rec.Sales || null,
+      shipByAmazon: rec.ShipByAmazon === true,
+      brandHasRecord: rec.BrandHasRecord === true,
+      brandSources: rec.BrandSources || [],
+      trademarkCount: (rec.BrandSourceDetails || []).length,
+      suggestMarket: rec.SuggestMarket || [],
+      source: rec._src || 'v1',
+    };
   }
   return out;
 }
@@ -685,8 +724,27 @@ async function status() {
   return out;
 }
 
+/** 商品核心搜索词/关键词（SearchTerm 接口） */
+async function searchTerms(asin, site) {
+  const a = String(asin || '').trim().toUpperCase();
+  const st = String(site || 'uk').trim().toLowerCase();
+  if (!/^[A-Z0-9]{10}$/.test(a)) return { ok: false, total: 0, items: [] };
+  const r = await callAuto(SELLER, '/zbig/SearchTerm/' + st, { asin: a }, 'POST', null, 10000);
+  const d = (r.json && r.json.data) || {};
+  const rawItems = Array.isArray(d.Items) ? d.Items : [];
+  const items = rawItems.map((x) => ({
+    term: x.Term || '',
+    translate: x.Translate || '',
+    rank: x.Rank != null ? x.Rank : null,
+    competeCount: x.CompeteCount != null ? x.CompeteCount : null,
+    page: x.Best && x.Best.Page != null ? x.Best.Page : null,
+    sort: x.Best && x.Best.Sort != null ? x.Best.Sort : null,
+  })).filter((x) => x.term);
+  return { ok: r.status === 200, total: Number(d.Total || items.length), items };
+}
+
 module.exports = {
-  signer, call, callAuto, refresh, accounts, quota, moreAboutAsin, moreAboutAsinRaw, titlesImages, brandStatus, bgCheck, bgProbeMulti, status,
+  signer, call, callAuto, refresh, accounts, quota, moreAboutAsin, moreAboutAsinRaw, titlesImages, brandStatus, bgCheck, bgProbeMulti, searchTerms, status,
   bootstrapFromPlugin, readToken, saveToken, listTokens, addToken, switchToken, removeToken, markTokenResult, loginV2, sendSms,
   AMZ, SELLER, MELI, ERP_API, TOKEN_FILE, TOKENS_FILE, WASM_FILE,
 };

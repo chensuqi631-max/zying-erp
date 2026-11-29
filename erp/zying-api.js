@@ -282,7 +282,7 @@ async function moreAboutAsin(asins, site = 'de', opts = {}) {
     for (;;) {
       attempt++;
       try {
-        const r = await call(`/zbig/MoreAboutAsin/v2/${site}`, chunk.map((a) => ({ asin: a })));
+        const r = await call(`/zbig/MoreAboutAsin/${site}`, chunk.map((a) => ({ Asin: a, Categories: ['General'], FirstCategory: 'General' })));
         stats.apiCalls++;
         if (r && typeof r === 'object') {
           Object.assign(data, r);

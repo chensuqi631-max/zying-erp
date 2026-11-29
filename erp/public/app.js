@@ -1505,7 +1505,7 @@ async function renderProduct() {
       const amzHost = 'www.amazon.' + ({ uk: 'co.uk', us: 'com', jp: 'co.jp', au: 'com.au', mx: 'com.mx', br: 'com.br', de: 'de', fr: 'fr', it: 'it', es: 'es', ca: 'ca', in: 'in' }[p.site] || p.site || 'de');
       return `<tr>
         <td><input type="checkbox" class="row-cb" value="${esc(p.asin)}" ${selected.has(p.asin) ? 'checked' : ''}></td>
-        <td class="muted" title="父类排名 (宽类目). 未采到 = 采集时没拿到插件面板的「店铺选品」排名, 可用「补采排名」补; 这不是子类排名">${p.rankParent != null ? esc('#' + p.rankParent) : '<span style="opacity:.55">未采到</span>'}</td>
+        <td class="muted" title="父类排名 (宽类目)">${p.rankParent != null ? esc('#' + p.rankParent) : '<span style="opacity:.55">无排名</span>'}</td>
         <td>${p.followCount ?? '-'}</td>
         <td>${p.minPrice != null ? '<b>' + fmtMoney(p.minPrice, p.currency) + '</b>' + (p.buyBoxPrice != null && p.buyBoxPrice !== p.minPrice ? `<br><span class="muted" title="BuyBox价">${fmtMoney(p.buyBoxPrice, p.currency)}</span>` : '') : fmtMoney(p.price, p.currency)}</td>
         <td style="white-space:nowrap">
@@ -2312,11 +2312,11 @@ async function openProductDetail(asin) {
               <div class="muted" style="font-size:11px;margin-top:5px">商标已在如下国家注册</div>
             </span>
           </div>` : ''}
-          <div class="detail-item"><span class="k">父类排名</span><span class="v">${p.rankParent != null ? esc('#' + p.rankParent + (p.rankParentCat ? '  ' + p.rankParentCat : '')) : '<span class="muted">未采到</span>'}</span></div>
-          <div class="detail-item"><span class="k">子类排名</span><span class="v">${p.rankChild != null ? esc('#' + p.rankChild + (p.rankChildCat ? '  ' + p.rankChildCat : '')) : '<span class="muted">未采到</span>'}</span></div>
+          <div class="detail-item"><span class="k">父类排名</span><span class="v">${p.rankParent != null ? esc('#' + p.rankParent + (p.rankParentCat ? '  ' + p.rankParentCat : '')) : '<span class="muted">无排名</span>'}</span></div>
+          <div class="detail-item"><span class="k">子类排名</span><span class="v">${p.rankChild != null ? esc('#' + p.rankChild + (p.rankChildCat ? '  ' + p.rankChildCat : '')) : '<span class="muted">无排名</span>'}</span></div>
           <div class="detail-item"><span class="k">类目</span><span class="v">${esc(p.category || '-')}</span></div>
           <div class="detail-item"><span class="k">站点</span><span class="v">${esc(p.site || '-')}</span></div>
-          <div class="detail-item"><span class="k">当前价格(最低跟卖)</span><span class="v"><b>${fmtMoney(p.minPrice != null ? p.minPrice : p.price, p.currency)}</b></span></div>
+          <div class="detail-item"><span class="k">当前价格(最低跟卖)</span><span class="v"><b>${(p.minPrice != null || p.price != null) ? fmtMoney(p.minPrice != null ? p.minPrice : p.price, p.currency) : '<span class="muted">无货</span>'}</b></span></div>
           ${p.buyBoxPrice != null && p.buyBoxPrice !== (p.minPrice != null ? p.minPrice : p.price) ? `<div class="detail-item"><span class="k">BuyBox 价</span><span class="v">${fmtMoney(p.buyBoxPrice, p.currency)}</span></div>` : ''}
           ${p.offerPrices && p.offerPrices.length ? `<div class="detail-item" style="flex-direction:column;align-items:flex-start;border-bottom:none">
             <span class="k">全部跟卖 (${p.offerPrices.length}个):</span>

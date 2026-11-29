@@ -265,12 +265,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const asin = String(msg.asin || '').toUpperCase();
         const sites = String(msg.sites || 'uk,de,fr,it,es,au');
         const brand = String(msg.brand || '').trim();
+        const qExtra = (msg.fresh ? '&fresh=1' : '') + (msg.withBg ? '&withBg=1' : '');
         const [sRes, iRes, tRes] = await Promise.all([
-          api('/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + encodeURIComponent(sites)).catch(() => ({})),
+          api('/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + encodeURIComponent(sites) + qExtra).catch(() => ({})),
           api('/api/ifast/asin-status?asin=' + encodeURIComponent(asin)).catch(() => ({})),
           brand ? api('/api/ip/brand-matrix?brand=' + encodeURIComponent(brand) + '&sites=' + encodeURIComponent(sites)).catch(() => ({})) : Promise.resolve({}),
         ]);
-        sendResponse({ ok: true, siteStats: (sRes && sRes.items) || {}, ifast: (iRes && iRes.items) || {}, tm: (tRes && tRes.items) || {} });
+        sendResponse({ ok: true, siteStats: (sRes && sRes.items) || {}, bgSites: (sRes && sRes.bgSites) || {}, ifast: (iRes && iRes.items) || {}, tm: (tRes && tRes.items) || {} });
         return;
       }
       if (t === 'IMAGE_SEARCH') {
