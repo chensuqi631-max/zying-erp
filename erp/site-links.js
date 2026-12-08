@@ -23,8 +23,7 @@
 const SITE_HOST = {
   uk: 'co.uk', us: 'com', de: 'de', fr: 'fr', it: 'it', es: 'es', jp: 'co.jp', ca: 'ca',
   in: 'in', au: 'com.au', mx: 'com.mx', br: 'com.br', nl: 'nl', se: 'se', pl: 'pl',
-  sg: 'com.sg', tr: 'com.tr', ae: 'ae', sa: 'sa',
-};
+  sg: 'com.sg', ae: 'ae', sa: 'sa' };
 
 /** 域名后缀 → 站点代码（等价于文档里的 CDP_SITE_CODE） */
 const CDP_SITE_CODE = Object.keys(SITE_HOST).reduce((m, k) => { m[SITE_HOST[k]] = k; return m; }, {});
@@ -36,14 +35,12 @@ const SITE_MARKETPLACE = {
   it: 'APJ6JRA9NG5V4', es: 'A1RKKUPIHCS9HS', jp: 'A1VC38T7YXB528', ca: 'A2EUQ1WTGCTBG2',
   in: 'A21TJRUUN4KGV', au: 'ANEGB3WVEVKZB', mx: 'AVDBXBAVVSXLQ', br: 'A2Q3Y263D00KWC',
   nl: 'A1805IZSGTT6HS', se: 'A2NODRKZP88ZB9', pl: 'A1C3SOZRARQ6R3', sg: 'A19VAU5U5O7RUS',
-  tr: 'A33AVAJ2PDY3EV', ae: 'A2VIGQ35RCS4UG', sa: 'A17E79C6D8DWNP',
-};
+  ae: 'A2VIGQ35RCS4UG', sa: 'A17E79C6D8DWNP' };
 
 /** 站点 → 币种（商品库 currency 字段；多站混采时尤其重要） */
 const SITE_CURRENCY = {
   uk: 'GBP', us: 'USD', ca: 'CAD', au: 'AUD', sg: 'SGD', jp: 'JPY', in: 'INR', br: 'BRL',
-  mx: 'MXN', se: 'SEK', pl: 'PLN', tr: 'TRY', ae: 'AED', sa: 'SAR',
-};
+  mx: 'MXN', se: 'SEK', pl: 'PLN', ae: 'AED', sa: 'SAR' };
 // de / fr / it / es / nl → EUR（下面兜底）
 
 /** 站点代码 → 域名后缀；也接受直接传后缀（'co.uk'） */
@@ -68,7 +65,7 @@ function siteCurrency(site) {
  * ★ 长后缀必须排在前面，否则 com.au 会被 com 抢先匹配 → 澳洲链接被当成美国站。
  */
 function siteFromUrl(url) {
-  const m = String(url || '').match(/amazon\.(com\.au|co\.uk|com\.mx|com\.br|co\.jp|com\.sg|com\.tr|com|de|fr|it|es|ca|in|nl|se|pl|ae|sa)/);
+  const m = String(url || '').match(/amazon\.(com\.au|co\.uk|com\.mx|com\.br|co\.jp|com\.sg|com|de|fr|it|es|ca|in|nl|se|pl|ae|sa)/);
   return m && CDP_SITE_CODE[m[1]] ? CDP_SITE_CODE[m[1]] : null;
 }
 
@@ -98,8 +95,7 @@ function classifySellerLink(rawUrl) {
     return {
       kind: 'seller', shopId: seller, asin, site,
       url: 'https://www.amazon.' + suffix + '/s?me=' + seller + (mk ? '&marketplaceID=' + mk : ''),
-      originalUrl: u,
-    };
+      originalUrl: u };
   }
   if (asin) {
     const suffix = siteToHostSuffix(site || 'de');
@@ -147,5 +143,4 @@ function parseLinkList(raw) {
 module.exports = {
   SITE_HOST, CDP_SITE_CODE, SITE_MARKETPLACE, SITE_CURRENCY,
   siteToHostSuffix, siteCurrency, siteFromUrl, classifySellerLink,
-  resolveCollectSite, siteStartUrl, parseLinkList,
-};
+  resolveCollectSite, siteStartUrl, parseLinkList };

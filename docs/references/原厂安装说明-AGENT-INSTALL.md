@@ -72,7 +72,7 @@ Invoke-RestMethod http://127.0.0.1:3088/api/health
 ```powershell
 $env:ELECTRON_RUN_AS_NODE='1'
 $env:ZYING_DATA="$env:USERPROFILE\.zying-erp\data"
-Start-Process -FilePath "<DSH安装目录>\新建文件夹\DeepSeek Harness.exe" `
+Start-Process -FilePath "<DSH安装目录>\DeepSeek Harness.exe" `
   -ArgumentList 'server.js','3088' `
   -WorkingDirectory "<本包>\01-dsh-plugin\erp" `
   -RedirectStandardOutput "$env:USERPROFILE\.zying-erp\erp.log" `

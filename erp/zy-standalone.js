@@ -24,7 +24,7 @@ let sellerSprite = null;
 try { sellerSprite = require('./sellersprite-api.js'); } catch (e) {}
 
 const DATA = process.env.ZYING_DATA || path.join(os.homedir(), '.zying-erp', 'data');
-const WASM_FILE = path.join(__dirname, 'tools', 'zy-security.wasm');
+const WASM_FILE = process.env.ZYING_SECURITY_WASM || path.join(os.homedir(), '.zying-erp', 'data', 'zy-security.wasm');   /* ★ 2026-12-07 开源脱敏: 不再随包分发, 用户自备 */
 const TOKEN_FILE = path.join(DATA, 'zy-token.json');
 const AMZ = process.env.ZYING_AMZ_API || 'https://erp.zying.net/api';
 const SELLER = 'https://seller.zying.net/api';
@@ -198,7 +198,7 @@ function markTokenResult(ok, err) {
  */
 async function bootstrapFromPlugin() {
   /* A. 先唤醒插件（调一次需要插件的接口），再找 SW */
-  try { await fetch('http://127.0.0.1:3088/api/collect/api-selftest').catch(() => {}); } catch (e) {}
+  try { await fetch('http://127.0.0.1:' + (process.env.ZYING_PORT || 3088) + '/api/collect/api-selftest').catch(() => {}); } catch (e) {}   /* ★ 2026-12-07 修(P2): 端口不再硬编码 */
   for (let i = 0; i < 4; i++) {
     const list = await cdpJSON('/json/list').catch(() => []);
     /* 先按候选 ID 找；找不到就把所有扩展 SW 都试一遍（ID 变了也不影响） */
@@ -242,8 +242,9 @@ function evalInTarget(wsUrl, expression) {
     try { ws = new WebSocket(wsUrl); } catch (e) { return fin(null); }
     let id = 0; const pend = new Map();
     ws.addEventListener('message', (ev) => {
-      const m = JSON.parse(ev.data);
-      if (m.id && pend.has(m.id)) { pend.get(m.id)(m.result || m); pend.delete(m.id); }
+      let m = null;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m && m.id && pend.has(m.id)) { pend.get(m.id)(m.result || m); pend.delete(m.id); }
     });
     ws.addEventListener('open', async () => {
       const send = (method, params) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params: params || {} })); setTimeout(() => r(null), 8000); });
@@ -268,8 +269,9 @@ function evalInExtensionWorld(wsUrl, expression) {
     const ctxs = [];
     let send;
     ws.addEventListener('message', async (ev) => {
-      const m = JSON.parse(ev.data);
-      if (m.id && pend.has(m.id)) { pend.get(m.id)(m.result || m); pend.delete(m.id); return; }
+      let m = null;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m && m.id && pend.has(m.id)) { pend.get(m.id)(m.result || m); pend.delete(m.id); return; }
       if (m.method === 'Runtime.executionContextCreated') ctxs.push(m.params.context);
     });
     ws.addEventListener('open', async () => {
@@ -278,7 +280,7 @@ function evalInExtensionWorld(wsUrl, expression) {
       /* 等一会儿让隔离世界注册进来，再找扩展上下文 */
       for (let i = 0; i < 12; i++) {
         await new Promise((r) => setTimeout(r, 350));
-        const hit = ctxs.find((c) => String(c.origin || '').indexOf('chrome-extension://' + EXT_ID) === 0 && c.auxData && c.auxData.type === 'isolated');
+        const hit = ctxs.find((c) => EXT_IDS.some((xid) => String(c.origin || '').indexOf('chrome-extension://' + xid) === 0) && c.auxData && c.auxData.type === 'isolated');
         if (!hit) continue;
         const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, contextId: hit.id });
         const val = r && r.result && r.result.value;
@@ -334,16 +336,22 @@ async function call(baseUrl, p, data, method = 'POST', tokenOverride, timeoutMs)
   return { status: r.status, ok: r.ok, json, text };
 }
 
-/* token 续期（失败不抛，返回 false 让调用方决定） */
+/* token 续期（失败不抛，返回 false 让调用方决定）
+ * ★ 2026-12-07 修(P2): 并发去重 —— 多个请求同时 401 时只发一次 RefreshToken, 其余共享同一个 inflight Promise。 */
+let _refreshInflight = null;
 async function refresh() {
-  const st = readToken();
-  if (!st || !st.token) return { ok: false, reason: 'no-token' };
-  try {
-    const r = await call(SELLER, '/AuthV2/RefreshToken', {}, 'POST');
-    const t = r.json && r.json.token;
-    if (t) { saveToken(t, { source: 'refresh' }); return { ok: true, token: t }; }
-    return { ok: false, reason: 'no-token-in-response', status: r.status, body: (r.text || '').slice(0, 200) };
-  } catch (e) { return { ok: false, reason: e.message }; }
+  if (_refreshInflight) return _refreshInflight;
+  _refreshInflight = (async () => {
+    const st = readToken();
+    if (!st || !st.token) return { ok: false, reason: 'no-token' };
+    try {
+      const r = await call(SELLER, '/AuthV2/RefreshToken', {}, 'POST');
+      const t = r.json && r.json.token;
+      if (t) { saveToken(t, { source: 'refresh' }); return { ok: true, token: t }; }
+      return { ok: false, reason: 'no-token-in-response', status: r.status, body: (r.text || '').slice(0, 200) };
+    } catch (e) { return { ok: false, reason: e.message }; }
+  })().finally(() => { _refreshInflight = null; });
+  return _refreshInflight;
 }
 
 /* 401/失效时自动续期一次再重试 */
@@ -352,7 +360,9 @@ async function callAuto(baseUrl, p, data, method, tokenOverride, timeoutMs) {
   const bad = r.status === 401 || (r.json && (r.json.code === 401 || r.json.code === 9999));
   if (bad) {
     const rf = await refresh();
-    if (rf.ok) r = await call(baseUrl, p, data, method, tokenOverride, timeoutMs);
+    /* ★ 2026-12-07 修(P2): 续期后重试必须用【新 token】—— 以前把旧的 tokenOverride 又传回去,
+       等于拿过期 token 再撞一次 401。 */
+    if (rf.ok) r = await call(baseUrl, p, data, method, rf.token || undefined, timeoutMs);
   }
   return r;
 }

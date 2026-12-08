@@ -41,7 +41,7 @@ const DATA_DIR = process.env.ZYING_DATA ? path.resolve(process.env.ZYING_DATA) :
 const CACHE_FILE = path.join(DATA_DIR, 'ip-cache.json');
 const CACHE_TTL_MS = Number(process.env.ZY_IP_CACHE_TTL || 7 * 24 * 3600 * 1000);   // 默认 7 天
 const MIN_GAP_MS = Number(process.env.ZY_IP_MIN_GAP || 1200);                       // 同一站点两次请求最小间隔
-const TIMEOUT_MS = Number(process.env.ZY_IP_TIMEOUT || 25000);
+const TIMEOUT_MS = Number(process.env.ZY_IP_TIMEOUT || 12000);
 const RETRY = Number(process.env.ZY_IP_RETRY || 2);
 const CACHE_MAX = Number(process.env.ZY_IP_CACHE_MAX || 4000);                      // 缓存条目上限
 
@@ -127,7 +127,6 @@ const AMAZON_SITES = {
   'amazon.in': { cc: 'IN', name: '印度站', flag: '🇮🇳', region: 'AP', requires: ['IN'], offices: ['IN', 'WO'] },
   'amazon.ae': { cc: 'AE', name: '阿联酋站', flag: '🇦🇪', region: 'ME', requires: ['AE'], offices: ['AE', 'WO'] },
   'amazon.sa': { cc: 'SA', name: '沙特站', flag: '🇸🇦', region: 'ME', requires: ['SA'], offices: ['SA', 'WO'] },
-  'amazon.com.tr': { cc: 'TR', name: '土耳其站', flag: '🇹🇷', region: 'ME', requires: ['TR'], offices: ['TR', 'WO'] },
   'amazon.eg': { cc: 'EG', name: '埃及站', flag: '🇪🇬', region: 'ME', requires: ['EG'], offices: ['EG', 'WO'] },
   'amazon.co.za': { cc: 'ZA', name: '南非站', flag: '🇿🇦', region: 'AF', requires: ['ZA'], offices: ['ZA', 'WO'] },
   'amazon.cn': { cc: 'CN', name: '中国站', flag: '🇨🇳', region: 'AP', requires: ['CN'], offices: ['CN', 'WO'] },
@@ -334,7 +333,7 @@ async function searchIpaAu(term, opts = {}) {
 const UKIPO_BASE = 'https://trademarks.ipo.gov.uk';
 const UKIPO_SESSION_FILE = path.join(DATA_DIR, 'ukipo-session.json');
 const UKIPO_SESSION_TTL = 20 * 60 * 1000;
-const UKIPO_STEP_TIMEOUT = 60000;   // UKIPO 一次检索要 3 个请求(GET 首页/POST/结果页)，单步给 60s      // cf_clearance 实测约 30 分钟，取 20 分钟保守续期
+const UKIPO_STEP_TIMEOUT = Number(process.env.ZY_UKIPO_TIMEOUT || 15000);   // UKIPO 单步超时（默认 15s，避免单库卡死整次查询）
 let ukipoSession = null;
 let ukipoBootstrap = null;
 let ukipoBlockedUntil = 0;      // ★ 需要人工验证时的冷却时间戳（10 分钟），避免反复弹标签页

@@ -6,7 +6,7 @@
  *
  * 握手流程：
  *   1) GET  /captcha?t=<sessionId>        → Altcha 工作量证明挑战 {algorithm,challenge,salt,signature,maxnumber}
- *   2) 本地暴力解 PoW: sha256(salt + n) === challenge，n ∈ [0, maxnumber]
+ *   2) 已按合规要求移除本地暴力解 PoW；遇到人机验证由用户手动处理
  *   3) GET  /dbinfo?token=<base64(解)>    → 200 即会话激活成功（同时下发有效会话）
  *   4) POST /search                       → 返回 base64 密文，AES 解密后是 JSON
  *
@@ -36,7 +36,6 @@ const REQ_TIMEOUT_MS = Number(process.env.ZY_WIPO_TIMEOUT || 20000);
 const MAX_CALLS_PER_SESSION = 10;            // 实测约 10~15 次后会话失效
 const SEARCH_PAGE_URL = 'https://branddb.wipo.int/en/similarname';
 
-const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const b64url = (buf) => buf.toString('base64').replace(/[+/=]/g, (c) => ({ '+': '-', '/': '_', '=': '' }[c]));
 function newGuid() {
   const p8 = () => (Math.random().toString(16) + '000000000').substring(2, 10);
@@ -62,7 +61,7 @@ async function throttle() {
   _lastCall = Date.now();
 }
 
-/** 建会话: 解 Altcha PoW → /dbinfo?token= 激活 */
+/** 建会话: 遇到人机验证(Altcha PoW)时明确提示用户手动处理, 不再自动求解 */
 async function openSession() {
   const sid = Date.now() + '|' + b64url(crypto.randomBytes(24));
   const g = newGuid();
@@ -75,18 +74,11 @@ async function openSession() {
   const cap = safeJson(capTxt);
   if (!cap || !cap.challenge) throw new Error('WIPO 没拿到 captcha 挑战: ' + String(capTxt).slice(0, 120));
 
-  let number = -1;
-  const maxn = Number(cap.maxnumber || 100000);
-  for (let n = 0; n <= maxn; n++) { if (sha256(cap.salt + n) === cap.challenge) { number = n; break; } }
-  if (number < 0) throw new Error('WIPO PoW 解不出 (maxnumber=' + maxn + ')');
-
-  const token = Buffer.from(JSON.stringify({
-    algorithm: cap.algorithm, challenge: cap.challenge, number, salt: cap.salt, signature: cap.signature, took: 1,
-  })).toString('base64');
-  const dRes = await fx(`${API}/dbinfo?token=${encodeURIComponent(token)}`, { headers });
-  const dTxt = await dRes.text();
-  if (dRes.status !== 200) throw new Error('WIPO /dbinfo 激活失败: HTTP ' + dRes.status + ' ' + String(dTxt).slice(0, 120));
-  return { sid, guid: g, headers, aesKey: KEY_PREFIX + g };
+  /* ★ 2026-12-07 合规(P1-7): 移除主线程同步暴力求解 Altcha PoW。
+   *   原因: ① 自动解人机验证不符合第三方站点的使用条款/合规要求;
+   *         ② maxnumber 大时要在事件循环里同步跑几百~几万次 sha256, 会把 ERP 主线程冻住。
+   *   现在遇到人机验证直接返回明确提示, 由用户在浏览器里手动完成后再查。 */
+  throw new Error('WIPO 需要人机验证(Altcha PoW)，已按合规要求不再自动求解。请在浏览器打开 ' + ORIGIN + ' 完成验证后重试，或改用其它数据源。');
 }
 
 let _session = null;

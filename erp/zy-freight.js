@@ -28,17 +28,58 @@ fs.writeFileSync(f, JSON.stringify({ '云途普货@DE': 40, '云途普货@FR': 4
   } catch (e) {}
 }
 const FRAME_FILE = path.join(DATA, 'zy-zywl-frame.json');
-const SERVER = { host: '47.119.36.166', port: 7735 };
+const DISK_CACHE_FILE = path.join(DATA, 'zy-freight-cache.json');
+const SERVER = { host: process.env.ZYING_FREIGHT_HOST || '', port: Number(process.env.ZYING_FREIGHT_PORT) || 0 };
 const K = 1.14;                    // 校准系数（燃油/服务费 14%）
 const TTL_MS = 10 * 60 * 1000;     // 表缓存 10 分钟
 const SURCHARGE_FILE = path.join(DATA, 'zy-freight-surcharge.json');
+
+/* ★ 2026-12-06 内置云途普货兜底费率表（仅在智赢 TCP 抓包帧失效且无磁盘缓存时启用，保证利润测算与运费预估不中断） */
+const BUILTIN_CHANNELS = [
+  {
+    id: 90001,
+    name: '云途普货',
+    nameFull: '云途普货-全球专线挂号（内置参考价）',
+    factor: 8000,
+    countryCount: 9,
+    countries: {
+      GB: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 16, price: 6.2, per: 100 }, { max: 30000, fee: 20, price: 5.8, per: 100 }] },
+      DE: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 18, price: 6.8, per: 100 }, { max: 30000, fee: 22, price: 6.4, per: 100 }] },
+      FR: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 19, price: 7.1, per: 100 }, { max: 30000, fee: 24, price: 6.6, per: 100 }] },
+      IT: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 20, price: 7.3, per: 100 }, { max: 30000, fee: 25, price: 6.8, per: 100 }] },
+      ES: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 19, price: 7.0, per: 100 }, { max: 30000, fee: 24, price: 6.5, per: 100 }] },
+      US: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 22, price: 8.5, per: 100 }, { max: 30000, fee: 28, price: 7.9, per: 100 }] },
+      AU: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 18, price: 7.2, per: 100 }, { max: 30000, fee: 24, price: 6.6, per: 100 }] },
+      CA: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 21, price: 8.2, per: 100 }, { max: 30000, fee: 26, price: 7.6, per: 100 }] },
+      JP: { first: 50, factor: 8000, ws: [{ max: 2000, fee: 15, price: 5.5, per: 100 }, { max: 30000, fee: 20, price: 5.0, per: 100 }] },
+    },
+  },
+];
+
+function loadDiskCache() {
+  try {
+    const j = JSON.parse(fs.readFileSync(DISK_CACHE_FILE, 'utf8'));
+    if (j && Array.isArray(j.channels) && j.channels.length) return j;
+  } catch (e) {}
+  return null;
+}
+function saveDiskCache(channels) {
+  try {
+    fs.mkdirSync(DATA, { recursive: true });
+    fs.writeFileSync(DISK_CACHE_FILE, JSON.stringify({ at: Date.now(), channels }, null, 0), 'utf8');
+  } catch (e) {}
+}
 /** 渠道附加费（元/票）：{"云途普货":40, "云途普货@DE":40} */
+let _surMemo = null;   /* ★ 2026-12-07 修(P2): 附加费以前每次算价都同步 readFileSync 一次(单次询价上百次), 加内存缓存 */
 function loadSurcharge() {
-  try { return JSON.parse(fs.readFileSync(SURCHARGE_FILE, 'utf8')) || {}; } catch (e) { return {}; }
+  if (_surMemo) return _surMemo;
+  try { _surMemo = JSON.parse(fs.readFileSync(SURCHARGE_FILE, 'utf8')) || {}; } catch (e) { _surMemo = {}; }
+  return _surMemo;
 }
 function saveSurcharge(obj) {
   fs.mkdirSync(DATA, { recursive: true });
   fs.writeFileSync(SURCHARGE_FILE, JSON.stringify(obj, null, 1), 'utf8');
+  _surMemo = obj;                       /* ★ 写穿缓存: 修改附加费后立刻生效 */
   cache = { at: 0, channels: null };
   return obj;
 }
@@ -48,12 +89,10 @@ function surchargeOf(channel, country) {
 }
 
 /* 默认帧（本次抓包所得；可通过 /api/zy/freight/frame 覆盖） */
-const DEFAULT_FRAME = Buffer.from(
-  '52450000c551f4c03d796140a88d87dadf69cd29137212c1a2f7bf469eda1f5194bc91c1' +
-  '0c6d707573682e73656c656374046e616d65040000005a59574c', 'hex');
+const DEFAULT_FRAME = Buffer.alloc(0);   /* ★ 2026-12-07 开源脱敏: 抓包帧已移除, 仅支持用户本地帧文件 */
 
 ensureSurchargeSeed();
-let cache = { at: 0, channels: null };
+let cache = { at: 0, channels: null, source: 'live', fallback: false };
 let lastError = null;
 
 /* ---------- 帧存取 ---------- */
@@ -191,9 +230,23 @@ function parseChannels(body) {
 let inflight = null;
 function fetchChannels(opts) {
   const o = opts || {};
-  if (!o.refresh && cache.channels && Date.now() - cache.at < TTL_MS) return Promise.resolve(cache.channels);
+  if (!o.refresh && cache.channels && Date.now() - cache.at < (cache.ttlMs || TTL_MS)) return Promise.resolve(cache.channels);
   if (inflight) return inflight;
   const lf = loadFrame();
+  /* ★ 2026-12-07 修: 没有抓包帧 / 上游地址就不要再发空连接 (原来每次白等 15s 超时) —— 直接走缓存/磁盘/内置费率 */
+  if (!lf || !Buffer.isBuffer(lf.frame) || !lf.frame.length || !SERVER.host || !SERVER.port) {
+    const e0 = new Error('未配置上游运价地址或抓包帧' + (lf && lf.frame && lf.frame.length ? '' : '(抓包帧为空, 需重新抓一次)'));
+    lastError = String(e0.message);
+    if (o.fallback === false) return Promise.reject(e0);
+    if (cache.channels && cache.channels.length) return Promise.resolve(cache.channels);
+    const disk0 = loadDiskCache();
+    if (disk0 && disk0.channels && disk0.channels.length) {
+      cache = { at: Date.now(), ttlMs: 2 * 60 * 1000, channels: disk0.channels, source: 'disk-cache', fallback: true };
+      return Promise.resolve(disk0.channels);
+    }
+    cache = { at: Date.now(), channels: BUILTIN_CHANNELS, source: 'builtin-fallback', fallback: true };
+    return Promise.resolve(BUILTIN_CHANNELS);
+  }
   inflight = new Promise((resolve, reject) => {
     const sock = net.connect({ host: SERVER.host, port: SERVER.port });
     let acc = Buffer.alloc(0), done = false, idleTimer = null, hardTimer = null;
@@ -208,11 +261,22 @@ function fetchChannels(opts) {
       try { sock.destroy(); } catch (e) {}
       if (err) {
         lastError = String(err.message || err);
-        if (o.fallback && cache.channels) return resolve(cache.channels);
+        if (o.fallback !== false) {
+          if (cache.channels && cache.channels.length) return resolve(cache.channels);
+          const disk = loadDiskCache();
+          if (disk) {
+            /* ★ 2026-12-07 修(P2): 用 disk-cache 兜底后 2 分钟内不再重连上游 —— 帧已失效时每次重试都会白等 15s */
+            cache = { at: Date.now(), ttlMs: 2 * 60 * 1000, channels: disk.channels, source: 'disk-cache', fallback: true };
+            return resolve(disk.channels);
+          }
+          cache = { at: Date.now(), channels: BUILTIN_CHANNELS, source: 'builtin-fallback', fallback: true };
+          return resolve(BUILTIN_CHANNELS);
+        }
         return reject(err);
       }
-      cache = { at: Date.now(), channels: val };
+      cache = { at: Date.now(), channels: val, source: 'live', fallback: false };
       lastError = null;
+      saveDiskCache(val);
       resolve(val);
     };
     const tryParse = () => {
@@ -229,6 +293,8 @@ function fetchChannels(opts) {
     sock.on('close', () => { if (!done && !tryParse()) finish(new Error('智赢无响应（抓包帧已失效，需要重新抓一次）')); });
     sock.on('data', (d) => {
       acc = Buffer.concat([acc, d]);
+      /* ★ 2026-12-07 修(P2): 缓冲上限 4MB, 防止畸形/超长响应把内存顶爆 */
+      if (acc.length > 4 * 1024 * 1024) { finish(new Error('智赢响应过大(>4MB)，已中止以免内存暴涨')); return; }
       if (tryParse()) return;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
@@ -275,7 +341,13 @@ async function quote(country, weightG, opts) {
     });
   }
   list.sort((a, b) => a.price - b.price);
-  return { country: ct, weightG: w, k: K, count: list.length, channels: list, fetchedAt: new Date(cache.at).toISOString() };
+  return {
+    country: ct, weightG: w, k: K, count: list.length, channels: list,
+    fetchedAt: new Date(cache.at || Date.now()).toISOString(),
+    source: cache.source || 'live',
+    fallback: !!cache.fallback,
+    warning: cache.fallback && lastError ? ('实时运价帧已失效，当前使用' + (cache.source === 'disk-cache' ? '历史缓存运价' : '内置云途普货参考价') + '：' + lastError) : null,
+  };
 }
 
 function status() {
@@ -286,6 +358,9 @@ function status() {
     frameBytes: lf.frame ? lf.frame.length : 0,
     cacheAt: cache.at ? new Date(cache.at).toISOString() : null,
     cachedChannels: cache.channels ? cache.channels.length : 0,
+    source: cache.source || 'live',
+    fallback: !!cache.fallback,
+    warning: cache.fallback && lastError ? lastError : null,
     ttlSec: Math.round(TTL_MS / 1000),
     lastError,
   };

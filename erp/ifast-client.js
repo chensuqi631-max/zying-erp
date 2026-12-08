@@ -20,7 +20,7 @@ const FILE = path.join(DATA, 'ifast-cookie.json');
 const BASE = 'https://www.ifast.top';
 const CDP = 9222;
 
-let cache = { shops: null, sites: null, at: 0 };
+let cache = { shops: null, sites: null, shopsAt: 0, sitesAt: 0 };  /* ★ 2026-12-07 修(P1-7): shops/sites 各自时间戳, 互不干扰 */
 const CACHE_MS = 5 * 60 * 1000;
 
 /* ---------- Cookie 存取 ---------- */
@@ -35,7 +35,7 @@ function saveCookie(cookie) {
   const rec = { cookie: String(cookie || '').trim(), at: new Date().toISOString() };
   fs.writeFileSync(FILE, JSON.stringify(rec, null, 1), 'utf8');
   try { fs.chmodSync(FILE, 0o600); } catch (e) {}
-  cache = { shops: null, sites: null, at: 0 };
+  cache = { shops: null, sites: null, shopsAt: 0, sitesAt: 0 };
   return rec;
 }
 
@@ -50,7 +50,12 @@ async function captureCookieFromBrowser() {
   if (!page) throw new Error('采集浏览器里没有打开 ifast.top 的标签页（先打开并登录）');
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   let id = 0; const pend = new Map();
-  ws.addEventListener('message', (ev) => { const m = JSON.parse(ev.data); if (m.id && pend.has(m.id)) { pend.get(m.id)(m.result || m); pend.delete(m.id); } });
+  ws.addEventListener('message', (ev) => {
+    /* ★ 2026-12-07 修(P1-7): CDP 消息不一定是 JSON(可能是二进制帧/事件), 解析失败不能把整个抓取流程炸掉。 */
+    let m = null;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m && m.id && pend.has(m.id)) { pend.get(m.id)(m.result || m); pend.delete(m.id); }
+  });
   await new Promise((r, rej) => { ws.addEventListener('open', r); setTimeout(() => rej(new Error('CDP 连接超时')), 8000); });
   const send = (m, p) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method: m, params: p || {} })); setTimeout(() => r(null), 20000); });
   try {
@@ -62,7 +67,7 @@ async function captureCookieFromBrowser() {
     /* ★ 2026-11-21 同步前先验证登录态：页面停在 /login 或 cookie 已过期时，别把旧 cookie 覆盖成废数据 */
     let valid = false, why = '';
     try {
-      const r2 = await fetch(BASE + '/amazon/selling//user/selling.json', { headers: { cookie: str, 'user-agent': 'Mozilla/5.0', 'x-requested-with': 'XMLHttpRequest' } });
+      const r2 = await fetch(BASE + '/amazon/selling//user/selling.json', { headers: { cookie: str, 'user-agent': 'Mozilla/5.0', 'x-requested-with': 'XMLHttpRequest' }, signal: AbortSignal.timeout(15000) });
       const t2 = await r2.text();
       let j2 = null; try { j2 = JSON.parse(t2); } catch (e) {}
       valid = !!(j2 && (j2.code === 0 || j2.code === '' || j2.code == null));
@@ -82,7 +87,12 @@ const KEY_FILE = path.join(DATA, '.ifast-acct.key');
 function acctKey() {
   try { const k = fs.readFileSync(KEY_FILE); if (k && k.length === 32) return k; } catch (e) {}
   const k = crypto.randomBytes(32);
-  try { fs.mkdirSync(DATA, { recursive: true }); fs.writeFileSync(KEY_FILE, k, { mode: 0o600 }); } catch (e) {}
+  try { fs.mkdirSync(DATA, { recursive: true }); fs.writeFileSync(KEY_FILE, k, { mode: 0o600 }); }
+  catch (e) {
+    /* ★ 2026-12-07 修(P1-7): 密钥写盘失败必须显式抛错 —— 以前静默吞掉, 下次启动会生成新密钥,
+       导致已保存的账号密文全部解不开, 用户只会看到"密码错误"。 */
+    throw new Error('ifast 账号密钥写盘失败(' + KEY_FILE + '): ' + ((e && e.message) || e));
+  }
   return k;
 }
 function acctEnc(txt) {
@@ -94,11 +104,17 @@ function acctEnc(txt) {
 function acctDec(s) {
   const t = String(s || '');
   if (t.indexOf('v1:') !== 0) return '';
-  const b = Buffer.from(t.slice(3), 'base64');
+  let b;
+  try { b = Buffer.from(t.slice(3), 'base64'); } catch (e) { return null; }
+  /* ★ 2026-12-07 修(P1-7): 密文长度不足(iv 12 + tag 16)时直接返回 null;
+     解密/校验失败也返回 null —— 以前会抛异常把整个账号列表读取打断。 */
+  if (!b || b.length < 28) return null;
   const iv = b.subarray(0, 12), tag = b.subarray(12, 28), d = b.subarray(28);
-  const c = crypto.createDecipheriv('aes-256-gcm', acctKey(), iv);
-  c.setAuthTag(tag);
-  return Buffer.concat([c.update(d), c.final()]).toString('utf8');
+  try {
+    const c = crypto.createDecipheriv('aes-256-gcm', acctKey(), iv);
+    c.setAuthTag(tag);
+    return Buffer.concat([c.update(d), c.final()]).toString('utf8');
+  } catch (e) { return null; }
 }
 function acctLoad() {
   try { const o = JSON.parse(fs.readFileSync(ACCT_FILE, 'utf8')); return { accounts: Array.isArray(o.accounts) ? o.accounts : [], active: o.active || '' }; }
@@ -167,7 +183,7 @@ async function login(username, password, remember) {
   };
   const getSet = (r) => (r.headers && r.headers.getSetCookie ? r.headers.getSetCookie() : []);
   /* ① 先拿匿名 session */
-  const g = await fetch(BASE + '/login', { headers: { 'user-agent': 'Mozilla/5.0' }, redirect: 'manual' });
+  const g = await fetch(BASE + '/login', { headers: { 'user-agent': 'Mozilla/5.0' }, redirect: 'manual', signal: AbortSignal.timeout(20000) });
   pushCookies(getSet(g));
   /* ② 提交账号密码 */
   const body = new URLSearchParams({ username: u, password: p, remember: remember === false ? 'off' : 'on' }).toString();
@@ -176,6 +192,7 @@ async function login(username, password, remember) {
     headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'Mozilla/5.0', cookie: jar.join('; ') },
     body,
     redirect: 'manual',
+    signal: AbortSignal.timeout(20000),
   });
   pushCookies(getSet(r));
   const html = await r.text();
@@ -183,7 +200,7 @@ async function login(username, password, remember) {
   /* ③ 校验：拿跟卖方案接口，code=0 才算登录成功 */
   let j = null;
   try {
-    const vr = await fetch(BASE + '/amazon/selling//user/selling.json', { headers: { cookie: cookieStr, 'user-agent': 'Mozilla/5.0', 'x-requested-with': 'XMLHttpRequest' }, redirect: 'manual' });
+    const vr = await fetch(BASE + '/amazon/selling//user/selling.json', { headers: { cookie: cookieStr, 'user-agent': 'Mozilla/5.0', 'x-requested-with': 'XMLHttpRequest' }, redirect: 'manual', signal: AbortSignal.timeout(20000) });
     const vt = await vr.text();
     try { j = JSON.parse(vt); } catch (e) {}
   } catch (e) {}
@@ -250,20 +267,20 @@ async function req(p, opts) {
 
 /* ---------- 读 ---------- */
 async function shops(force) {
-  if (!force && cache.shops && Date.now() - cache.at < CACHE_MS) return cache.shops;
+  if (!force && cache.shops && Date.now() - cache.shopsAt < CACHE_MS) return cache.shops;
   const j = await req('/amazon/selling//user/selling.json');
   cache.shops = (j.data || []).map((s) => ({
     id: String(s.id), name: s.name, offSaleDesc: s.offSaleDesc || '', onSaleDesc: s.onSaleDesc || '',
     offSaleTime: s.offSaleTime || '', onSaleTime: s.onSaleTime || '', status: s.status,
   }));
-  cache.at = Date.now();
+  cache.shopsAt = Date.now();
   return cache.shops;
 }
 async function sites(force) {
-  if (!force && cache.sites && Date.now() - cache.at < CACHE_MS) return cache.sites;
+  if (!force && cache.sites && Date.now() - cache.sitesAt < CACHE_MS) return cache.sites;
   const j = await req('/amazon/site/enable');
   cache.sites = (j.data || []).map((s) => ({ id: String(s.id), country: s.country }));
-  cache.at = Date.now();
+  cache.sitesAt = Date.now();
   return cache.sites;
 }
 function siteIdOf(sitesList, site) {

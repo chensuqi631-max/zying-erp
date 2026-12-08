@@ -168,7 +168,7 @@ if ($c) { $c.OwningProcess | Select-Object -Unique | % { Stop-Process -Id $_ -Fo
 
 # 起
 $env:ELECTRON_RUN_AS_NODE='1'; $env:ZYING_DATA="$env:USERPROFILE\.zying-erp\data"
-Start-Process -FilePath 'D:\新建文件夹\DeepSeek Harness.exe' -ArgumentList 'server.js','3088' `
+Start-Process -FilePath '<DSH 主程序路径>' -ArgumentList 'server.js','3088' `
   -WorkingDirectory '$PKG\01-dsh-plugin\erp' -WindowStyle Hidden
 ```
 
@@ -186,5 +186,5 @@ Start-Process -FilePath 'D:\新建文件夹\DeepSeek Harness.exe' -ArgumentList 
 语法检查（无需装 Node）：
 ```powershell
 $env:ELECTRON_RUN_AS_NODE='1'
-& 'D:\新建文件夹\DeepSeek Harness.exe' --check '$PKG\01-dsh-plugin\erp\server.js'
+& '<DSH 主程序路径>' --check '$PKG\01-dsh-plugin\erp\server.js'
 ```

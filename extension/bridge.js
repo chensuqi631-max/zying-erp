@@ -350,7 +350,6 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     /* ★ 2026-10-07 新增: 商品在 ifast 已存在时, "添加"必然被拒 → 用这个按钮走【编辑】更新价格/跟卖组 */
       /* ★ 2026-10-24 用户要求: 「上架器插件加一个同步按钮, 登录完 ifast 后同步店铺内所有商品数据」 */
     '<button id="zying-br-sync" style="' + CSS.btn2 + ';flex:none" title="登录 ifast 后点一下: 把整个账号下的商品(跟卖组/站点/在架状态/价格/库存/创建人)全部同步进 ERP, 并写进跨店台账">同步商品</button>' +
-    /* ★ 2026-10-24 用户要求: 「上架器加端口创建按钮和端口填空框」——其他内网设备通过该端口取数据 */
     '<button id="zying-br-set" style="' + CSS.btn2 + ';flex:none" title="打开设置页: 「自动填表并保存」总开关、物流/采集/上传默认值、ERP 地址等">设置</button>' +
     '<button id="zying-br-switch" style="' + CSS.btn2 + ';flex:none" title="切换 ifast 登录账号（填账号密码）">切换账号</button>' +
       '<span style="flex:1;min-width:6px"></span>' +
@@ -383,7 +382,6 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     /* ★ 2026-10-24 同步店铺商品 */
     const syncBtn = box.querySelector('#zying-br-sync');
     if (syncBtn) syncBtn.onclick = () => { zvSyncIfastGoods(); };
-    /* ★ 2026-10-24 共享端口面板 */
     const setBtn = box.querySelector('#zying-br-set');
     if (setBtn) setBtn.onclick = () => openSettings();
     /* ★ 2026-11-21 切换 ifast 账号 */
@@ -621,7 +619,7 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
    */
   const NO_CLICK = ['保存', '提交', '上传', '确定', '发布', '确认导入', '开始导入', '开始上传', '保存并'];
   /** ★ 站点 → 币种: 承受价/初始价都是【站点本币】(定价表算法算出来的), 提示里别再写成 ¥ 了 */
-  const ZV_CURCODE = { de: 'EUR', fr: 'EUR', it: 'EUR', es: 'EUR', nl: 'EUR', uk: 'GBP', us: 'USD', jp: 'JPY', ca: 'CAD', au: 'AUD', in: 'INR', mx: 'MXN', br: 'BRL', se: 'SEK', pl: 'PLN', sg: 'SGD', tr: 'TRY', ae: 'AED', sa: 'SAR' };
+  const ZV_CURCODE = { de: 'EUR', fr: 'EUR', it: 'EUR', es: 'EUR', nl: 'EUR', uk: 'GBP', us: 'USD', jp: 'JPY', ca: 'CAD', au: 'AUD', in: 'INR', mx: 'MXN', br: 'BRL', se: 'SEK', pl: 'PLN', sg: 'SGD', ae: 'AED', sa: 'SAR' };
   const curOfSite = (s) => ZV_CURCODE[String(s || '').toLowerCase()] || '';
   /* ★ 2026-09-26 用户要求: 填完就直接在 ifast 保存 —— 原来那道"保存锁"(zvAllowSave 白名单)已删除。
    *   说明: 那道锁其实只拦 safeClick(用于点「导入导出」「添加跟卖」等), 保存本身走的是 clickReal 裸点击,
@@ -1065,7 +1063,7 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     log2('  · 已点「' + tx.slice(0, 12) + '」' + (why ? (' (' + why + ')') : ''));
   }
   /* 多变体面板的「国家」下拉用的是国家代码, 跟站点代码不完全一样(uk → GB) */
-  const SITE_COUNTRY = { uk: 'GB', gb: 'GB', de: 'DE', fr: 'FR', it: 'IT', es: 'ES', au: 'AU', us: 'US', ca: 'CA', jp: 'JP', nl: 'NL', se: 'SE', pl: 'PL', mx: 'MX', br: 'BR', sg: 'SG', in: 'IN', ae: 'AE', sa: 'SA', tr: 'TR', be: 'BE', ie: 'IE', cn: 'CN', eg: 'EG' };
+  const SITE_COUNTRY = { uk: 'GB', gb: 'GB', de: 'DE', fr: 'FR', it: 'IT', es: 'ES', au: 'AU', us: 'US', ca: 'CA', jp: 'JP', nl: 'NL', se: 'SE', pl: 'PL', mx: 'MX', br: 'BR', sg: 'SG', in: 'IN', ae: 'AE', sa: 'SA', be: 'BE', ie: 'IE', cn: 'CN', eg: 'EG' };
 
   /* 站点: 插件 site 代码 → ifast 站点 id (2026-09-25 实测) */
   const SITE_ID = { uk: '69131', gb: '69131', au: '69136', de: '69132', fr: '69133', it: '69134', es: '69135' };
@@ -1098,7 +1096,7 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
      *   实测结论: 旧 id 目前仍被 ifast 接受(提交 69131 → 列表里落成 siteId 69181@GB, DE 那两条也正确落在 DE),
      *   所以**没有造成错站点**; 但这是"能用"不等于"对":
      *     · 上游哪天不认旧 id, 就会静默提交一个垃圾值, 而旧代码还把来源标成"站点表", 排查时会被误导;
-     *     · 账号的站点是动态的(名字里带店铺名, 如"王祖杰-英国"), 硬编码表根本追不上。
+     *     · 账号的站点是动态的(名字里带店铺名, 如"示例店铺A-英国"), 硬编码表根本追不上。
      *   改为: 【优先实时站点表】(按国家码匹配), 匹配不到才退回内置旧表, 并**如实标注来源**。 */
     if (sel && Array.isArray(sel.options) && cc) {
       const o = sel.options.find((x) => new RegExp('【\\s*' + cc + '\\s*】', 'i').test(String(x.text || '')));
@@ -1560,275 +1558,8 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
    *     否则同一批变体可能提交两次, 生成两个 listing。
    */
   const FORM_DEF = { stock: '10', lead: '2' };   // item_add.html 里 stock / fulfillmentLatency 的默认 value
-  /* ══════════ ★ 2026-10-24 局域网共享端口 (用户要求) ══════════
-   * 「上架器加端口创建按钮和端口填空框 —— 创建后其他内网设备通过该端口实现数据传输;
-   *   每个端口可以停止使用; 删除端口后端口彻底关闭, 防止端口进程过多导致拥堵。」
-   * 真正监听由 ERP 做(复用同一个请求处理器), 这里只负责建/停/启/删 + 显示访问地址。
-   */
-  const ZV_PORT_MAX_HINT = 8;
-  function zvPortsApi(payload) {
-    return chrome.runtime.sendMessage({ type: 'PORTS', payload: payload }).then((r) => {
-      if (!r || !r.ok) throw new Error((r && (r.error || (r.result && r.result.error))) || '端口操作失败');
-      return r.result || {};
-    });
-  }
-  function zvPortsHide() {
-    try { const m = document.getElementById('zyv-ports-mask'); if (m) m.remove(); } catch (e) {}
-  }
-  function zvPortsRowsHtml(d) {
-    const list = (d.ports || []);
-    const ip = (d.ips || [])[0] || '127.0.0.1';
-    if (!list.length) return '<div class="zv2-sub" style="padding:6px 0">暂无端口</div>';
-    return list.map((p) => {
-      const running = p.running === true;
-      const url = p.url || ('http://' + ip + ':' + p.port);
-      return '<div class="zv2-row">'
-        + '<span class="zv2-mono" style="font-size:13px;min-width:50px">' + p.port + '</span>'
-        + '<span class="zv2-dot" style="background:' + (running ? '#5aa877' : '#4a4f57') + '"></span>'
-        + '<span class="zv2-sub" style="min-width:52px">' + (running ? '运行中' : '已停止') + '</span>'
-        + '<span class="zv2-mono zv2-sub" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + url + '">' + (running ? url : '-') + '</span>'
-        + (running ? '<button class="zv2-btn zv2-btn--sm zv2-btn--quiet" data-port-copy="' + url + '">复制</button>' : '')
-        + (running ? '<button class="zv2-btn zv2-btn--sm" data-port-act="stop" data-port="' + p.port + '">停止</button>'
-          : '<button class="zv2-btn zv2-btn--sm" data-port-act="start" data-port="' + p.port + '">启用</button>')
-        + '<button class="zv2-btn zv2-btn--sm zv2-btn--danger" data-port-act="delete" data-port="' + p.port + '">删除</button>'
-        + '</div>';
-    }).join('');
-  }
-
-  async function zvPortsRefresh(mask, preData) {
-    const box = mask.querySelector('#zyv-ports-list');
-    const tip = mask.querySelector('#zyv-ports-tip');
-    if (!box) return;
-    try {
-      /* ★ 2026-10-24: 允许外部直接传入数据(创建端口后就用创建接口返回的 ports 立刻重绘,
-       *   不再多跑一次 list —— 实测那次 list 偶尔拿到空列表, 会让人以为"没建成") */
-      const d = preData || await zvPortsApi({ action: 'list' });
-      box.innerHTML = zvPortsRowsHtml(d);
-      try { zvPortsPaintCurrent(mask, d.ports || [], d.ips || []); } catch (e) {}
-      const ips = (d.ips || []);
-      if (tip) tip.textContent = '本机内网 IP: ' + (ips.length ? ips.join(' / ') : '(没有网卡?)')
-        + ' · 已建 ' + (d.ports || []).length + '/' + (d.max || ZV_PORT_MAX_HINT) + ' 个'
-        + ' · ERP 主端口 ' + (d.base || 3088);
-      /* 行内按钮 */
-      box.querySelectorAll('button[data-port-copy]').forEach((b) => {
-        b.onclick = () => {
-          const u = b.getAttribute('data-port-copy') || '';
-          copy(u, '端口地址');
-        };
-      });
-      box.querySelectorAll('button[data-port-act]').forEach((b) => {
-        b.onclick = async () => {
-          const act = b.getAttribute('data-port-act');
-          const port = Number(b.getAttribute('data-port'));
-          if (act === 'delete' && !confirm('彻底关闭并删除端口 ' + port + ' ?\n\n删除后其他设备就连不上这个端口了(端口记录也不再恢复)。')) return;
-          b.disabled = true;
-          try {
-            await zvPortsApi({ action: act, port: port });
-            await zvPortsRefresh(mask);
-            setMsg(act === 'delete' ? ('🔌 端口 ' + port + ' 已删除并彻底关闭') : (act === 'stop' ? ('🔌 端口 ' + port + ' 已停止') : ('🔌 端口 ' + port + ' 已启用')), true, 8000);
-          } catch (e) {
-            b.disabled = false;
-            setMsg('✗ 端口操作失败: ' + zvHumanErr(e), false);
-            await zvPortsRefresh(mask);
-          }
-        };
-      });
-    } catch (e) {
-      box.innerHTML = '<div style="font-size:12px;color:#ff9a9a">✗ ' + String(zvHumanErr(e)) + '</div>';
-    }
-  }
-  /* ★ 2026-10-24 用户要求: 端口弹窗里要能看到端口数据 + 复制按钮, 还要能「输入端口→点连接」 */
-  function zvPeerApi(payload) {
-    return chrome.runtime.sendMessage({ type: 'PEERS', payload: payload }).then((r) => {
-      if (!r || !r.ok) throw new Error((r && (r.error || (r.result && r.result.error))) || '连接操作失败');
-      return r.result || {};
-    });
-  }
-  function zvPortsPaintCurrent(mask, ports, ips) {
-    const box = mask.querySelector('#zyv-port-current');
-    if (!box) return;
-    const cur = (ports || [])[0] || null;
-    if (!cur) { box.innerHTML = '<div class="zv2-sub">暂无端口</div>'; return }
-    const url = cur.url || ('http://' + ((ips || [])[0] || '127.0.0.1') + ':' + cur.port);
-    box.innerHTML = '<div style="display:flex;align-items:baseline;gap:10px">'
-      + '<span class="zv2-mono" style="font-size:24px;font-weight:600;letter-spacing:.5px">' + cur.port + '</span>'
-      + '<span class="zv2-dot" style="background:' + (cur.running ? '#5aa877' : '#4a4f57') + '"></span>'
-      + '<span class="zv2-sub">' + (cur.running ? '运行中' : '已停止') + '</span></div>'
-      + '<div class="zv2-mono" style="margin-top:8px;font-size:12.5px;color:#b9c6d6;word-break:break-all">' + url + '</div>'
-      + '<div style="margin-top:10px;display:flex;gap:9px;align-items:center">'
-      + '<button class="zv2-btn zv2-btn--primary zv2-btn--sm" data-copy-cur="1">复制地址</button>'
-      + '<span class="zv2-sub">粘贴到其他设备的「设置 → ERP 地址」</span></div>';
-    const b = box.querySelector('button[data-copy-cur]');
-    if (b) b.onclick = () => { copy(url, '端口地址'); setMsg('已复制端口地址', true, 12000); };
-  }
-  function zvPeerPaint(mask, d) {
-    const box = mask.querySelector('#zyv-peer-list');
-    if (!box) return;
-    const peers = (d && d.peers) || [];
-    if (!peers.length) { box.innerHTML = '<div class="zv2-sub">尚未连接其他设备</div>'; return }
-    box.innerHTML = peers.map((p) => '<div class="zv2-row">'
-      + '<span class="zv2-dot" style="background:' + (p.online ? '#5aa877' : '#4a4f57') + '"></span>'
-      + '<span class="zv2-sub" style="min-width:48px">' + (p.online ? '在线' : '离线') + '</span>'
-      + '<span style="font-size:12.5px;min-width:84px;color:#e7eaf0">' + p.name + '</span>'
-      + '<span class="zv2-sub" style="flex:1">凭证 ' + (p.claims || 0) + ' · 商品 ' + (p.items || 0) + (p.lastSyncAt ? (' · ' + String(p.lastSyncAt).slice(5, 16)) : '') + '</span>'
-      + '<button class="zv2-btn zv2-btn--sm" data-peer-act="sync" data-peer-id="' + p.id + '">同步</button>'
-      + '<button class="zv2-btn zv2-btn--sm zv2-btn--danger" data-peer-act="delete" data-peer-id="' + p.id + '" data-peer-name="' + p.name + '">断开</button>'
-      + '</div>').join('');
-    box.querySelectorAll('button[data-peer-act]').forEach((b2) => {
-      b2.onclick = async () => {
-        const act = b2.getAttribute('data-peer-act'), id = b2.getAttribute('data-peer-id');
-        if (act === 'delete' && !confirm('断开「' + b2.getAttribute('data-peer-name') + '」?\n断开后本机就看不到对方的数据了。')) return;
-        b2.disabled = true;
-        try {
-          const r = await zvPeerApi({ action: act === 'delete' ? 'delete' : 'sync', id: id });
-          if (act === 'delete') setMsg('已断开设备', true, 10000);
-          else setMsg('已同步: 拉回凭证 ' + ((r.pulled || {}).claims || 0) + ' / 商品 ' + ((r.pulled || {}).items || 0), true, 12000);
-          await zvPeerRefresh(mask);
-        } catch (e) { setMsg('同步失败: ' + zvHumanErr(e), false) } finally { b2.disabled = false }
-      };
-    });
-  }
-  async function zvPeerRefresh(mask) {
-    try {
-      const d = await zvPeerApi({ action: 'list' });
-      zvPeerPaint(mask, d);
-      const tip = mask.querySelector('#zyv-peer-tip');
-      if (tip) tip.textContent = '已连接 ' + ((d.peers || []).length) + ' 台 · 合并后凭证 ' + (d.claimsMerged || 0) + ' 条 / 商品 ' + (d.itemsMerged || 0) + ' 条';
-    } catch (e) {
-      const box = mask.querySelector('#zyv-peer-list');
-      if (box) box.innerHTML = '<span style="color:#ff9a9a;font-size:11.5px">✗ ' + zvHumanErr(e) + '</span>';
-    }
-  }
-  /** 输入端口号 / IP:端口 / 完整地址 → 连接 */
-  async function zvPeerConnectByInput(mask) {
-    const inp = mask.querySelector('#zyv-peer-input');
-    let v = String((inp && inp.value) || '').trim();
-    if (!v) { setMsg('✗ 先填对方的端口(或完整地址)', false); if (inp) inp.focus(); return }
-    let url = v;
-    if (/^\d+$/.test(v)) {
-      /* 只给了端口号: 用本机内网 IP 拼(若对方就是本机, 后端会提示"不用连自己") */
-      let ip = '127.0.0.1';
-      try {
-        const d = await zvPortsApi({ action: 'list' });
-        ip = ((d.ips || [])[0]) || '127.0.0.1';
-        /* 若这个端口就是本机的, 直接带上本机口令 */
-        const hit = (d.ports || []).find((x) => Number(x.port) === Number(v));
-        if (hit && hit.url) url = hit.url;
-        else url = 'http://' + ip + ':' + v;
-      } catch (e) { url = 'http://' + ip + ':' + v }
-    } else if (!/^https?:\/\//i.test(url)) {
-      url = 'http://' + url;
-    }
-    zvMsgUnlock();
-    const btn = mask.querySelector('#zyv-peer-connect');
-    if (btn) { btn.disabled = true; btn.textContent = '连接中…' }
-    setMsg('⏳ 正在连接 ' + url + ' …', true, 20000);
-    try {
-      const r = await zvPeerApi({ action: 'connect', url: url });
-      const sy = (r.sync || {});
-      setMsgLock('✓ 已连上「' + ((r.peer || {}).name || '') + '」 · 拉回凭证 ' + ((sy.pulled || {}).claims || 0)
-        + ' / 商品 ' + ((sy.pulled || {}).items || 0) + ' · 推给对方凭证 ' + ((sy.pushed || {}).claims || 0)
-        + ' / 商品 ' + ((sy.pushed || {}).items || 0), true, 30000);
-      if (inp) inp.value = '';
-      await zvPeerRefresh(mask);
-    } catch (e) {
-      setMsgLock('× 连接失败: ' + zvHumanErr(e), false, 15000);
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '🔗 连接' }
-    }
-  }
-
-  function zvPortsOpen() {
-    zvPortsHide();
-    const mask = document.createElement('div');
-    mask.id = 'zyv-ports-mask';
-    mask.setAttribute('style', 'position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,.6);z-index:2147483002;display:flex;align-items:center;justify-content:center');
-    mask.innerHTML =
-      '<div class="zv2-card" style="width:560px;max-width:94vw;max-height:88vh;overflow:auto">'
-      + '<div class="zv2-title" style="margin-bottom:4px">局域网共享端口</div>'
-      + '<div class="zv2-sub" style="margin-bottom:12px">建立端口供其他设备接入；每次创建会自动分配空闲端口并关闭旧端口。'
-      + '若对方已开端口，也可在此直接连接，把对方数据同步过来。</div>'
-
-      + '<div class="zv2-sec">'
-      + '<div class="zv2-sec-h"><span class="zv2-sec-bar"></span><span class="zv2-sec-t">本机端口</span>'
-      + '<span id="zyv-ports-tip" class="zv2-sub" style="margin-left:auto"></span></div>'
-      + '<div style="display:flex;gap:9px;align-items:flex-end">'
-      + '<div><div class="zv2-label">端口号（留空自动分配）</div>'
-      + '<input id="zyv-port-input" class="zv2-input" inputmode="numeric" placeholder="自动" style="width:110px"></div>'
-      + '<button id="zyv-port-create" class="zv2-btn zv2-btn--primary">创建端口</button>'
-      + '</div>'
-      + '<div id="zyv-port-current" style="margin-top:12px;padding-top:12px;border-top:1px solid #1e2228"></div>'
-      + '<div id="zyv-ports-list" style="max-height:140px;overflow:auto;margin-top:6px"></div>'
-      + '</div>'
-
-      + '<div class="zv2-sec">'
-      + '<div class="zv2-sec-h"><span class="zv2-sec-bar" style="background:#5aa877"></span><span class="zv2-sec-t">连接其他设备</span>'
-      + '<span id="zyv-peer-tip" class="zv2-sub" style="margin-left:auto"></span></div>'
-      + '<div style="display:flex;gap:9px;align-items:flex-end">'
-      + '<div><div class="zv2-label">对方端口 / IP:端口 / 完整地址</div>'
-      + '<input id="zyv-peer-input" class="zv2-input" placeholder="3090 或 192.168.86.13:3090" style="width:240px"></div>'
-      + '<button id="zyv-peer-connect" class="zv2-btn">连接</button>'
-      + '</div>'
-      + '<div id="zyv-peer-list" style="max-height:130px;overflow:auto;margin-top:6px"></div>'
-      + '</div>'
-
-      + '<div class="zv2-sub" style="margin-bottom:10px">连不上时请放行防火墙入站端口；对方端口若设了口令，请填入完整地址 '
-      + '<span class="zv2-mono" style="color:#9fb0c5">http://IP:端口/zy/口令</span>。</div>'
-      + '<div style="display:flex;justify-content:flex-end"><button class="zv2-btn zv2-btn--quiet" id="zyv-ports-close">关闭</button></div>'
-      + '</div>';
-    document.body.appendChild(mask);
-    const close = mask.querySelector('#zyv-ports-close');
-    if (close) close.onclick = zvPortsHide;
-    mask.addEventListener('click', (e) => { if (e.target === mask) zvPortsHide() });
-    const inp = mask.querySelector('#zyv-port-input');
-    const doCreate = async () => {
-      const v = String((inp && inp.value) || '').trim();
-      const payload = { action: 'create' };
-      if (v) {
-        const port = Number(v);
-        if (!Number.isInteger(port) || port < 1024 || port > 65535) { setMsg('✗ 端口号要么留空(自动), 要么填 1024~65535 的整数', false); if (inp) inp.focus(); return }
-        payload.port = port;
-      }
-      zvMsgUnlock();
-      const btn = mask.querySelector('#zyv-port-create');
-      if (btn) { btn.disabled = true; btn.textContent = '创建中…' }
-      try {
-        const r = await zvPortsApi(payload);
-        const port = r.port;
-        const ip = ((r.ips || [])[0]) || '127.0.0.1';
-        const full = r.url || ('http://' + ip + ':' + port);
-        const oldClosed = (r.closedOld || []);
-        /* ★ 2026-10-24 修【创建成功但界面不更新】: 先重绘, 再做提示/复制/日志等"装饰性"动作 ——
-         *   原来重绘排在 say() 之后, say 一旦抛错就整段跳过(又被 setMsgLock 挡住报错), 表现就是"点了没反应"。 */
-        try { await zvPortsRefresh(mask, { ports: r.ports || [], ips: r.ips || [], max: (r.max || ZV_PORT_MAX_HINT), base: (r.base || 3088) }); } catch (e) { }
-        try { zvPortsPaintCurrent(mask, r.ports || [], r.ips || []); } catch (e) { }
-        try {
-          setMsgLock('🔌 新端口 ' + port + (r.autoChosen ? '(自动分配)' : '') + ' 已开启'
-            + (oldClosed.length ? (' · 已自动关闭旧端口 ' + oldClosed.join(',')) : '')
-            + ' —— 其他设备的「ERP 地址」请填: ' + full, true, 40000);
-        } catch (e) { }
-        try { copy(full, '新端口地址'); } catch (e) { }
-        try { say('   新地址已复制到剪贴板: ' + full); } catch (e) { }
-        if (inp) inp.value = '';
-        /* 兜底: 900ms 后再拉一次真实清单(以防创建接口返回的列表是旧的) */
-        setTimeout(function () { try { zvPortsRefresh(mask).catch(function () { }); } catch (e) { } }, 900);
-      } catch (e) {
-        setMsgLock('× 建端口失败: ' + zvHumanErr(e), false, 15000);
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = '⚡ 创建新端口' }
-      }
-    };
-    const cbtn = mask.querySelector('#zyv-port-create');
-    if (cbtn) cbtn.onclick = doCreate;
-    if (inp) inp.onkeydown = (e) => { if (e.key === 'Enter') doCreate() };
-    /* ★ 连接其他设备 */
-    const cbtn2 = mask.querySelector('#zyv-peer-connect');
-    if (cbtn2) cbtn2.onclick = () => { zvPeerConnectByInput(mask); };
-    const pinp = mask.querySelector('#zyv-peer-input');
-    if (pinp) pinp.onkeydown = (e) => { if (e.key === 'Enter') zvPeerConnectByInput(mask) };
-    zvPeerRefresh(mask);
-    zvPortsRefresh(mask);
-  }
+  /* ★ 2026-12-07: 「局域网共享端口 + 口令」与设备连接弹窗已按 owner 要求整体移除。
+   *   同步商品仍走上架器顶部的「同步商品」（iFast 直连），不再有建端口/复制口令/连接别的设备。 */
 
   /* ══════════ ★ 2026-10-24 同步店铺商品 (用户要求) ══════════
    * 登录 ifast 后点一下, 把整个账号下的商品全拉下来推进 ERP:
@@ -1927,7 +1658,7 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     /** ★ 2026-10-07 新增: 回读 ifast 侧"这个 ASIN 在本账号下到底有没有、什么时候建的、谁建的"。
      *   为什么必须回读: **ifast 对【已存在】的商品提交 item_add 同样返回 code:0(空操作)**。
      *   实测(用户报障): B0GYF76ZJX 我们 2026-10-07 13:15 提交返回成功(625ms, data=true),
-     *     但 ifast 那一行的 createTime = 2026-09-24 12:53:54、createUserName = "xiaotang"
+     *     但 ifast 那一行的 createTime = 2026-09-24 12:53:54、createUserName = "demo-operator"
      *     —— 这个品 9 月 24 日就被别人上过了, 我们那次提交【没有新增任何东西】,
      *     而我们的记录却写成"13:15 上架成功", 于是用户第二次上传被拦时看到的是
      *     "已在 2026-10-07 13:15 上架过" —— 与事实不符(用户: "我没上过这个品!")。
@@ -2113,7 +1844,7 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     }
     /* ★★ 2026-10-07 用户要求:「给上架加上 —— 如果在店铺内已经上架了该商品, 返回信息写【已上架】」。
      *   口径: 本次会话登录的就是这个店铺的 ifast 账号, 所以在这里查到的那条记录 = **本店铺**已上架;
-     *         创建人(操作人)可能是同账号下的另一个人(实测 xiaotang), 所以一并报出来 —— 用户要的就是
+     *         创建人(操作人)可能是同账号下的另一个人(实测 demo-operator), 所以一并报出来 —— 用户要的就是
      *         "在哪个店铺 / 什么时候 / 谁上的"。
      *   同时: 若本次要写的内容与线上完全一致 → 【不写】(无谓的写入会覆盖上游字段, 见 A42 的 sku 事故),
      *         直接判「已上架 · 无需改动」。 */
@@ -2489,7 +2220,7 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
           const b = ck.block || {};
           /* ★ 2026-10-07: 拦截提示必须说【真话】—— ERP 记录说的是"我们提交成功的时间",
            *   而 ifast 行里的 createTime/createUserName 才是"这个品什么时候被谁上架的"。
-           *   实测: ERP 说"已于 2026-10-07 13:15 上架过", 但 ifast 显示创建于 2026-09-24(操作人 xiaotang)
+           *   实测: ERP 说"已于 2026-10-07 13:15 上架过", 但 ifast 显示创建于 2026-09-24(操作人 demo-operator)
            *   —— 用户看到"我没上过这个品却被拦"就是因为提示只报了我们的提交时间。 */
           let ifLine = '';
           try {
@@ -2837,9 +2568,9 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
         const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
         /* ★ 2026-10-07 修【同一账号被拆成两个"店铺"】:
          *   createUserName 是【操作人名字】, 不是账号名 —— 实测同一个账号(userId=50023112287472)下,
-         *   有的记录 createUserName="王祖杰", 有的="xiaotang"(换人/换子账号操作)。
+         *   有的记录 createUserName="演示账号A", 有的="demo-operator"(换人/换子账号操作)。
          *   而店铺标识原来直接用 createUserName → 一旦 detectShop 读到的第一条恰好是别人创建的,
-         *   店铺名就会翻成 "xiaotang", 上架器/记录筛选立刻切到另一个"店铺", 用户看到的是【记录全没了】。
+         *   店铺名就会翻成 "demo-operator", 上架器/记录筛选立刻切到另一个"店铺", 用户看到的是【记录全没了】。
          *   改为: 先用 userId 在本机已记录的店铺里找同名账号 → 沿用已记录的名字(名字只在首次确定, 后续不跟着变)。
          *   userId 拿不到时才回退到 createUserName。 */
         const byUser = (info.userId != null)

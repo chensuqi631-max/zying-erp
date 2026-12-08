@@ -18,6 +18,11 @@ const SITE_MAP = {
 };
 
 let _authCache = { path: null, mtimeMs: 0, auth: null };
+let _onTokenExpired = null;
+
+function setOnTokenExpired(fn) {
+  _onTokenExpired = typeof fn === 'function' ? fn : null;
+}
 
 function candidateAuthPaths() {
   const list = [];
@@ -47,6 +52,7 @@ function readAuth() {
           email: (j && j.user && j.user.email) || null,
           nickname: (j && j.user && j.user.nickname) || null,
           guest: !!(j && j.user && j.user.guest),
+          savedAt: (j && j.savedAt) || new Date(st.mtimeMs).toISOString(),
         };
         _authCache = { path: p, mtimeMs: st.mtimeMs, auth };
         return auth;
@@ -130,6 +136,23 @@ function normalizeItem(raw, site) {
   };
 }
 
+/* ★ 2026-12-07 修(P1-7): 限并发的小工具 —— 以前 chunk 全是 Promise.all 无界并发,
+ *   一次几万个 ASIN 会瞬间打爆对方接口(限流/封禁)且把本机连接与内存顶满。 */
+async function mapLimit(list, limit, fn) {
+  const arr = Array.isArray(list) ? list : [];
+  const n = Math.max(1, Math.min(Number(limit) || 5, arr.length || 1));
+  const out = new Array(arr.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: n }, async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= arr.length) return;
+      out[i] = await fn(arr[i], i);
+    }
+  }));
+  return out;
+}
+
 async function fetchAsinsChunk(chunk, site, opts) {
   const auth = readAuth();
   if (!auth) return { ok: false, error: 'NO_SS_AUTH', items: {} };
@@ -165,7 +188,11 @@ async function fetchAsinsChunk(chunk, site, opts) {
       return { ok: false, status: r.status, ms, error: (json && json.message) || ('HTTP ' + r.status), items: {} };
     }
     if (json.code && String(json.code) !== 'OK' && String(json.code) !== '200') {
-      return { ok: false, status: r.status, code: json.code, ms, error: json.message || String(json.code), items: {} };
+      const errMsg = json.message || String(json.code);
+      if (/token\s*expired|invalid\s*token|unauthorized|sign\s*out/i.test(errMsg) && typeof _onTokenExpired === 'function') {
+        try { _onTokenExpired(errMsg); } catch (e) {}
+      }
+      return { ok: false, status: r.status, code: json.code, ms, error: errMsg, items: {} };
     }
     const list = Array.isArray(json.data) ? json.data : (Array.isArray(json) ? json : []);
     const items = {};
@@ -186,7 +213,7 @@ async function fetchAsins(asins, site, opts) {
   const t0 = Date.now();
   const chunks = [];
   for (let i = 0; i < list.length; i += 20) chunks.push(list.slice(i, i + 20));
-  const results = await Promise.all(chunks.map((c) => fetchAsinsChunk(c, site, opts)));
+  const results = await mapLimit(chunks, Number(process.env.SS_CONCURRENCY) || 5, (c) => fetchAsinsChunk(c, site, opts));
   const items = {};
   let anyOk = false;
   let lastErr = null;
@@ -212,7 +239,7 @@ async function fetchAsins(asins, site, opts) {
       if (pList.length) {
         const pChunks = [];
         for (let i = 0; i < pList.length; i += 20) pChunks.push(pList.slice(i, i + 20));
-        const pRes = await Promise.all(pChunks.map((c) => fetchAsinsChunk(c, site, opts)));
+        const pRes = await mapLimit(pChunks, Number(process.env.SS_CONCURRENCY) || 5, (c) => fetchAsinsChunk(c, site, opts));
         for (const pr of pRes) if (pr && pr.items) Object.assign(pMap, pr.items);
       }
       for (const it of needParent) {
@@ -244,15 +271,21 @@ async function fetchMultiSites(asins, sites, opts) {
   const t0 = Date.now();
   const perSite = {};
   const byAsin = {};
-  await Promise.all(stList.map(async (st) => {
+  await mapLimit(stList, Math.min(Number(process.env.SS_CONCURRENCY) || 5, 5), async (st) => {
     const r = await fetchAsins(asins, st, opts);
     perSite[st] = { ok: r.ok, ms: r.ms, count: r.count, error: r.error || null };
     for (const [asin, item] of Object.entries(r.items || {})) {
       byAsin[asin] = byAsin[asin] || {};
       byAsin[asin][st] = item;
     }
-  }));
+  });
   return { ok: Object.values(perSite).some((x) => x.ok), ms: Date.now() - t0, perSite, byAsin };
+}
+
+function maskToken(t) {
+  const s = String(t || '');
+  if (s.length <= 12) return s ? s.slice(0, 4) + '***' : '';
+  return s.slice(0, 8) + '...' + s.slice(-4);
 }
 
 function status() {
@@ -265,7 +298,25 @@ function status() {
     nickname: auth.nickname,
     guest: auth.guest,
     fpExpire: auth.fpExpire,
+    fpExpired: auth.fpExpire ? Date.now() > Number(auth.fpExpire) : false,
+    tokenPreview: maskToken(auth.token),
+    tokenLen: auth.token ? auth.token.length : 0,
+    savedAt: auth.savedAt || null,
   };
 }
 
-module.exports = { readAuth, fetchAsins, fetchMultiSites, status };
+function saveAuth(payload) {
+  const paths = candidateAuthPaths();
+  const target = (paths && paths[0]) || path.join(process.env.USERPROFILE || process.env.HOME || '.', 'ss-auth.json');
+  const data = {
+    user: (payload && payload.user) || {},
+    fp: (payload && payload.fp) || {},
+    savedAt: new Date().toISOString(),
+  };
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, JSON.stringify(data, null, 2), 'utf8');
+  _authCache = { path: null, mtimeMs: 0, auth: null };
+  return status();
+}
+
+module.exports = { readAuth, saveAuth, fetchAsins, fetchMultiSites, status, setOnTokenExpired };

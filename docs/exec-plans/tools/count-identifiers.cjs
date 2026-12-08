@@ -1,12 +1,16 @@
 // 精确统计标识符出现次数（UTF-8 安全），找出"只定义未使用"
 const fs = require('fs');
 
+const path = require('path');
+const ZYING_ROOT = process.env.ZYING_ROOT || path.resolve(__dirname, '../../../01-dsh-plugin');
+const ZYING_EXT = process.env.ZYING_EXT || path.resolve(__dirname, '../../../02-browser-extension');
+
 const targets = [
-  { file: 'D:/deepseekharness/zying-erp/lib/client.js',
+  { file: path.join(ZYING_ROOT, 'lib/client.js'),
     names: ['fmtNum','FmtNum','fmtMoney','FmtMoney','rankChip','rowCells','foldHidden','rankParentCellText','upd','toggleSite','SITES9','CAT9','COLLECT_ONLY','fldC','badgePickedTxt','kwNo','saveTaxOverride','add1688Item','diffBadge','deriveCat','brandKeyOf','batchClaim','tmBadge','cell'] },
-  { file: 'D:/deepseekharness/_unpack/搞薯条完整包-20261122/02-browser-extension/zy-panel.js',
+  { file: path.join(ZYING_EXT, 'zy-panel.js'),
     names: ['bearRow','bgTag','chOpts','specChips','pageVariants','applyInitPriceLocks','ipAdjOf','applyIpAdjLive'] },
-  { file: 'D:/deepseekharness/_unpack/搞薯条完整包-20261122/02-browser-extension/bridge.js',
+  { file: path.join(ZYING_EXT, 'bridge.js'),
     names: ['zvPortsOpen','zvIfastGet'] },
 ];
 

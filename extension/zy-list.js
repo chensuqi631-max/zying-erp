@@ -143,7 +143,9 @@
       var o = JSON.parse(raw);
       var ttl = (o && o.ttl) || TTL;
       if (!o || !o.at || (Date.now() - o.at) > ttl) return null;
-      if (!hasAnyBg(o.v)) return null;
+      /* ★ 2026-12-07 修(P2): 以前这里对「没有 BG 数据」的缓存直接返回 null,
+         而 cacheSet 又特意给它存了 30s TTL —— 等于负缓存永远不命中, 每张卡都重复请求。
+         TTL 已经区分了正/负缓存, 这里直接返回即可。 */
       return o.v;
     } catch (e) { return null; }
   }

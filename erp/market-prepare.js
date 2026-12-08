@@ -97,8 +97,16 @@ function ageDays(listedAt, now) {
 }
 
 /* ---------------- 读库 ---------------- */
-if (!fs.existsSync(PRODUCTS)) { console.error('✗ 找不到商品库: ' + PRODUCTS); process.exit(1) }
-const raw = JSON.parse(fs.readFileSync(PRODUCTS, 'utf8'));
+  /* ★ 2026-12-07 返工: 数据已迁 SQLite, 不再因 products.json 缺失直接退出(读不到数据时下面会报错) */
+const __loadAll = (function () {
+  try {
+    const { createProductsStore } = require('./products-db.js');
+    const store = createProductsStore(DATA_DIR);
+    try { const a = store.loadAll(); if (Array.isArray(a) && a.length) return a; } finally { try { store.close(); } catch (e) {} }
+  } catch (e) {}
+  try { const raw = JSON.parse(fs.readFileSync(PRODUCTS, 'utf8')); return Array.isArray(raw) ? raw : (raw.products || raw.items || []); } catch (e) { return []; }
+})();
+const raw = __loadAll;
 const all = Array.isArray(raw) ? raw : (raw.products || raw.items || []);
 const NOW = Date.now();
 

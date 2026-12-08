@@ -38,7 +38,7 @@ const PUBKEY_FILE = path.join(ROOT, 'tools', 'license-pub.pem'); // 随产品分
 // 用"稳定但换机就变"的硬件信息做指纹: 主机名 + 平台 + CPU 型号 + 首个物理网卡 MAC
 // 注意: 不做唯一性哈希则同一型号机器会撞; 加主机名与网卡即可区分
 /* ★ 2026-11-13 修: 指纹原来取"第一个非内部网卡 MAC" —— 换 Wi-Fi/手机热点/VPN 就会变,
- *   实测本机从 B833D41F8D436EEF 变成 DC714B5C5E81066E(连手机热点后), 授权直接失效。
+ *   实测本机从 0000111122223333 变成 0000111122223333(连手机热点后), 授权直接失效。
  *   现在主指纹改用【Windows MachineGuid】(跟网络无关), 并把旧的 MAC 指纹保留为"别名",
  *   这样历史授权仍能通过验证(verify 时对 aliases 取交集)。 */
 let _fpCache = null;
@@ -171,6 +171,9 @@ function licenseStatus() {
 // 功能位判断: features 缺省 = 全功能; 否则按组放行
 // 组→接口前缀的映射见 server.js 里的 FEATURE_OF
 function hasFeature(name) {
+  /* ★ 2026-12-07 修(P2): 免授权版(enforce 关闭)本来就不校验功能位, 这里显式放行,
+     避免 enforce=false 的包里功能位仍被旧 payload 限制。 */
+  if (!enforceEnabled()) return true;
   const v = verifyLicenseText(loadLicense());
   if (!v.ok) return false;
   if (!v.payload || !Array.isArray(v.payload.features) || !v.payload.features.length) return true;

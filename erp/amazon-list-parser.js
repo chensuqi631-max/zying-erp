@@ -209,9 +209,39 @@ function buildPageUrl(baseUrl, pageNum) {
   return base + (base.includes('?') ? '&' : '?') + param;
 }
 
+const CHALLENGE_RE = /captcha|Robot Check|api-services-support|Sicherheitsüberprüfung|Bitte bestätigen|Inserisci i caratteri|validateCaptcha/i;
+
+function detectPagination(html) {
+  const s = String(html || '');
+  const isChallenge = CHALLENGE_RE.test(s);
+  let hasNext = null;
+  const nextTagM = s.match(/<(?:a|span|li)\b[^>]*\bs-pagination-next\b[^>]*>/i);
+  if (nextTagM) {
+    const tag = nextTagM[0];
+    const disabled = /\bs-pagination-disabled\b/i.test(tag) || /\baria-disabled\s*=\s*["']true["']/i.test(tag);
+    hasNext = !disabled;
+  }
+  let pageNo = null;
+  const selM = s.match(/<(?:span|a|li)\b[^>]*\bs-pagination-selected\b[^>]*>\s*(\d+)\s*</i)
+    || s.match(/<(?:span|a|li)\b[^>]*\baria-current\s*=\s*["']page["'][^>]*>\s*(\d+)\s*</i);
+  if (selM) pageNo = Number(selM[1]);
+
+  let pageMax = null;
+  const rePageNum = /<(?:span|a|li)\b[^>]*\bs-pagination-item\b[^>]*>\s*(\d+)\s*<\/(?:span|a|li)>/gi;
+  let pm;
+  while ((pm = rePageNum.exec(s)) !== null) {
+    const n = Number(pm[1]);
+    if (Number.isFinite(n) && n > 0 && (pageMax == null || n > pageMax)) pageMax = n;
+  }
+  if (pageNo != null && (pageMax == null || pageNo > pageMax)) pageMax = pageNo;
+
+  return { isChallenge, hasNext, pageNo, pageMax };
+}
+
 module.exports = {
   extractListAsins,
   extractListCards,
   parseClientRecsList,
-  buildPageUrl
+  buildPageUrl,
+  detectPagination
 };

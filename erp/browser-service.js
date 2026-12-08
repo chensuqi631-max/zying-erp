@@ -171,19 +171,27 @@ async function start(opts) {
   // ★ 2026-09-26 用 PowerShell Start-Process 启动: spawn(detached) 起的子进程会跟着 ERP 一起被
   //   Windows 作业对象回收(实测: 重启 ERP 后无头浏览器没了) → 换成独立进程树, 重启 ERP 不影响它。
   let pid = null;
+  /* ★ 2026-12-07 安全修复(外部审查 P0-A):
+   *   上一版用单引号拼接参数, 但 PowerShell 5.1 把 Unicode 弯引号(‘ ’ ‚ ‛)也当字符串定界符,
+   *   仍然可以逃逸求值。现在【脚本是固定常量、完全不含传参】, 参数以 JSON 走环境变量,
+   *   由脚本 ConvertFrom-Json 读回来 —— 外部输入永远不进 PowerShell 的语法层。 */
+  const argsSafe = args.filter((a) => typeof a === 'string' && !/[\r\n\0]/.test(a));
+  const PS_LAUNCH = 'Start-Process -FilePath $env:ZY_EXE -ArgumentList @(ConvertFrom-Json $env:ZY_ARGS) -PassThru | Select-Object -ExpandProperty Id';
   try {
     // ★ 不要加 -WindowStyle Hidden: 实测会把无头窗口建成 1×1(innerWidth/Height=1) → 截图只有 1 像素
-    const ps = 'Start-Process -FilePath ' + JSON.stringify(exe) + ' -ArgumentList @(' + args.map((a) => JSON.stringify(a)).join(',') + ') -PassThru | Select-Object -ExpandProperty Id';
     pid = await new Promise((resolve) => {
-      execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 20000 }, (e, out) => {
+      execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', PS_LAUNCH], {
+        windowsHide: true, timeout: 20000,
+        env: Object.assign({}, process.env, { ZY_EXE: String(exe), ZY_ARGS: JSON.stringify(argsSafe) }),
+      }, (e, out) => {
         if (e) return resolve(null);
         const n = parseInt(String(out).trim(), 10);
         resolve(isNaN(n) ? null : n);
       });
     });
   } catch (e) { pid = null }
-  if (!pid) {   // 兜底: 还是用 spawn
-    const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: true });
+  if (!pid) {   // 兜底: 还是用 spawn（只传过滤后的参数）
+    const child = spawn(exe, argsSafe, { detached: true, stdio: 'ignore', windowsHide: true });
     child.unref();
     pid = child.pid;
   }
@@ -232,10 +240,7 @@ async function stop() {
   const st = readState();
   const port = (st && st.port) || DEFAULT_PORT;
   if (st && st.pid) await killPid(st.pid, { port: port, profile: (st && st.profile) || DEFAULT_PROFILE });
-  // 兜底: 有些子进程不是我们直接拉起的, 按 profile 再扫一遍
-  await new Promise((resolve) => {
-    execFile('wmic', ['process', 'where', "name='msedge.exe'", 'get', 'ProcessId,CommandLine'], () => resolve());
-  });
+  // ★ 2026-12-07 清理(P2): 原来的 wmic 兜底是个空回调 —— 既不看输出也不处理结果, 纯属死代码(新系统也没有 wmic)。
   clearState();
   const gone = !(await probe(port));
   return { ok: true, stopped: gone, port: port };

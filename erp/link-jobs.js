@@ -54,6 +54,43 @@ function newJobId() {
   return 'job-' + s + '-' + Math.random().toString(36).slice(2, 6);
 }
 
+/** 品牌归一化去重键: site::lower(brand) */
+function normBrandKey(site, brand) {
+  return `${String(site || '').trim().toLowerCase()}::${String(brand || '').trim().toLowerCase()}`;
+}
+
+/** 解析品牌查询参数（兼容 site 参数、site::brand 复合键、以及无 site 的旧调用） */
+function parseBrandLookup(brandOrKey, site) {
+  const raw = String(brandOrKey || '').trim();
+  const sRaw = String(site || '').trim().toLowerCase();
+  if (sRaw) return { site: sRaw, brand: raw, brandLow: raw.toLowerCase(), key: normBrandKey(sRaw, raw) };
+  const sep = raw.indexOf('::');
+  if (sep >= 0) {
+    const ps = raw.slice(0, sep).trim().toLowerCase();
+    const pb = raw.slice(sep + 2).trim();
+    return { site: ps, brand: pb, brandLow: pb.toLowerCase(), key: normBrandKey(ps, pb) };
+  }
+  return { site: '', brand: raw, brandLow: raw.toLowerCase(), key: normBrandKey('', raw) };
+}
+
+/** 按 (site, lower(brand)) 查找品牌条目，兼容历史 job 中 x.site 为空或旧调用无 site 的情况 */
+function findBrandRow(brands, brandOrKey, site) {
+  if (!Array.isArray(brands)) return null;
+  const q = parseBrandLookup(brandOrKey, site);
+  if (!q.brandLow) return null;
+  if (q.site) {
+    const exact = brands.find((x) => x && String(x.site || '').trim().toLowerCase() === q.site
+      && String(x.brand || '').trim().toLowerCase() === q.brandLow);
+    if (exact) return exact;
+    return brands.find((x) => x && !String(x.site || '').trim()
+      && String(x.brand || '').trim().toLowerCase() === q.brandLow) || null;
+  }
+  const noSite = brands.find((x) => x && !String(x.site || '').trim()
+    && String(x.brand || '').trim().toLowerCase() === q.brandLow);
+  if (noSite) return noSite;
+  return brands.find((x) => x && String(x.brand || '').trim().toLowerCase() === q.brandLow) || null;
+}
+
 /** 链接 → 稳定短标识(日志里好认) */
 function shortLink(u) {
   const s = String(u || '');
@@ -83,9 +120,11 @@ function newJob(urls, opts = {}, extra = {}, id) {
     seq: 0,                       // 单元序号自增(给界面排序/展示用)
     opts: {
       shopPages: Number(opts.shopPages) || 1,
+      brandSourcePages: (opts.brandSourcePages != null && opts.brandSourcePages !== '') ? Math.max(0, Number(opts.brandSourcePages) || 0) : 1,
       brandPages: Number(opts.brandPages) || 1,
       maxShops: Number(opts.maxShops) || 0,
       maxItems: Number(opts.maxItems) || 0,
+      maxBrands: Number(opts.maxBrands) || 0,
       collectBrands: opts.collectBrands !== false,
       zip: opts.zip || null,
       filter: opts.filter || {},
@@ -141,22 +180,22 @@ function upsertSeller(job, info) {
   return s;
 }
 
-/** 登记品牌: 按品牌名去重; brandLink 不被覆盖 */
+/** 登记品牌: 按 (site, lower(brand)) 归一化键去重; brandLink 不被覆盖 */
 function upsertBrand(job, info) {
   if (!info || !info.brand) return null;
-  const key = String(info.brand).trim();
-  if (!key) return null;
-  let b = job.brands.find((x) => x.brand === key);
+  const q = parseBrandLookup(info.brand, info.site);
+  if (!q.brand) return null;
+  let b = findBrandRow(job.brands, q.brand, q.site);
   if (!b) {
     b = {
-      seq: ++job.seq, brand: key, brandLink: info.brandLink || null, site: info.site || null,
+      seq: ++job.seq, brand: q.brand, brandLink: info.brandLink || null, site: q.site || null,
       fromAsin: info.fromAsin || null, shopCount: 0,
       status: 'pending', err: null, attempts: 0, at: null, collected: 0, added: 0, mixed: 0, addedAsins: [],
     };
     job.brands.push(b);
   } else {
     if (!b.brandLink && info.brandLink) b.brandLink = info.brandLink;
-    if (!b.site && info.site) b.site = info.site;
+    if (!b.site && q.site) b.site = q.site;
     if (!b.fromAsin && info.fromAsin) b.fromAsin = info.fromAsin;
   }
   return b;
@@ -169,16 +208,22 @@ function upsertBrand(job, info) {
  */
 function mark(job, unit, status, patch = {}, attempts = 1) {
   const rows = unit === 'link' ? job.links : unit === 'seller' || unit === 'shop' ? job.sellers : job.brands;
-  const key = unit === 'link' ? patch.url
-    : unit === 'brand' ? patch.brand
-      : patch.sellerId;
-  const row = rows.find((r) => (unit === 'link' ? r.url === key : unit === 'brand' ? r.brand === key : r.sellerId === key));
+  let row = null;
+  if (unit === 'link') {
+    row = rows.find((r) => r.url === patch.url);
+  } else if (unit === 'brand') {
+    row = findBrandRow(rows, patch.brand, patch.site);
+  } else {
+    row = rows.find((r) => r.sellerId === patch.sellerId);
+  }
   if (!row) return null;
   row.status = status;
   row.attempts = (row.attempts || 0) + Math.max(0, Number(attempts) || 0);
   row.at = new Date().toISOString();
+  const skipKey = unit === 'link' ? 'url' : unit === 'brand' ? 'brand' : 'sellerId';
   for (const [k, v] of Object.entries(patch)) {
-    if (k === 'url' || k === 'brand' || k === 'sellerId') continue;
+    if (k === skipKey) continue;
+    if (k === 'site' && v == null) continue;
     row[k] = v;
   }
   // 汇总(界面直接看 totals, 不用每次遍历)
@@ -235,11 +280,49 @@ function resetFailed(job, what, opts) {
     }
     return n;
   };
-  const n = pick(job.links, !what || what === 'links')
-    + pick(job.sellers, !what || what === 'sellers')
+  const resetSellerIds = new Set();
+  const resetAsins = new Set();
+  const pickSellers = (on) => {
+    if (!on) return 0;
+    let n = 0;
+    for (const r of job.sellers) {
+      const bad = r.status === 'failed' || (alsoSkip && r.status === 'skipped')
+        || (since && r.status === 'done' && r.at && String(r.at) >= since);
+      if (bad) {
+        r.status = 'pending';
+        r.err = null;
+        if (r.sellerId) resetSellerIds.add(String(r.sellerId));
+        if (r.asin) resetAsins.add(String(r.asin).toUpperCase());
+        n++;
+      }
+    }
+    return n;
+  };
+  let n = pick(job.links, !what || what === 'links')
+    + pickSellers(!what || what === 'sellers')
     + pick(job.brands, !what || what === 'brands');
+  // 重置 sellers 时同步确保关联父级 link（失败态或曾被标 done）回退到 pending，让续跑能进入
+  if (resetSellerIds.size || resetAsins.size) {
+    for (const l of job.links) {
+      if (!l || l.status === 'pending') continue;
+      const matchSeller = l.sellerId && resetSellerIds.has(String(l.sellerId));
+      const matchAsin = l.asin && resetAsins.has(String(l.asin).toUpperCase());
+      if (matchSeller || matchAsin) {
+        const wasFailed = l.status === 'failed';
+        l.status = 'pending';
+        l.err = null;
+        if (wasFailed) n++;
+      }
+    }
+  }
   // 批次状态也要回退, 否则"已完成"的批次会被整批跳过
-  if (alsoSkip || since) (job.batches || []).forEach((b) => { if (b.status === 'done') b.status = 'pending' });
+  if (alsoSkip || since || n > 0) buildBatches(job);
+  if (job.totals) {
+    job.totals.failed =
+      job.links.filter((x) => x.status === 'failed').length +
+      job.sellers.filter((x) => x.status === 'failed').length +
+      job.brands.filter((x) => x.status === 'failed').length;
+  }
   job.status = 'pending';
   job.pauseReason = null;
   job.updatedAt = new Date().toISOString();
@@ -457,6 +540,7 @@ class JobStore {
 
 module.exports = {
   newJob, newJobId, upsertLinks, upsertSeller, upsertBrand, mark,
+  normBrandKey, findBrandRow,
   remaining, resetFailed, finalize, summary, buildBatches, addLog, shortLink, stamp,
   JobStore,
   DEFAULT_BATCH_SIZE, DEFAULT_RETRY, DEFAULT_DELAY_MS,

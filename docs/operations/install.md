@@ -39,7 +39,7 @@ New-Item -ItemType Junction `
   -Target "$PKG\zying-erp"
 ```
 
-并在 `~/.dsh/profiles/desktop/package.json` 的 `dependencies` 里加 `"zying-erp": "link:D:/deepseekharness/zying-erp"`，`dsh.profile.bundles` 里加 `"zying-erp"`。
+并在 `~/.dsh/profiles/desktop/package.json` 的 `dependencies` 里加 `"zying-erp": "link:<插件目录>/zying-erp"`，`dsh.profile.bundles` 里加 `"zying-erp"`。
 
 > ⚠️ **junction 目标目录不能删/改名**，否则插件失效。
 
@@ -54,7 +54,7 @@ New-Item -ItemType Junction `
 1. 打开「搞薯条」页签（或直接访问接口）看设备指纹：
    ```powershell
    Invoke-RestMethod http://127.0.0.1:3088/api/license/status
-   # 取 fingerprint，例如 7454E54F7EF49D70
+   # 取 fingerprint，例如 0000111122223333
    ```
 2. 把指纹发给授权方，拿到 `license.key`。
 3. 放到数据目录：

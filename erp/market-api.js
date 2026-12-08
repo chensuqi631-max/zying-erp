@@ -15,7 +15,9 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawnSync } = require('child_process');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const execFileP = promisify(execFile);
 
 const DATA_DIR = process.env.ZYING_DATA || path.join(os.homedir(), '.zying-erp', 'data');
 const PRODUCTS = path.join(DATA_DIR, 'products.json');
@@ -31,6 +33,22 @@ const MODE_NAMES = new Set(['Links', 'FollowShop', 'ListDirect', 'ListFiltered',
   'Search', 'Shop', 'CategorySearch', 'BrandBatch', 'SiteBulk', 'PanelShop', 'ShopList']);
 
 const nn = (v) => v !== null && v !== undefined && v !== '';
+/* ★ 2026-12-07 修(P1-3): 优先从 products-db.js(SQLite) 读, 回退到废弃的 products.json */
+function loadAllProducts() {
+  try {
+    const { createProductsStore } = require('./products-db.js');
+    const store = createProductsStore(DATA_DIR);
+    try {
+      const arr = store.loadAll();
+      if (Array.isArray(arr) && arr.length) return arr;
+    } finally { try { store.close(); } catch (e) {} }
+  } catch (e) { /* 退回 json */ }
+  try {
+    const raw = JSON.parse(fs.readFileSync(PRODUCTS, 'utf8'));
+    return Array.isArray(raw) ? raw : (raw.products || raw.items || []);
+  } catch (e) { return []; }
+}
+
 function bigCat(x) {
   if (Array.isArray(x.bsr) && x.bsr.length && x.bsr[0] && x.bsr[0].category) return x.bsr[0].category;
   if (nn(x.bsrShopCat) && !MODE_NAMES.has(x.bsrShopCat)) return x.bsrShopCat;
@@ -47,8 +65,7 @@ let _catCache = null, _catAt = 0;
 function listCategories() {
   const now = Date.now();
   if (_catCache && now - _catAt < 60000) return _catCache;      // 60s 缓存
-  const raw = JSON.parse(fs.readFileSync(PRODUCTS, 'utf8'));
-  const all = Array.isArray(raw) ? raw : (raw.products || raw.items || []);
+  const all = loadAllProducts();
   const map = new Map();
   for (const x of all) {
     const site = x.site || '?';
@@ -68,23 +85,45 @@ function listCategories() {
 }
 
 /* ---------------- 跑分析 ---------------- */
-function analyze(site, cat) {
+async function analyze(site, cat) {
+  /* ★ 2026-12-07 修(P1-3): site 必须命中白名单, 且只允许 [a-z] —— 它会被拼进文件名, 防路径穿越 */
+  const siteKey = String(site || '').toLowerCase().trim();
+  if (!SITE_CCY[siteKey] || !/^[a-z]{2,3}$/.test(siteKey)) {
+    return { ok: false, step: 'site', err: '不支持的站点: ' + String(site || '(空)').slice(0, 20) + '（可用: ' + Object.keys(SITE_CCY).join('/') + '）' };
+  }
+  site = siteKey;
+  if (!cat || !String(cat).trim()) return { ok: false, step: 'cat', err: '缺少类目名' };
   fs.mkdirSync(MARKET_DIR, { recursive: true });
 
   /* ① 转换 */
-  const prep = spawnSync(process.execPath, [PREPARE, '--site', site, '--cat', cat], {
-    encoding: 'utf8', timeout: 120000,
-  });
-  if (prep.status !== 0) {
-    return { ok: false, step: 'prepare', err: (prep.stderr || prep.stdout || '').slice(0, 800) };
+  let prepOut = '';
+  try {
+    const pr = await execFileP(process.execPath, [PREPARE, '--site', site, '--cat', cat], { encoding: 'utf8', timeout: 120000, windowsHide: true });
+    prepOut = String(pr.stdout || '');
+  } catch (e) {
+    return { ok: false, step: 'prepare', err: String((e && (e.stderr || e.stdout || e.message)) || e).slice(0, 800) };
   }
   const normFile = path.join(MARKET_DIR,
     site + '-' + cat.replace(/[^\w\u4e00-\u9fa5]+/g, '_') + '.normalized.json');
   if (!fs.existsSync(normFile)) return { ok: false, step: 'prepare', err: '转换产物不存在: ' + normFile };
 
-  /* ② 算指标（Python 原脚本） */
+  /* ② 算指标（Python 原脚本）—— 本机没有 market_metrics.py 时不再静默崩, 给出可操作提示 */
+  if (!METRICS_PY || !fs.existsSync(METRICS_PY)) {
+    return {
+      ok: false, step: 'metrics',
+      err: '缺少 market_metrics.py（本机未找到）：类目市场分析需要该脚本计算指标。' +
+        '请把它放到 erp/tools/market_metrics.py，或设置环境变量 ZYING_MARKET_PY 指向脚本；' +
+        '在此之前 /api/market/list 可用，/api/market/analyze 暂不可用。',
+    };
+  }
   const py = process.env.ZYING_PY || 'py';
-  const run = spawnSync(py, [METRICS_PY, normFile, '--bins', '8'], { encoding: 'utf8', timeout: 120000 });
+  let run = { stdout: '', stderr: '' };
+  try {
+    const rr = await execFileP(py, [METRICS_PY, normFile, '--bins', '8'], { encoding: 'utf8', timeout: 120000, windowsHide: true });
+    run = { stdout: String(rr.stdout || ''), stderr: String(rr.stderr || '') };
+  } catch (e) {
+    return { ok: false, step: 'metrics', err: String((e && (e.stderr || e.stdout || e.message)) || e).slice(0, 800) };
+  }
   const mdFile = normFile.replace(/\.normalized\.json$/, '.normalized.metrics.md');
   const jsFile = normFile.replace(/\.normalized\.json$/, '.normalized.metrics.json');
   if (!fs.existsSync(mdFile)) {
@@ -149,7 +188,7 @@ function pageShell(title, body) {
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
 <title>${esc(title)}</title><style>${CSS}</style></head><body><div class="wrap">
 <div class="hd"><h1>📊 类目市场分析</h1>
-<div class="r">数据源 <span class="mono">products.json</span> · 口径与商品管理一致</div></div>
+<div class="r">数据源 <span class="mono">SQLite 商品库(products.db)</span> · 口径与商品管理一致</div></div>
 ${body}
 </div></body></html>`;
 }

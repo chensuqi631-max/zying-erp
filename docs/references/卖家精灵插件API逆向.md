@@ -140,4 +140,4 @@ AI：/v2/extension/ai-text/*、/v2/extension/ai-workflow/*、/v2/extension/ai-an
 
 > 注意：卖家精灵账号有套餐与查询次数限制，批量调用会消耗额度；只做必要验证。
 
-*接口清单原始文件：`D:\智赢erp\_dev-tools\ss-paths.json`（161 条）*
+*接口清单原始文件：`<dev-tools>\ss-paths.json`（161 条）*

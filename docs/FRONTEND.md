@@ -104,7 +104,7 @@ slots.inject('conversation.view', …)          // 约 L5745
 ## 3. 浏览器扩展（Amazon / ifast 页面）
 
 源码：`$PKG\02-browser-extension\`
-详细源码地图：[docs/references/extension-source-map.md](docs/references/extension-source-map.md)
+详细源码地图：[references/extension-source-map.md](references/extension-source-map.md)
 
 ### 3.1 三个注入点
 
@@ -121,7 +121,7 @@ erp('POST', '/api/zy/…', body)   // → background-3.js 消息分发 → http:
 ```
 
 - 扩展**直连 3088**（manifest 的 `host_permissions` 含 `http://127.0.0.1:3088/*`），不是走 `/api/zying-proxy`。
-- `/api/zying-proxy` 是 **DSH 界面**（`dsh-app://`）专用的同源代理，扩展里零引用（已 grep 核实，见 [docs/references/extension-source-map.md](docs/references/extension-source-map.md)）。
+- `/api/zying-proxy` 是 **DSH 界面**（`dsh-app://`）专用的同源代理，扩展里零引用（已 grep 核实，见 [references/extension-source-map.md](references/extension-source-map.md)）。
 - 不要把"扩展必须走代理"当成事实写进代码或文档。
 
 ### 3.3 面板特有交互（2026-11-22 新增）

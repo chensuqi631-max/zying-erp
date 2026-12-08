@@ -25,7 +25,6 @@ zying-erp/
    │
    ├─ 【数据源通道】
    ├─ zy-standalone.js          # 智赢直连：签名/token/MoreAboutAsin/BG/账号
-   ├─ zying-api.js              # 智赢 API 封装（批量/重试）
    ├─ zy-accounts.js            # 智赢账号
    ├─ zy-freight.js             # 运费报价/渠道/燃油
    │

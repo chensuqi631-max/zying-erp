@@ -1,7 +1,7 @@
 # 搞薯条（Zying ERP）后端 API 参考 · Agent 版
 
 > **源码**：`$PKG\01-dsh-plugin\erp\server.js`（按 LF 切分 **21,190 行**；**258 个唯一 `/api/*` 路由**，对应 273 行 `p === '/api/…'` 判定）。
-> **实测环境**：2026-11-22，ERP 运行于 `http://127.0.0.1:3088`（授权有效、智赢 token 有效、5 店铺可用）。标「实测」的响应样例来自该实例；其余为读码结论。
+> **实测环境**：2026-11-22，ERP 运行于 `http://127.0.0.1:3088`（MIT 开源、`license.config.json` 里 `enforce: false`；智赢 token 有效、5 店铺可用）。标「实测」的响应样例来自该实例；其余为读码结论。
 > **行号口径**：文件工具（read/grep）行号。⚠ PowerShell `Get-Content` 因文件有孤立 `\r` 会读成 20,191 行、行号整体偏小约 1000，**不要用它的行号对代码**（实测偏差）。
 > 本文覆盖 **258/258** 路由（15 组）；未逐行读到的行为在 §5 末尾标「未核实」。
 
@@ -19,7 +19,6 @@ Select-String -Path $PKG\01-dsh-plugin\erp\server.js -Pattern "p === '/api/"
 ### 1.1 地址与进程
 - `const PORT = parseInt(process.argv[2] || '3088', 10)`（`server.js:23`）；启动 `node server.js 3088`。
 - `HOST = process.env.ZYING_HOST || '127.0.0.1'`（27）+ `server.listen(PORT, HOST)`（21161）→ **默认只有本机能连**。
-- 「局域网共享端口」复用同一 handler 监听 `0.0.0.0`（20969-21043），危险接口仍按客户端 IP 校验（20975）。
 
 ### 1.2 请求
 - GET 读 query（`URL.searchParams`，12259-12260）；POST body 必须 JSON：`JSON.parse(body)` 失败**静默变 `{}`**（12264-12265）→ 缺参会报 400，而不是「JSON 语法错误」。
@@ -37,8 +36,8 @@ Select-String -Path $PKG\01-dsh-plugin\erp\server.js -Pattern "p === '/api/"
 - 白名单只有 `/api/health`、`/api/license/status`、`/api/license/verify`（12358）。注：**`/api/license/verify` 没有处理器**（258 条里无）→ 实际调用落到 404（12358 vs 20961）。
 - 其余 `/api/*`：`enforce && !valid` → **403**，body 带 `error`/`license`（enforce、reason、fingerprint、customer、expiresAt、contact、licensePath）/`howto`（12359-12367）。
 - 功能位：缺 feature 时 `/api/collect/`→collect、`/api/products/export`→export、`/api/sources`→search、`/api/profit/`→profit 均 403 `本授权不含「X」功能`（12368-12376）。
-- 本机限制：非回环来源访问 `/api/ports*`、`/api/browser/*`、`/api/collect/*`、`/api/claims/settings|rebuild` → 403 `该操作仅允许在 ERP 所在的那台机器上执行`（12311-12315）；另有逐接口校验（15212、18661、18671、19091、19101、19171、19353、19443）。
-- 实测 `/api/license/status`：`{"enforce":true,"valid":true,"reason":"ok","customer":"客户","fingerprint":"7454E54F7EF49D70","expiresAt":null,"summary":"已授权: 客户 · 永久",…}`；字段组装见 `license.js:140-164`。
+- 本机限制：非回环来源访问 `/api/browser/*`、`/api/collect/*`、`/api/claims/settings|rebuild` → 403 `该操作仅允许在 ERP 所在的那台机器上执行`（12311-12315）；另有逐接口校验（15212、18661、18671、19091、19101、19171、19353、19443）。
+- 实测 `/api/license/status`：`{"enforce":false,"valid":true,"reason":"ok","customer":"<客户>","fingerprint":"0000111122223333","expiresAt":null,"summary":"已授权: 客户 · 永久",…}`；字段组装见 `license.js:140-164`。
 
 ### 1.5 分页
 - **`/api/products` 用 `offset`，不是 `page`**（15090-15111）。`limit` 上限 **500**（15101）；显式传 limit → `{total, returned, offset, truncated, items}`（15132）；**不传 limit** → 最多 500 条且 `truncated:true`（15105-15111）。实测：`limit=1000` → `returned=500, truncated=false`；`offset=2&limit=1` → `offset=2`。
@@ -353,7 +352,6 @@ Invoke-RestMethod http://127.0.0.1:3088/api/browser/status
 | `/api/claims/check` · `/api/claims/commit` · `/api/claims/override` · `/api/claims/rebuild` | POST | 跨店上架归属校验：block 判定、override 审计；30 分钟内 override 视为用户已确认放行（18612-18638） | 20591-20647 |
 | `/api/claims/settings` · `/api/claims/ledger` · `/api/claims/mark-batch` · `/api/claims/platform` | GET/POST | 设置（仅本机）/台账/批量标记/ifast 平台行（含 `inLedger`） | 20652-20751 |
 | `/api/claims` | GET / POST | 认领列表 / 认领到草稿箱 `{asin,opts}` | 20772 / 20773 |
-| `/api/ports` · `/api/ports/stop` · `/api/ports/start` · `/api/ports/delete` | GET/POST · POST | 局域网共享端口（≤8、0.0.0.0）；仅本机 | 20808-20860 |
 | `/api/peers` · `/api/peers/sync` · `/api/peers/sync-all` · `/api/peers/delete` | GET/POST · POST | 多机对端与数据同步 | 20874-20940 |
 | `/api/sync/export` · `/api/sync/import` | GET · POST | 同步载荷导出/导入 | 20951 / 20956 |
 | `/api/notify` · `/api/notify/read` | GET · POST | 通知列表 / 已读 | 20800 / 20801 |
@@ -442,5 +440,5 @@ Invoke-RestMethod 'http://127.0.0.1:3088/api/products/export-fields'   # 先看�
 14. **列表页采集 0 商品**：先 `GET /api/collect/hc-probe?site=uk&url=…` 看 `status/bytes/asinCount/challenge/cookieCount`（12890-12911）；`challenge=true` 即被风控。
 15. **`/api/zy/asin-sites` 有 30 分钟内存缓存**（14265-14273），刚改的数据不会立刻反映。
 16. **GET 不读 body**：18332 注释「GET 接口一律从 searchParams 取参（读 j.jobId 会恒为 undefined）」。别把参数塞进 GET 的 body。
-17. **非回环 IP 会被拦**：`/api/collect/*`、`/api/browser/*`、`/api/ports*`、`/api/claims/settings|rebuild` 从局域网访问直接 403（12311-12315）——多机只能用 `sync/*`、`peers/*` 这类接口。
+17. **非回环 IP 会被拦**：`/api/collect/*`、`/api/browser/*`、`/api/claims/settings|rebuild` 从局域网访问直接 403（12311-12315）——多机只能用 `sync/*`、`peers/*` 这类接口。
 18. **未核实**：`/api/ifast/sync` 的 `rows/groups` 载荷细节只读了入口分支（20390-20401）；`/api/browser/shot|live|tab|input` 的 query 参数名未逐个核对；`/api/claims/commit|ledger|mark-batch` 的返回字段未展开。用前回看对应行号。

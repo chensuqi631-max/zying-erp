@@ -207,7 +207,14 @@ function extractPrice(html, site) {
       }
     }
   }
-  /* ★ 2026-11-28 兜底: twister 隐藏价格 / JSON priceAmount / 跟卖最低价 (olp_feature_div) */
+  // ★ 2026-12-05 P1 修复：先判定缺货/不可售，避免全页 JSON 兜底误抓推荐轮播里无关商品的 priceAmount
+  const outOfStockIdx = html.indexOf('id="availability"') >= 0 ? html.indexOf('id="availability"') : html.indexOf("id='availability'");
+  const availSlice = outOfStockIdx >= 0 ? cleanText(html.slice(outOfStockIdx, outOfStockIdx + 800)) : '';
+  const isUnavailable = /currently unavailable|out of stock|derzeit nicht verfügbar|nicht auf lager|actuellement indisponible|en rupture|attualmente non disponibile|non disponibile|no disponible|niet op voorraad/i.test(availSlice);
+  if (isUnavailable) {
+    return { price: null, currency: SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD' };
+  }
+  /* ★ 2026-11-28 兜底: twister 隐藏价格 / 限定 BuyBox 区域 JSON priceAmount / 跟卖最低价 (olp_feature_div) */
   const twister = html.match(/id=["']twister-plus-price-data-price["'][^>]*value=["']([0-9.,]+)["']/i);
   if (twister) {
     const val = parseLocaleNumber(twister[1]);
@@ -216,12 +223,18 @@ function extractPrice(html, site) {
       return { price: val, currency: detectCurrency(unit ? unit[1] : '', site) };
     }
   }
-  const jsonAmt = html.match(/"priceAmount"\s*:\s*"?([0-9]+(?:[.,][0-9]+)?)"?/);
-  if (jsonAmt) {
-    const val = parseLocaleNumber(jsonAmt[1]);
-    if (val != null && val > 0) {
-      const curM = html.match(/"currencyCode"\s*:\s*"([A-Z]{3})"/);
-      return { price: val, currency: (curM && curM[1]) || (SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD') };
+  const bbIdx = html.indexOf('id="twister-plus-inline-twister-card"') >= 0
+    ? html.indexOf('id="twister-plus-inline-twister-card"')
+    : (html.indexOf('id="desktop_buybox"') >= 0 ? html.indexOf('id="desktop_buybox"') : html.indexOf('id="apex_desktop"'));
+  if (bbIdx >= 0) {
+    const bbSlice = html.slice(bbIdx, bbIdx + 12000);
+    const jsonAmt = bbSlice.match(/"priceAmount"\s*:\s*"?([0-9]+(?:[.,][0-9]+)?)"?/);
+    if (jsonAmt) {
+      const val = parseLocaleNumber(jsonAmt[1]);
+      if (val != null && val > 0) {
+        const curM = bbSlice.match(/"currencyCode"\s*:\s*"([A-Z]{3})"/);
+        return { price: val, currency: (curM && curM[1]) || (SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD') };
+      }
     }
   }
   const olpIdx = html.indexOf('id="olp_feature_div"') >= 0 ? html.indexOf('id="olp_feature_div"') : html.indexOf("id='olp_feature_div'");
@@ -251,7 +264,10 @@ function extractRatingAndReviews(html) {
       if (r != null && r > 0 && r <= 5) rating = r;
     }
   }
-  const revMatch = html.match(/<span[^>]*id=["']acrCustomerReviewText["'][^>]*>([\s\S]*?)<\/span>/i);
+  const revMatch = html.match(/<span[^>]*id=["']acrCustomerReviewText["'][^>]*>([\s\S]*?)<\/span>/i)
+    || html.match(/<span[^>]*data-hook=["']total-review-count["'][^>]*>([\s\S]*?)<\/span>/i)
+    || html.match(/id=["']acrCustomerReviewLink["'][^>]*aria-label=["']([^"']+)["']/i)
+    || html.match(/"totalReviewCount"\s*:\s*(\d+)/i);
   if (revMatch) {
     const n = parseLocaleInt(cleanText(revMatch[1]));
     if (n != null && n >= 0) reviews = n;
@@ -309,8 +325,9 @@ function extractBsr(html) {
   if (!searchSlice) return bsr;
 
   // Replace tags with pipe separators so each rank/category stays isolated
-  const text = cleanText(searchSlice.replace(/<\/(?:li|tr|div|td|th)>/gi, ' | '));
-  const re = /(?:^|\||:)\s*(?:#|Nr\.?\s*|n[°º.]\s*)?([\d.,]+)\s+(?:in|en)\s+([^|(\n]{2,100})|([\d.,]+)位\s*(?:-\s*)?([^|(\n]{2,100})/gi;
+  // ★ 2026-12-05 P1 修复：支持法国站空格千分位（如 "1 234 en Cuisine et Maison"）及德/英/意/西千分位
+  const text = cleanText(searchSlice.replace(/<\/?(?:li|tr|div|td|th)\b[^>]*>/gi, ' | '));
+  const re = /(?:^|\||:|\))\s*(?:#|Nr\.?\s*|n[°º.]\s*)?(\d{1,3}(?:[.,\s]\d{3})+|\d+)\s+(?:in|en)\s+([^|(\n]{2,100})|(\d{1,3}(?:[.,\s]\d{3})+|\d+)位\s*(?:-\s*)?([^|(\n]{2,100})/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
     const rankStr = m[1] || m[3];
@@ -467,14 +484,18 @@ function parseDetailHtml(html, asin, site) {
   const { fulfill, amazonSell, mainSeller, sellerId } = extractFulfillAndSeller(html);
   const bullets = extractBullets(html);
   const aplus = /id=["']aplus["']|id=["']aplus_feature_div["']/i.test(html);
-  const unavailable = (price == null && !fulfill && /currently unavailable|out of stock|derzeit nicht verfügbar|nicht auf lager|actuellement indisponible|en rupture|attualmente non disponibile|non disponibile|no disponible|niet op voorraad/i.test(html));
+  /* ★ 2026-12-07 修(P2): 只在 #availability 附近 800 字符里找"不可售"文案 ——
+     以前对整页 1.3MB HTML 跑正则, 既慢又会被页面其它区域的同款文案误判。 */
+  const _availIdx = html.search(/id=["']availability["']/i);
+  const _availSlice = _availIdx >= 0 ? cleanText(html.slice(_availIdx, _availIdx + 800)) : '';
+  const unavailable = (price == null && !fulfill && /currently unavailable|out of stock|derzeit nicht verfügbar|nicht auf lager|actuellement indisponible|en rupture|attualmente non disponibile|non disponibile|no disponible|niet op voorraad/i.test(_availSlice));
 
   let firstAvailable = null;
   for (const k of ['date first available', 'release date', 'im angebot von amazon.de seit', 'date de mise en ligne', 'disponibile su amazon.it a partire dal', 'producto en amazon.es desde']) {
     if (detailMap[k]) { firstAvailable = detailMap[k]; break; }
   }
 
-  return {
+  const result = {
     asin: String(asin || '').toUpperCase(),
     site: String(site || 'us').toLowerCase(),
     title: title || null,
@@ -501,6 +522,18 @@ function parseDetailHtml(html, asin, site) {
     firstAvailable,
     source: 'amazon-detail-html'
   };
+  // ★ 2026-12-04 切断 V8 SlicedString 对 1.3MB 原始 HTML 的父串引用，防止大批量采集 OOM
+  const detach = (v) => {
+    if (typeof v === 'string') return Buffer.from(v, 'utf8').toString('utf8');
+    if (Array.isArray(v)) return v.map(detach);
+    if (v && typeof v === 'object') {
+      const o = {};
+      for (const k of Object.keys(v)) o[k] = detach(v[k]);
+      return o;
+    }
+    return v;
+  };
+  return detach(result);
 }
 
 module.exports = { parseDetailHtml, parseWeightGrams, parseLocaleNumber };

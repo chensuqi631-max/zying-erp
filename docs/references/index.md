@@ -10,10 +10,7 @@
 |---|---|---|---|
 | [原厂安装说明-AGENT-INSTALL.md](原厂安装说明-AGENT-INSTALL.md) | 14KB | 作者写的完整安装/复刻说明（含功能地图、验收流程、接口清单） | 换机器安装、想知道作者原意 |
 | [协议与数据字典.md](协议与数据字典.md) | 13KB | 内部协议、字段字典、接口出入参 | 对字段含义拿不准 |
-| [开发纪律与已知坑.md](开发纪律与已知坑.md) | 149KB | **作者累计的踩坑记录**（排名/品牌/变体/BG/采集/上架/风控…） | 改任何数据/采集/上架逻辑前，先搜关键词 |
 | [extension-source-map.md](extension-source-map.md) | — | 浏览器扩展源码地图（文件/函数/存储键/接口） | 改面板、排查注入问题 |
-
-> `开发纪律与已知坑.md` 是最高密度的信息源。搜索技巧：`grep "关键词" 开发纪律与已知坑.md`，关键词用「排名」「品牌」「变体」「BG」「采集」「上架」「风控」「脏数据」。
 
 ---
 
@@ -21,11 +18,11 @@
 
 | 文档 | 内容 |
 |---|---|
-| [../AGENTS.md](../../AGENTS.md) | Agent 入口（先读） |
-| [../ARCHITECTURE.md](../../ARCHITECTURE.md) | 架构与模块边界 |
-| [../DESIGN.md](../../DESIGN.md) | 设计原则与取舍 |
-| [../FRONTEND.md](../../FRONTEND.md) | 三个前端结构 |
-| [../PRODUCT_SENSE.md](../../PRODUCT_SENSE.md) | 产品定位与验收 |
+| [../AGENTS.md](../AGENTS.md) | Agent 入口（先读） |
+| [../ARCHITECTURE.md](../ARCHITECTURE.md) | 架构与模块边界 |
+| [../DESIGN.md](../DESIGN.md) | 设计原则与取舍 |
+| [../FRONTEND.md](../FRONTEND.md) | 三个前端结构 |
+| [../PRODUCT_SENSE.md](../PRODUCT_SENSE.md) | 产品定位与验收 |
 | [../docs/generated/api-reference.md](../generated/api-reference.md) | 258 接口 |
 | [../docs/generated/db-schema.md](../generated/db-schema.md) | 数据字典 |
 

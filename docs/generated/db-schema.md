@@ -2,7 +2,7 @@
 
 > **面向**：需要读写这些数据的 AI Agent。**只写核实过的内容**；没核到的在 §14 明说。
 > **核实方式**：① `GET /api/products?limit=1` 取真实商品；② Node（`ELECTRON_RUN_AS_NODE=1` + `--max-old-space-size=4096`）解析 `products.json` 统计字段覆盖；③ 在 `erp/server.js` 里逐字段搜写入点。
-> **核实时间**：2026-11-22 23:55–23:59，数据目录 `C:\Users\www\.zying-erp\data\`（`ZYING_DATA` 指向，`server.js:21`）。
+> **核实时间**：2026-11-22 23:55–23:59，数据目录 `%USERPROFILE%\.zying-erp\data\`（`ZYING_DATA` 指向，`server.js:21`）。
 > **数据现状**：`products.json` 4106 条（uk 3659 / de 443 / fr 4；`source` = `http-links` 4103 + `direct-collect` 3）。
 > **行号约定**：`server.js:1234` = `$PKG\01-dsh-plugin\erp\server.js`；`ifast-client.js:80` 等同目录模块。
 
@@ -183,7 +183,7 @@
   "bsr": [{ "rank": 300340, "category": "Automotive", "level": "main" }, { "rank": 793, "category": "Car Mud Flaps", "level": "sub" }],
   "rankParent": 300340, "rankParentSrc": "bsrShop", "rankChild": 793, "rankChildSrc": "bsrCat",
   "rank": "#300340", "rankParentState": "ok", "rankChildState": "ok",
-  "bgByAccount": { "GB": { "status": "OK", "at": "2026-11-21 17:11:11", "name": "侯凯龙-小烧包", "aid": 759142 } },
+  "bgByAccount": { "GB": { "status": "OK", "at": "2026-11-21 17:11:11", "name": "示例店铺", "aid": 759142 } },
   "bgStatus": "OK", "bgAbbr": "GB", "bgCheckedAt": "2026-11-21 17:11:11",
   "sellableStoreAbbrs": ["DE","ES","FR","IT","GB"], "sellableSites": ["de","es","fr","it","uk"],
   "sellableStoreCount": 5, "sellState": "sellable", "postAt": "2026-11-21 17:00:55",

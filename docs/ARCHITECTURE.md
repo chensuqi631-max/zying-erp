@@ -82,7 +82,7 @@
    save('products.json')（整份快照）+ 采集记录 collect-reports.json
 ```
 
-> 详细设计见 [docs/design-docs/collection-pipeline.md](docs/design-docs/collection-pipeline.md)。
+> 详细设计见 [design-docs/collection-pipeline.md](design-docs/collection-pipeline.md)。
 
 ### 3.2 BG（Brand Gating）链
 
@@ -155,7 +155,7 @@ Amazon 商品页 → 扩展 zy-panel.js 注入 🍟 面板
 ## 6. 存储布局
 
 ```
-C:\Users\www\.zying-erp\data\
+%USERPROFILE%\.zying-erp\data\
 ├─ products.json            商品库（整份快照，当前 ~18MB / 4k+ 条）
 ├─ listing-records.json     上架台账
 ├─ listing-claims.json      跨店占位
@@ -178,7 +178,7 @@ C:\Users\www\.zying-erp\data\
 └─ crash.log                崩溃日志
 ```
 
-字段级字典见 [docs/generated/db-schema.md](docs/generated/db-schema.md)。
+字段级字典见 [generated/db-schema.md](generated/db-schema.md)。
 
 ---
 

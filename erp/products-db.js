@@ -24,7 +24,10 @@ function createProductsStore(dataDir) {
   const dbPath = path.join(dataDir, 'products.db');
   const jsonPath = path.join(dataDir, 'products.json');
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000;');
+  try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch {}
+  const __walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); } catch {} }, 30 * 60 * 1000);
+  if (__walTimer.unref) __walTimer.unref();
   db.exec(`
     CREATE TABLE IF NOT EXISTS products (
       k TEXT PRIMARY KEY,
@@ -90,28 +93,43 @@ function createProductsStore(dataDir) {
     if (!toUpsert.length && !toDelete.length) return { upserted: 0, deleted: 0 };
 
     db.exec('BEGIN');
+    let committed = false;
     try {
-      for (const item of toUpsert) {
-        stmtUpsert.run(item[0], item[1], item[2], item[3]);
-        snapshotMap.set(item[0], item[3]);
-      }
-      for (const k of toDelete) {
-        stmtDelete.run(k);
-        snapshotMap.delete(k);
-      }
+      for (const item of toUpsert) stmtUpsert.run(item[0], item[1], item[2], item[3]);
+      for (const k of toDelete) stmtDelete.run(k);
       db.exec('COMMIT');
+      committed = true;
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch (e2) {}
       throw e;
     }
+    /* ★ 2026-12-07 修(外部审查 P1-1): 事务成功提交后才更新内存快照。
+     *   以前在 BEGIN..COMMIT 之间就改 snapshotMap, 一旦 ROLLBACK, 快照会"以为已落盘",
+     *   下一次 syncAll 因快照相同而跳过写入 → 静默丢数。 */
+    if (committed) {
+      for (const item of toUpsert) snapshotMap.set(item[0], item[3]);
+      for (const k of toDelete) snapshotMap.delete(k);
+    }
     return { upserted: toUpsert.length, deleted: toDelete.length };
   }
 
+  function upsertOne(p, idx) {
+    if (!p || typeof p !== 'object') return false;
+    const k = rowKey(p, idx || 0);
+    const s = JSON.stringify(p);
+    if (snapshotMap.get(k) === s) return false;
+    stmtUpsert.run(k, String(p.asin || '').toUpperCase(), String(p.site || '').toLowerCase(), s);
+    snapshotMap.set(k, s);
+    return true;
+  }
+
   function close() {
+    /* ★ 2026-12-07 修(外部审查 P1-1): 关库时清掉 30 分钟的 WAL checkpoint 定时器, 否则进程退出被拖住。 */
+    try { clearInterval(__walTimer); } catch (e) {}
     try { db.close(); } catch (e) {}
   }
 
-  return { dbPath, loadAll, syncAll, close };
+  return { dbPath, loadAll, syncAll, upsertOne, close, _snapshotKeys: () => Array.from(snapshotMap.keys()) };
 }
 
 module.exports = { createProductsStore };

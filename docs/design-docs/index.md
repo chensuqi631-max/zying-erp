@@ -9,4 +9,4 @@
 | [pricing-model.md](pricing-model.md) | 算价口径：承受价公式、K 值、德国 −3、手填优先 | 改算价/税率/上架价 |
 | [licensing-auth.md](licensing-auth.md) | 授权（Ed25519+指纹）与各服务鉴权 | 碰授权/token/登录 |
 
-更上层的原则见根目录 [DESIGN.md](../../DESIGN.md)。
+更上层的原则见根目录 [DESIGN.md](../DESIGN.md)。

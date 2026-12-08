@@ -11,7 +11,8 @@ const path = require('path');
 const fs = require('fs');
 
 const PY = process.env.ZYING_PYTHON || 'python';
-const HELPER = process.env.ZYING_COLOR_HELPER || 'D:/智赢erp/_dev-tools/zy_rpc/color_name.py';
+/* ★ 2026-12-07 修(P2): 不再写死本机绝对路径 —— 优先环境变量, 其次插件自带的 erp/tools/color_name.py。 */
+const HELPER = process.env.ZYING_COLOR_HELPER || path.join(__dirname, 'tools', 'color_name.py');
 
 const cache = new Map();          // asin -> {color,hex,at}
 const TTL = 24 * 60 * 60 * 1000;
@@ -33,9 +34,16 @@ function pyColor(url) {
  * @param {Array<{asin:string,image:string}>} items
  * @returns {Promise<Object>} map
  */
+const CACHE_MAX = 5000;
 async function detect(items) {
   const out = {};
   const todo = [];
+  /* ★ 2026-12-07 修(P2): 缓存加容量上限, 长时间运行不再无限增长(按插入顺序淘汰最旧的)。 */
+  if (cache.size > CACHE_MAX) {
+    const n = cache.size - Math.floor(CACHE_MAX * 0.8);
+    let i = 0;
+    for (const k of cache.keys()) { cache.delete(k); if (++i >= n) break; }
+  }
   for (const it of items || []) {
     const asin = String(it.asin || '').toUpperCase();
     if (!/^[A-Z0-9]{10}$/.test(asin) || !it.image) continue;

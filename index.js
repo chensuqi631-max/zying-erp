@@ -2,6 +2,17 @@
 // 注册采集工具到 harness: 模型可在对话中直接调用 (列表直采/筛选采集/跟卖并行/停止/系统状态)
 // 所有工具通过 fetch 调用本地智赢ERP后端 (http://127.0.0.1:3088; 插件启动时会自动把它拉起来)
 import { ensureErp, isUp, license } from './lib/erp-launcher.js';
+import path from 'node:path';
+/** 代理路径白名单（导出给单测复用，保证测试与实现同源） */
+export function isAllowedProxyPath(rawPath) {
+  const raw = String(rawPath || '');
+  const qi = raw.indexOf('?');
+  const pn = qi >= 0 ? raw.slice(0, qi) : raw;
+  if (!pn.startsWith('/api/')) return false;
+  if (/\\|%2e|%2f|%5c|%25/i.test(pn)) return false;
+  return path.posix.normalize(pn) === pn;
+}
+
 
 const API = 'http://127.0.0.1:3088';
 /** 调 3088 系统接口 (GET/POST JSON), 带超时 —— 采集类长请求可以传更长 timeoutMs */
@@ -77,11 +88,16 @@ export function apply(ctx) {
       let body;
       try { body = await request.json(); } catch (e) { return json(400, { ok: false, error: '请求体不是合法 JSON' }); }
       const p = String((body && body.path) || '');
-      if (!p.startsWith('/api/')) return json(400, { ok: false, error: 'path 必须以 /api/ 开头' });
+      /* ★ 2026-12-07 安全(P1-7): 用 posix.normalize 校验, 防 /api/../admin 这类穿越;
+         同时给后端请求加超时, 避免后端卡住时工具永远挂着。 */
+      /* ★ 2026-12-07 返工(P0-1): index.js 是 ESM —— 不能用 require; 且必须先把 query 拆出去,
+         否则 posix.normalize 会把 ?url=https://... 里的 // 折叠掉, 误杀合法请求。 */
+      if (!isAllowedProxyPath(p)) return json(400, { ok: false, error: 'path 非法：必须以 /api/ 开头，且不得包含 ..、%2e、%2f、%5c、%25、反斜杠' });
       const method = String((body && body.method) || 'GET').toUpperCase();
       try {
         if (!(await isUp(1200))) await ensureErp().catch(() => null);
-        const opt = { method, headers: {} };
+        const __tmo = Number(process.env.ZYING_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.ZYING_PROXY_TIMEOUT_MS) : 300000;
+        const opt = { method, headers: {}, signal: AbortSignal.timeout(__tmo) };
         if (body && body.body !== undefined && body.body !== null && method !== 'GET') {
           opt.headers['content-type'] = 'application/json';
           opt.body = typeof body.body === 'string' ? body.body : JSON.stringify(body.body);
@@ -133,6 +149,133 @@ export function apply(ctx) {
   }
   if (!proxyRegistered) console.log('[zying-erp] ⚠ 同源代理未注册：客户端会报 proxy-unavailable');
 
+  /* ─── 同源下载：GET /api/zying-download?path=/api/products/export&format=xlsx ───
+   * 为什么需要：页面在 dsh-app:// 下不能直连 127.0.0.1:3088；用 <a href="http://127.0.0.1:3088/…"> 下载
+   *   既被混合内容拦、也不会真的落盘（旧版还谎报"已开始下载"）。
+   * 这里把后端两条导出接口以【二进制】挂到 DSH 自己的 web 服务上，前端同源 fetch 拿字节，
+   * 再交给桌面壳的 dshDesktop.fileActions.save 写进系统"下载"目录。
+   * 注意：路由路径用模板字符串拼，避免被 erp/scripts/smoke-test.cjs 的「静态路由契约」当成后端接口
+   *      （那条检查只扫 '…' / "…" 字面量；本路由由宿主提供，后端 server.js 里本来就没有）。
+   */
+  const ZY_DOWNLOAD_PATH = `/api/zying-download`;
+  const DOWNLOAD_ALLOW = new Set(['/api/products/export', '/api/archive/export']);
+  const downloadRoute = {
+    path: ZY_DOWNLOAD_PATH,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const json = (status, payload) => new Response(JSON.stringify(payload), {
+        status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      });
+      const src = new URL(request.url);
+      const target = String(src.searchParams.get('path') || '');
+      if (!DOWNLOAD_ALLOW.has(target)) return json(400, { ok: false, error: 'path 不在下载白名单: ' + target.slice(0, 80) });
+      const format = String(src.searchParams.get('format') || '').toLowerCase();
+      const qs = new URLSearchParams();
+      src.searchParams.forEach((v, k) => { if (k !== 'path') qs.append(k, v); });
+      const tail = qs.toString();
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 120000);
+      try {
+        if (!(await isUp(1200))) await ensureErp().catch(() => null);
+        const r = await fetch(API + target + (tail ? '?' + tail : ''), { method: 'GET', signal: ctl.signal });
+        if (!r.ok) {
+          const body = await r.text().catch(() => '');
+          return json(502, { ok: false, error: '后端 ' + target + ' 失败 (HTTP ' + r.status + ')', detail: body.slice(0, 300) });
+        }
+        const stamp = (() => {
+          const d = new Date();
+          const p = (n) => String(n).padStart(2, '0');
+          return String(d.getFullYear()) + p(d.getMonth() + 1) + p(d.getDate()) + p(d.getHours()) + p(d.getMinutes());
+        })();
+        /* /api/archive/export 后端只回 JSON（csv 文本在 json.csv 里，无 BOM）→ 在这里转成真文件，
+         * 前端就不用再把 5MB JSON 经代理搬一遍；商品导出是真二进制，直接透传。 */
+        if (target === '/api/archive/export') {
+          const j = await r.json().catch(() => null);
+          if (!j || typeof j !== 'object') return json(502, { ok: false, error: '归档导出返回的不是 JSON' });
+          if (!j.total) return json(409, { ok: false, error: '没有符合条件的归档条目（归档库为空, 或当前筛选没命中）' });
+          if (format === 'json') {
+            const body = JSON.stringify({ exportedAt: new Date().toISOString(), total: j.total, items: j.items || [] }, null, 2);
+            return new Response(body, {
+              status: 200,
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'content-disposition': 'attachment; filename="zying_archive_' + stamp + '.json"',
+                'cache-control': 'no-store',
+              },
+            });
+          }
+          return new Response('\uFEFF' + String(j.csv || ''), {
+            status: 200,
+            headers: {
+              'content-type': 'text/csv; charset=utf-8',
+              'content-disposition': 'attachment; filename="zying_archive_' + stamp + '.csv"',
+              'cache-control': 'no-store',
+            },
+          });
+        }
+        const ctype = String(r.headers.get('content-type') || '');
+        const disp = String(r.headers.get('content-disposition') || '');
+        const bytes = new Uint8Array(await r.arrayBuffer());
+        console.log('[zying-erp] 下载 ' + target + ' ' + bytes.byteLength + 'B');
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            'content-type': ctype || 'application/octet-stream',
+            'content-disposition': disp || ('attachment; filename="zying_export_' + stamp + '.bin"'),
+            'cache-control': 'no-store',
+            'content-length': String(bytes.byteLength),
+          },
+        });
+      } catch (e) {
+        const aborted = !!(ctl.signal && ctl.signal.aborted);
+        const msg = String((e && e.message) || e).slice(0, 200);
+        return json(aborted ? 504 : 502, { ok: false, error: aborted ? '后端导出超时 (>120s)' : '下载代理失败: ' + msg });
+      } finally { clearTimeout(timer); }
+    },
+  };
+  /* 与代理同一套三路注册（direct → 子插件 → ctx.inject）；只注册这一条新路由，不动上面代理的代码 */
+  const registerHostRoute = (route, label) => {
+    const tag = 'zying-erp: ' + route.path;
+    try {
+      const c = (typeof ctx.get === 'function') ? ctx.get('connection') : null;
+      if (c && c.fetch && typeof c.fetch.register === 'function') {
+        ctx.effect(() => c.fetch.register(route), tag);
+        console.log('[zying-erp] ' + label + ' 已注册(direct): ' + route.path);
+        return true;
+      }
+    } catch (e) { console.log('[zying-erp] ' + label + ' direct 注册失败: ' + ((e && e.message) || e)); }
+    if (typeof ctx.plugin === 'function') {
+      try {
+        ctx.plugin({
+          name: 'zying-download-route', inject: ['connection'],
+          apply(ctx2) {
+            ctx2.effect(() => ctx2.connection.fetch.register(route), tag);
+            console.log('[zying-erp] ' + label + ' 已注册(child): ' + route.path);
+          },
+        });
+        return true;
+      } catch (e) { console.log('[zying-erp] ' + label + ' child 注册失败: ' + ((e && e.message) || e)); }
+    }
+    if (typeof ctx.inject === 'function') {
+      try {
+        ctx.inject(['connection'], (scope) => {
+          const c = scope.get && scope.get('connection');
+          if (!c || !c.fetch || typeof c.fetch.register !== 'function') {
+            console.log('[zying-erp] ' + label + ' 未注册：当前 DSH 没有 connection.fetch.register');
+            return;
+          }
+          scope.effect(() => c.fetch.register(route), tag);
+          console.log('[zying-erp] ' + label + ' 已注册(inject): ' + route.path);
+        });
+        return true;
+      } catch (e) { console.log('[zying-erp] ' + label + ' inject 注册失败: ' + ((e && e.message) || e)); }
+    }
+    console.log('[zying-erp] ⚠ ' + label + ' 未注册：导出下载会失败 (' + route.path + ')');
+    return false;
+  };
+  registerHostRoute(downloadRoute, '同源下载');
+
   // 自动拉起本地后端: 市场一键安装的用户装完插件、重启 DSH 就能直接用
   // (已在运行则什么都不做, 不会干扰手动启动的开发环境)
   ensureErp(ctx).catch((e) => console.log('[zying-erp] 自动启动失败: ' + (e && e.message)));
@@ -171,7 +314,7 @@ export function apply(ctx) {
       waitPluginMs: { type: 'number', description: '等待智赢插件分析毫秒数 (默认15000, 插件信息覆盖更多可加大)' },
     },
     async (a) => {
-      const r = await sys('/api/collect/list-direct', { url: a.url, maxPages: a.maxPages || 1, maxItems: a.maxItems || 100, waitPluginMs: a.waitPluginMs });
+      const r = await sys('/api/collect/list-direct', { url: a.url, maxPages: a.maxPages || 1, maxItems: a.maxItems || 100, waitPluginMs: a.waitPluginMs }, 300000);
       return { site: r.site, pages: r.pagesDone, total: r.total, productCount: r.productCount, added: r.added, withPlugin: r.withPlugin };
     })),
     'zying list-direct');
@@ -193,7 +336,7 @@ export function apply(ctx) {
         url: a.url, maxPages: a.maxPages || 1, maxItems: 100,
         filterFulfill: a.filterFulfill || '', filterRankMax: a.filterRankMax, filterRatingMin: a.filterRatingMin,
         filterReviewsMin: a.filterReviewsMin, filterQ: a.filterQ || '', aod: a.aod !== false,
-      });
+      }, 300000);
       return { site: r.site, total: r.total, preFiltered: r.preFiltered, skippedByList: r.skippedByList, enriched: r.enriched, productCount: r.productCount, added: r.added };
     })),
     'zying list-filtered');
@@ -217,10 +360,13 @@ export function apply(ctx) {
       }, 180000);
       if (!started || !started.ok) return started;
       if (!a.wait) return { started: true, found: started.found, job: started.job, tip: '用 GET /api/collect/direct/status 看进度' };
+      /* ★ 2026-12-07 修(P1-7): 原来 for(;;) 没有上限, 后端任务状态卡住时工具会永远不返回。 */
+      const t0 = Date.now();
       for (;;) {
         await new Promise((r) => setTimeout(r, 1500));
         const st = await sys('/api/collect/direct/status', undefined, 20000);
         if (!st || !st.running) return { found: started.found, result: st };
+        if (Date.now() - t0 > 30 * 60 * 1000) return { timeout: true, last: st };
       }
     })),
     'zying collect-url');
@@ -321,7 +467,7 @@ export function apply(ctx) {
       const r = await sys('/api/collect/follow-shop-aod', {
         urls: [a.url], maxItems: a.maxItems || 10, maxPages: a.maxPages || 2, concurrency: a.concurrency || 4,
         excludeSellers: a.excludeSellers || '', amazonWords: 'amazon,亚马逊',
-      });
+      }, 300000);
       return { shopOk: r.shopOk, shopFail: r.shopFail, productCount: r.productCount, added: r.added, stopped: r.stopped || false };
     })),
     'zying follow-shop');

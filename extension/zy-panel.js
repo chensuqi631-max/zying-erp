@@ -562,16 +562,9 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         if (pf.weightG) { S.weightG = pf.weightG; S.weightSrc = '页面'; }
         else if (!S.weightG) { S.weightSrc = '页面未读到'; }
         S.varsSel = {}; S.variants.forEach(function (v) { S.varsSel[v.asin] = true; });
-        /* ★ 变体列 BG：一次查库（最多 60 个 ASIN），用于表格「BG」列 */
+        /* ★ 2026-12-04 变体列 BG：先查库秒显 → 自动分批实时探测所有未命中变体（严格按当前站点匹配，彻底消灭 —） */
         S.varBg = {};
-        try {
-          var bgAsins = out.slice(0, 60).map(function (v) { return v.asin; });
-          if (bgAsins.length) {
-            erp('GET', '/api/bg/lookup?site=' + encodeURIComponent(String(S.site).toLowerCase()) + '&asins=' + bgAsins.join(',')).then(function (j) {
-              if (j && j.ok && j.items) { S.varBg = j.items; render(); }
-            }).catch(function () { });
-          }
-        } catch (e) {}
+        loadVariantBg(false);
         S.dims = {}; S.colors = {};
         setTimeout(refreshPageFacts, 2500);
       });
@@ -582,6 +575,55 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       S.busy = false;
       ft.textContent = '加载失败: ' + String((e && e.message) || e);
       render();
+    });
+  }
+
+  function loadVariantBg(force) {
+    var allAsins = (S.variants || []).map(function (v) { return v && v.asin; }).filter(Boolean);
+    if (!allAsins.length) return;
+    var siteLow = String(S.site || 'de').toLowerCase();
+    var reqToken = (S._varBgSeq = (S._varBgSeq || 0) + 1);
+    S.varBgLoading = true;
+    var probeMissing = function (missing) {
+      if (!missing.length || S._varBgSeq !== reqToken) {
+        if (S._varBgSeq === reqToken) { S.varBgLoading = false; render(); }
+        return;
+      }
+      var batch = missing.slice(0, 20);
+      var rest = missing.slice(20);
+      erp('GET', '/api/bg/auto?site=' + encodeURIComponent(siteLow) + '&siteOnly=1&limit=20' + (force ? '&force=1' : '') + '&asins=' + batch.join(',')).then(function (j2) {
+        if (S._varBgSeq !== reqToken) return;
+        if (j2 && j2.noSiteAccount) {
+          S.varBgLoading = false;
+          render();
+          return;
+        }
+        if (j2 && j2.ok && j2.items) {
+          Object.keys(j2.items).forEach(function (k) {
+            if (j2.items[k] && j2.items[k].status) S.varBg[k] = j2.items[k];
+          });
+          render();
+        }
+        probeMissing(rest);
+      }).catch(function () {
+        if (S._varBgSeq === reqToken) { S.varBgLoading = false; render(); }
+      });
+    };
+    if (force) {
+      S.varBg = {};
+      render();
+      probeMissing(allAsins);
+      return;
+    }
+    erp('GET', '/api/bg/lookup?site=' + encodeURIComponent(siteLow) + '&asins=' + allAsins.slice(0, 100).join(',')).then(function (j) {
+      if (S._varBgSeq !== reqToken) return;
+      var items = (j && j.ok && j.items) ? j.items : {};
+      S.varBg = Object.assign({}, items);
+      render();
+      var missing = allAsins.filter(function (a) { return !(S.varBg[a] && S.varBg[a].status); });
+      probeMissing(missing);
+    }).catch(function () {
+      if (S._varBgSeq === reqToken) probeMissing(allAsins);
     });
   }
 
@@ -954,6 +996,16 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       + sRow('FBM 商品', '<input type="color" data-set="c-fbm" value="' + esc(D2.colors.fbm) + '" style="width:48px;height:26px;padding:0;border:1px solid #3a3a44;border-radius:5px;background:none">')
       + sRow('AMZ 自营', '<input type="color" data-set="c-amz" value="' + esc(D2.colors.amz) + '" style="width:48px;height:26px;padding:0;border:1px solid #3a3a44;border-radius:5px;background:none">'));
 
+    /* 🔮 卖家精灵 Token 管理 */
+    h += sSec('🔮 卖家精灵 Token', '用于 6 国跨站点数据、月销量、BSR 与品牌高速补全（每 48 小时自动续期）',
+      '<div class="note" style="color:#e0b25c;background:rgba(224,178,92,.1);border:1px solid rgba(224,178,92,.35);border-radius:6px;padding:6px 8px;margin-bottom:6px">⚠️ 重要提示：需先在采集浏览器中登录卖家精灵账号并打开卖家精灵（或已登录并启用卖家精灵插件），再点击下方「🔑 获取卖家精灵 Token」按钮。</div>'
+      + sRow('当前状态', '<span data-sprite="status" class="note">检测中…</span>')
+      + sRow('快捷操作',
+          '<button class="btn pri" data-set="sprite-sync">🔑 获取卖家精灵 Token</button>'
+          + '<button class="btn" data-set="sprite-verify" style="margin-left:6px">🔍 检测状态</button>'
+          + '<button class="btn" data-set="sprite-open" style="margin-left:6px">🌐 打开卖家精灵登录页</button>'
+          + '<div class="note" data-sprite="msg" style="margin-top:4px"></div>'));
+
     /* 👤 智赢账号管理 */
     var tokLis = (S.tokens && S.tokens.accounts) || [];
     var tokHtml = tokLis.length ? tokLis.map(function (a) {
@@ -1011,6 +1063,58 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         else if (j && j.ok && j.channelMissing) { el0.style.color = '#e06c72'; el0.textContent = '✖ 该站点无云途普货'; }
         else { el0.style.color = '#e06c72'; el0.textContent = '✖ 获取失败：' + ((j && j.error) || ''); }
       }).catch(function (e2) { var el4 = bd.querySelector('[data-set=chStatus]'); if (el4) { el4.style.color = '#e06c72'; el4.textContent = '✖ 获取失败：' + e2.message; } });
+    })();
+    /* ★ 2026-12-04 卖家精灵 Token 状态初始化 */
+    (function () {
+      var stEl = bd.querySelector('[data-sprite=status]');
+      var msgEl = bd.querySelector('[data-sprite=msg]');
+      function renderSpriteSt(j) {
+        if (!stEl) return;
+        if (!j || !j.ok) { stEl.style.color = '#e06c72'; stEl.textContent = '✖ 状态查询失败'; return; }
+        var ar = j.autoRefresh || {};
+        if (j.liveOk === true) {
+          stEl.style.color = '#5fd08a';
+          stEl.textContent = '✅ Token 有效 · ' + (j.nickname || j.email || '已登录') + (j.tokenPreview ? (' (' + j.tokenPreview + ')') : '');
+        } else if (j.liveOk === false || j.fpExpired || ar.warning) {
+          stEl.style.color = '#e06c72';
+          stEl.textContent = '⚠️ Token 已失效（' + (j.liveError || ar.lastError || '请重新登录卖家精灵后点获取') + '）';
+        } else if (j.configured) {
+          stEl.style.color = '#8ab4ff';
+          stEl.textContent = '● 已配置 · ' + (j.nickname || j.email || '') + ' (' + (j.tokenPreview || '') + ')';
+        } else {
+          stEl.style.color = '#e0b25c';
+          stEl.textContent = '○ 未配置，请登录卖家精灵后点击获取';
+        }
+      }
+      erp('GET', '/api/sprite/status?verify=1').then(renderSpriteSt).catch(function () { if (stEl) stEl.textContent = '状态读取失败'; });
+      var bSync = bd.querySelector('[data-set=sprite-sync]');
+      var bVer = bd.querySelector('[data-set=sprite-verify]');
+      var bOpen = bd.querySelector('[data-set=sprite-open]');
+      if (bSync) bSync.addEventListener('click', function () {
+        if (msgEl) { msgEl.style.color = '#e0b25c'; msgEl.textContent = '⏳ 正在从采集浏览器提取并验证卖家精灵 Token…'; }
+        erp('POST', '/api/sprite/sync-token', {}).then(function (j) {
+          if (j && j.ok) {
+            if (msgEl) { msgEl.style.color = '#5fd08a'; msgEl.textContent = j.message || '✅ 获取并验证成功！已保存 Token 并解除熔断。'; }
+            renderSpriteSt(Object.assign({ ok: true, liveOk: true }, j.status || {}, { autoRefresh: j.autoRefresh }));
+          } else {
+            var errTxt = (j && (j.message || j.liveError || j.warning || j.error)) || '获取失败，请确认已登录卖家精灵';
+            if (msgEl) { msgEl.style.color = '#e06c72'; msgEl.textContent = '✖ ' + errTxt; }
+            if (j && j.status) renderSpriteSt(Object.assign({ ok: true, liveOk: false, liveError: errTxt }, j.status, { autoRefresh: j.autoRefresh }));
+          }
+        }).catch(function (e) { if (msgEl) { msgEl.style.color = '#e06c72'; msgEl.textContent = '✖ ' + e.message; } });
+      });
+      if (bVer) bVer.addEventListener('click', function () {
+        if (msgEl) { msgEl.style.color = '#8ab4ff'; msgEl.textContent = '⏳ 正在实时验证 Token…'; }
+        erp('GET', '/api/sprite/status?verify=1').then(function (j) {
+          renderSpriteSt(j);
+          if (msgEl) { msgEl.style.color = (j && j.liveOk) ? '#5fd08a' : '#e06c72'; msgEl.textContent = (j && j.liveOk) ? ('✅ 接口正常（' + (j.liveMs || 0) + 'ms）') : ('⚠️ ' + ((j && j.liveError) || 'Token 无效')); }
+        }).catch(function (e) { if (msgEl) { msgEl.style.color = '#e06c72'; msgEl.textContent = '✖ ' + e.message; } });
+      });
+      if (bOpen) bOpen.addEventListener('click', function () {
+        erp('POST', '/api/sprite/open-login', {}).then(function () {
+          if (msgEl) { msgEl.style.color = '#8ab4ff'; msgEl.textContent = '🌐 已在采集浏览器打开卖家精灵登录页，登录完成后点击「🔑 获取卖家精灵 Token」。'; }
+        }).catch(function () {});
+      });
     })();
     /* ★ 2026-11-21 税率控件：改完立即存（不依赖「保存并返回」） */
     (function () {
@@ -1189,7 +1293,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       function fillList() {
         if (!listEl) return;
         var opts = (ACC.accounts || []).map(function (a) {
-          return '<option value="' + a.username + '"' + (a.username === ACC.active ? ' selected' : '') + '>' + a.username + (a.note ? ('（' + a.note + '）') : '') + (a.username === ACC.active ? ' · 当前' : '') + '</option>';
+          return '<option value="' + esc(a.username) + '"' + (a.username === ACC.active ? ' selected' : '') + '>' + esc(a.username) + (a.note ? ('（' + esc(a.note) + '）') : '') + (a.username === ACC.active ? ' · 当前' : '') + '</option>';
         });
         listEl.innerHTML = opts.length ? opts.join('') : '<option value="">（还没有保存的账号）</option>';
       }
@@ -1336,12 +1440,21 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
 
   /* 主图放大灯箱 */
   function openZoom(url) {
+    /* ★ 2026-12-07 安全(P1-8): 不再用 innerHTML 拼 <img src>, 改 createElement + 协议白名单,
+       杜绝 javascript:/data: 之类的注入面。 */
+    var u = String(url || '');
+    if (!/^https?:\/\//i.test(u)) return;
     var old = root.querySelector('#zyb-zoom');
     if (old) old.remove();
     var box = document.createElement('div');
     box.id = 'zyb-zoom';
     box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.82);display:flex;align-items:center;justify-content:center;cursor:zoom-out';
-    box.innerHTML = '<img src="' + url + '" style="max-width:92vw;max-height:92vh;object-fit:contain;background:#fff;border-radius:8px">';
+    var img = document.createElement('img');
+    img.src = u;
+    img.alt = '';
+    img.style.cssText = 'max-width:92vw;max-height:92vh;object-fit:contain;background:#fff;border-radius:8px';
+    img.addEventListener('error', function () { try { img.remove(); } catch (e) {} });
+    box.appendChild(img);
     box.addEventListener('click', function () { box.remove(); });
     root.appendChild(box);
   }
@@ -1536,6 +1649,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       + '<div class="row"><button class="btn" data-act="selall">全选</button><button class="btn" data-act="selnone">清空</button>'
       + '<button class="btn" data-act="fillall" title="把第一行整行参数填到其余变体">一键填充</button>'
       + '<button class="btn" data-act="allbear" title="每行承受价都按当前参数重算">全部用承受价</button>'
+      + '<button class="btn" data-act="refreshbg" title="实时检测所有变体在当前站点的 BG 状态">' + (S.varBgLoading ? '⏳ BG检测中…' : '🔄 刷新BG') + '</button>'
       + '<span class="note" style="margin-left:8px">商品级</span>'
       + '<span class="note">重量g</span><input class="inp num" data-f="weight" value="' + (S.weightG > 0 ? S.weightG : '') + '" placeholder="未读到">'
       + '<span class="note">运费</span><b>' + (shipNow != null ? '¥' + shipNow : (S.freightErr ? '—' : '…')) + '</b>'
@@ -1586,9 +1700,10 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
           + '<td><span class="newv">' + sym + c.now + '</span></td>'
           + '<td>' + (function () {
               var b = (S.varBg || {})[v.asin];
-              if (!b || !b.status) return '<span class="note">—</span>';
+              if (!b || !b.status) return S.varBgLoading ? '<span class="note" style="color:#8ab4ff">检测中…</span>' : '<span class="note">—</span>';
               var m = BG[b.status] || { t: b.status, c: '#8c8c8c', bg: '#1f1f26', b: '#444' };
-              return '<span class="bg" style="color:' + m.c + ';background:' + m.bg + ';border-color:' + m.b + '">' + esc(m.t) + '</span>';
+              var tip = (b.abbr ? (b.abbr + ' 站 · ') : '') + (b.live ? '实时检测' : '缓存') + (b.at ? (' · ' + b.at) : '');
+              return '<span class="bg" title="' + esc(tip) + '" style="color:' + m.c + ';background:' + m.bg + ';border-color:' + m.b + '">' + esc(m.t) + '</span>';
             })() + '</td>'
           + '</tr>';
       });
@@ -1777,6 +1892,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         if (a === 'adj-') { S.adj = r2(S.adj - 1); SET.adjBySite[S.site] = S.adj; saveSettings(); render(); }
         else if (a === 'adj+') { S.adj = r2(S.adj + 1); SET.adjBySite[S.site] = S.adj; saveSettings(); render(); }
         else if (a === 'selall') { S.variants.forEach(function (v) { S.varsSel[v.asin] = true; }); render(); }
+        else if (a === 'refreshbg') { loadVariantBg(true); }
         else if (a === 'selnone') { S.variants.forEach(function (v) { S.varsSel[v.asin] = false; }); render(); }
         else if (a === 'fillall') {
           var first = S.variants[0];

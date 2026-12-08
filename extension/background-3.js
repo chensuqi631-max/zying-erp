@@ -401,33 +401,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
-    /* ★ 2026-10-24 局域网共享端口: 建/停/启/删/查(由 ERP 真正监听, 这里只是转发) */
-    if (t === 'PORTS') {
-      const p = (msg && msg.payload) || {};
-      const act = String(p.action || 'list');
-      let path = '/api/ports', method = 'GET', body = null;
-      if (act === 'create') { method = 'POST'; body = { port: p.port, note: p.note }; }
-      else if (act === 'stop' || act === 'start' || act === 'delete') { path = '/api/ports/' + act; method = 'POST'; body = { port: p.port }; }
-      const r = await api(path, { method, body });
-      if (r && r.ok === false) throw new Error(r.error || '服务端拒绝');
-      sendResponse({ ok: true, result: r });
-      return;
-    }
-
-    /* ★ 2026-10-24 设备连接(端口弹窗里的「🔗 连接」) —— 转给 ERP 的 peers 接口 */
-    if (t === 'PEERS') {
-      const p = (msg && msg.payload) || {};
-      const act = String(p.action || 'list');
-      let path = '/api/peers', method = 'GET', body = null;
-      if (act === 'connect') { method = 'POST'; body = { url: p.url, name: p.name }; }
-      else if (act === 'sync') { path = '/api/peers/sync'; method = 'POST'; body = { id: p.id }; }
-      else if (act === 'sync-all') { path = '/api/peers/sync-all'; method = 'POST'; body = {}; }
-      else if (act === 'delete') { path = '/api/peers/delete'; method = 'POST'; body = { id: p.id }; }
-      const r = await api(path, { method, body });
-      if (r && r.ok === false) throw new Error(r.error || '服务端拒绝');
-      sendResponse({ ok: true, result: r });
-      return;
-    }
+    /* ★ 2026-12-07: PORTS(共享端口) 与 PEERS(设备连接) 转发已按 owner 要求移除。 */
 
     if (t === 'LISTING_INGEST') {
         const items = (msg.payload && msg.payload.items) || [];
@@ -542,7 +516,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       /* ★ 2026-10-07: 问 ifast 的真相(经 ifast 页的 bridge 转发 —— 跨源只能它去 fetch)。
        *   用途: 上传被拦时提示里补上"ifast 侧实际: 创建于 X, 操作人 Y"。
-       *   实测背景: 我们的记录写"13:15 上架过", 而 ifast 那条其实创建于 2026-09-24(操作人 xiaotang) ——
+       *   实测背景: 我们的记录写"13:15 上架过", 而 ifast 那条其实创建于 2026-09-24(操作人 demo-operator) ——
        *   只报自己的时间会让用户以为"我没上过这个品, 为什么拦我"。 */
       if (t === 'IFAST_LISTING') {
         const asin = String(((msg && msg.payload) || {}).asin || (msg && msg.asin) || '').toUpperCase().trim();

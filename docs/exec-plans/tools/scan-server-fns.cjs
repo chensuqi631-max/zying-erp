@@ -1,6 +1,8 @@
 // server.js 专项：顶层同名重复 + 定义了但没有任何调用点的函数
 const fs = require('fs');
-const src = fs.readFileSync('D:/deepseekharness/zying-erp/erp/server.js', 'utf8');
+const path = require('path');
+const ZYING_ROOT = process.env.ZYING_ROOT || path.resolve(__dirname, '../../../01-dsh-plugin');
+const src = fs.readFileSync(path.join(ZYING_ROOT, 'erp/server.js'), 'utf8');
 
 // 1) 顶层（depth 0）函数 / const 声明
 const fns = [];
