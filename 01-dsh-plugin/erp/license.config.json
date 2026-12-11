@@ -1,0 +1,5 @@
+{
+  "enforce": false,
+  "contact": "GitHub Issues",
+  "_说明": "MIT 开源免费: enforce=false 时不校验授权、不锁功能(默认)。仅当二次分发想启用历史授权闸门时才改为 true"
+}

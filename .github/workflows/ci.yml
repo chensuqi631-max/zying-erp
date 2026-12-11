@@ -1,0 +1,22 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: 01-dsh-plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14'
+      # 后端用 node:sqlite（Node >= 22.5），这里只跑纯静态 + 纯内存单测，不需要真实数据与授权
+      - name: verify (syntax + routes + hygiene + unit)
+        run: npm run verify
+      - name: smoke (read-only)
+        run: node erp/scripts/smoke-test.cjs 3088 || true

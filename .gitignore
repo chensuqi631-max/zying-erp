@@ -1,0 +1,43 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+coverage/
+
+# 备份/临时/删除残留
+*.bak
+*.bak.*
+*.bak-*
+*.deleted-*
+*.tmp
+*~
+.DS_Store
+Thumbs.db
+
+# 数据库与运行数据（真实数据在 ~/.zying-erp/data，不进仓库）
+*.wasm
+*.db*
+erp/data/
+data/
+
+# 配置与密钥
+.env
+.env.*
+*.key
+*.pem
+.ifast-acct.key
+ifast-cookie.json
+ifast-accounts.json
+
+# 日志
+*.log
+logs/
+crash.log
+
+# 编辑器
+.vscode/
+.idea/
+
+# 内部运维踩坑记录（只在本机，不进公开仓库）
+docs/references/开发纪律与已知坑.md
+docs/references/卖家精灵API逆向成功实录.md
