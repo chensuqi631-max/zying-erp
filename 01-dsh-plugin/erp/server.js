@@ -5495,7 +5495,10 @@ async function ensureZyBgAccounts(forceRelogin) {
             zyAccounts.mark(cand.id, true);
             console.log('[BG-AutoRelogin] 智赢账号自动重登成功:', raw.label || raw.name);
           } else {
-            console.warn('[BG-AutoRelogin] 智赢自动重登失败:', lr && lr.message);
+            const errMsg = (lr && lr.message) || '自动重登失败';
+            lastErr = errMsg;
+            try { zyAccounts.mark(cand.id, false, errMsg, !!(lr && lr.needSms)); } catch (eM) {}
+            console.warn('[BG-AutoRelogin] 智赢自动重登失败:', errMsg);
           }
         }
       }
@@ -18591,7 +18594,16 @@ const opHandler = (req, res) => {
        *   POST /api/bg/scan/stop    停止
        * ══════════════════════════════════════════════════════════════════════ */
       if (p === '/api/zy/status' && req.method === 'GET') {
-        try { return send(200, Object.assign({ ok: true }, await zyStandalone.status())); }
+        try {
+          const st = await zyStandalone.status();
+          if (st && st.tokenValid === false) {
+            try {
+              const bad = (zyAccounts.list().accounts || []).find((a) => a && a.lastErr);
+              if (bad && bad.lastErr) st.reloginError = bad.lastErr;
+            } catch (e2) {}
+          }
+          return send(200, Object.assign({ ok: true }, st));
+        }
         catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
       }
       if (p === '/api/zy/token' && req.method === 'POST') {
@@ -18661,7 +18673,11 @@ const opHandler = (req, res) => {
         try {
           const list = await zyStandalone.accounts();
           return send(200, { ok: true, accounts: list, total: list.length, usable: list.filter((a) => a.usable).length, channel: 'standalone' });
-        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
+        } catch (e) {
+          const msg = String((e && e.message) || e).slice(0, 260);
+          const isExp = /401|expired|过期/i.test(msg);
+          return send(200, { ok: false, tokenExpired: isExp, error: isExp ? (msg + '，请到「设置 → 智赢账号」重新登录') : msg });
+        }
       }
       /* ─── 智赢账号「账号密码」统一保管（AES-256-GCM）───
        *   密码永不回传；登录成功后产物是 token，落到 token 仓库供所有数据请求使用。 */

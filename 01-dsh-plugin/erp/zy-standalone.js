@@ -370,7 +370,14 @@ async function callAuto(baseUrl, p, data, method, tokenOverride, timeoutMs) {
 /* ============================ 业务封装 ============================ */
 async function accounts() {
   const r = await callAuto(AMZ, '/CmdHandler?cmd=amazon_acc.sum', { page: 1, pageSize: 100 });
-  const d = r.json && r.json.data;
+  const j = r && r.json;
+  if (r.status === 401 || (j && (j.code === 401 || j.code === 9999))) {
+    throw new Error('智赢 Token 已过期 (401): ' + ((j && j.message) || 'token expired'));
+  }
+  if (!r.ok && !(j && j.data)) {
+    throw new Error('智赢账号列表请求失败 (HTTP ' + r.status + ')');
+  }
+  const d = j && j.data;
   const list = (d && d.list && d.list.data) || [];
   return list.map((a) => ({ id: a.id, abbr: a.abbr || null, name: a.name || a.shop || null, flag: a.flag, usable: a.flag !== 9 }));
 }

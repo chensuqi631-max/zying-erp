@@ -4106,7 +4106,16 @@ comp ? h('div', { className: 'zyp-card' },
       /* ★ 2026-11-21 获取前弹窗：勾选要检测的店铺/站点，没勾的不检测 */
       const openBgPick = function (bgOnly) {
         api('/api/zy/accounts', 'GET', null).then(function (r) {
-          const accs = ((r && r.json && (r.json.accounts || r.json.list)) || []).filter(function (a) { return a && a.usable !== false; });
+          const j = (r && r.json) || {};
+          if (j.ok === false) {
+            setFltNote({ warn: true, text: '✗ ' + (j.error || '智赢 Token 已过期，请到「设置 → 智赢账号」重新登录') });
+            return;
+          }
+          const accs = ((j.accounts || j.list) || []).filter(function (a) { return a && a.usable !== false; });
+          if (!accs.length) {
+            setFltNote({ warn: true, text: '✗ 暂无可用智赢店铺（Token 可能已过期），请到「设置 → 智赢账号」重新登录' });
+            return;
+          }
           const shopSel = {};
           const defShop = shopAbbr ? String(shopAbbr).toUpperCase() : '';
           accs.forEach(function (a) { shopSel[String(a.abbr || '').toUpperCase()] = defShop ? (String(a.abbr).toUpperCase() === defShop) : true; });
