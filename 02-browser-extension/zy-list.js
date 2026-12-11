@@ -136,25 +136,9 @@
     for (var s in mx) { if (mx[s] && mx[s].bg && mx[s].bg !== 'ERROR') return true; }
     return false;
   }
-  function cacheGet(a) {
-    try {
-      var raw = sessionStorage.getItem(cacheKey(a));
-      if (!raw) return null;
-      var o = JSON.parse(raw);
-      var ttl = (o && o.ttl) || TTL;
-      if (!o || !o.at || (Date.now() - o.at) > ttl) return null;
-      /* ★ 2026-12-07 修(P2): 以前这里对「没有 BG 数据」的缓存直接返回 null,
-         而 cacheSet 又特意给它存了 30s TTL —— 等于负缓存永远不命中, 每张卡都重复请求。
-         TTL 已经区分了正/负缓存, 这里直接返回即可。 */
-      return o.v;
-    } catch (e) { return null; }
-  }
-  function cacheSet(a, v) {
-    try {
-      var ttl = hasAnyBg(v) ? TTL : 30 * 1000;
-      sessionStorage.setItem(cacheKey(a), JSON.stringify({ at: Date.now(), ttl: ttl, v: v }));
-    } catch (e) {}
-  }
+  /* ★ 2026-12-12 面板基础数据全部实时获取，不再读写 sessionStorage 本地缓存 */
+  function cacheGet() { return null; }
+  function cacheSet() {}
 
   function cardDomMeta(node) {
     var title = '', img = '';

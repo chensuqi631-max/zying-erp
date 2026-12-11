@@ -265,7 +265,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const asin = String(msg.asin || '').toUpperCase();
         const sites = String(msg.sites || 'uk,de,fr,it,es,au');
         const brand = String(msg.brand || '').trim();
-        const qExtra = (msg.fresh ? '&fresh=1' : '') + (msg.withBg ? '&withBg=1' : '');
+        const qExtra = '&fresh=1' + (msg.withBg ? '&withBg=1' : '');
         const [sRes, iRes, tRes] = await Promise.all([
           api('/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + encodeURIComponent(sites) + qExtra).catch(() => ({})),
           api('/api/ifast/asin-status?asin=' + encodeURIComponent(asin)).catch(() => ({})),

@@ -2123,7 +2123,7 @@ const SITES9 = [['de', '🇩🇪德国'], ['uk', '🇬🇧英国'], ['us', '🇺
       const SITES_ALL = ['de', 'fr', 'it', 'es', 'uk', 'au'];
       const loadSiteData = function () {
         if (!p.asin) return;
-        api('/api/zy/asin-sites?asin=' + encodeURIComponent(p.asin) + '&sites=' + SITES_ALL.join(','), 'GET', null)
+        api('/api/zy/asin-sites?asin=' + encodeURIComponent(p.asin) + '&sites=' + SITES_ALL.join(',') + '&fresh=1', 'GET', null)
           .then(function (r) { if (r && r.ok && r.json) setSiteData(r.json); })
           .catch(function () {});
         /* 各站点上架记录（✅已上架 时间/价格） */
