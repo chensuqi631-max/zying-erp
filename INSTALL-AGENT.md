@@ -1,402 +1,461 @@
-# INSTALL-AGENT.md — 给 AI Agent 的安装与验收手册
+# 搞薯条 ERP — AI 安装与配置手册
 
-> **你是谁**：接到「把这个包装到这台 Windows 机器上」的 Agent。
-> **你的目标**：让「搞薯条」三件套跑起来并通过第 7 节全部验收；不是你改代码。
-> **完成定义**：`doctor.cjs` 零阻塞项 + `npm run verify` 全绿 + 界面上能看到「搞薯条」页签 + 采集浏览器能出 🍟 面板 + 卖家精灵与智赢 Token 就绪。
-> **预计耗时**：3–10 分钟（优先跑下面的「一键适配脚本」，不要手工一步步拼路径）。
-> **许可**：MIT，开源免费，**不需要任何授权文件**（见第 4 节）。
+> 面向对象：**AI 助手**（按本文一步步操作即可完成安装/配置/排障）。
+> 人也可以读，但文中特意写了很多「为什么」「怎么验证」「失败怎么办」，都是给 AI 用的判据。
+>
+> 版本：1.4.0+（含 HTTP 实时数据通道、卖家精灵扫码登录、商品库健康度清理）
+> 适用系统：Windows 10/11（主力）、macOS/Linux 可用但采集浏览器相关功能需自行改路径
 
-## ⚡ AI Agent 一键适配入口（推荐第一步直接执行）
+---
 
-从 GitHub 克隆到固定目录后，直接运行仓库自带的跨设备初始化脚本：
+## 0. 这份文档怎么用
 
-```powershell
-# 1) 自动检查 Node >= 22.5、创建 ~/.zying-erp/data、注册 DSH 插件、拉起 ERP 3088 与 CDP 采集浏览器
-powershell -NoProfile -ExecutionPolicy Bypass -File .\01-dsh-plugin\scripts\setup-env.ps1
+1. **先读第 1 章**：搞清楚三个组成部分（ERP 后端 / DSH 插件面板 / 浏览器扩展）谁依赖谁。
+2. **按第 4 章顺序装**：每一步末尾都有「验收」命令，**没通过不要往下走**。
+3. **第 6 章配数据源**：卖家精灵、智赢、ifast、Amazon 是四个独立数据源，缺谁少谁的数据。
+4. **第 7/8 章是重点**：采集功能、搞薯条面板的配置与常见坑。
+5. 出问题时直接查 **第 10 章故障表**。
 
-# 2) 输出结构化体检报告（供 AI 逐项检查剩余登录项：智赢账号 / 卖家精灵 Token）
-node .\01-dsh-plugin\scripts\doctor.cjs --json
+AI 执行纪律：
+- 改任何配置文件前先备份（`.bak-YYYYMMDD`）。
+- 每步「验收」不通过时，**先按该步的「失败排查」处理，不要跳过**。
+- 不要把 token/cookie/账号密码写进 git 仓库或聊天记录。
 
-# 3) 运行离线代码自检（语法 / 路由 / 单测 / 冒烟）
-npm --prefix .\01-dsh-plugin run verify
+---
+
+## 1. 系统组成与数据流
+
+```
+┌──────────────────────────────┐
+│ 采集浏览器（Edge，CDP 9222）  │  ← Amazon 登录 Cookie / 页面 DOM / 抓取
+│  + 搞薯条浏览器扩展            │  ← Amazon 页面右下角「🍟 搞薯条ERP」面板
+└───────────┬──────────────────┘
+            │ HTTP 127.0.0.1:3088
+┌───────────▼──────────────────┐
+│ ERP 后端（node erp/server.js）│  ← 采集/筛选/商品库/BG/利润/上架，SQLite 存库
+│ 端口 3088（默认仅本机）        │
+└───────────┬──────────────────┘
+            │ 同源代理 /api/zying-proxy
+┌───────────▼──────────────────┐
+│ DSH 插件（01-dsh-plugin）      │  ← DSH 内置面板（采集/商品管理/知产/归档/设置）
+└──────────────────────────────┘
 ```
 
-> 跑完 `setup-env.ps1` 后，只剩需要用户本人登录的账号项（第 5 节智赢 + 第 5.5 节卖家精灵）。下面的第 1~6 节是手工细节与排障参考。
+| 组成 | 位置 | 作用 | 缺了会怎样 |
+|---|---|---|---|
+| **ERP 后端** | `01-dsh-plugin/erp/server.js` | 所有业务逻辑与数据（采集、筛选、商品库、BG、利润、上架） | 一切功能报 `proxy-unavailable` / 连不上 3088 |
+| **DSH 插件面板** | `01-dsh-plugin/lib/client.js` | Orca/DSH 里的中文面板（5 个页签） | DSH 里看不到「搞薯条」页签 |
+| **浏览器扩展** | `02-browser-extension/` | Amazon 页面悬浮面板 + 列表页批量信息 + 登录态 | Amazon 页面无悬浮面板；部分采集依赖浏览器 Cookie |
+
+数据流（采集一次）：
+```
+采集入口（插件面板/扩展/API） → ERP 调度 links-collector
+  → 打开采集浏览器（CDP）或直连 HTTP /dp/ 页面
+  → amazon-list-parser / amazon-detail-parser 解析
+  → filter-engine 过滤 → BG（智赢）判定 → products-db 写 SQLite
+  → 面板读 /api/products 等接口展示
+```
 
 ---
 
-## 0. 安全与禁忌（先读，违反会直接搞坏环境）
+## 2. 环境要求与前置账号
 
-| 禁止 | 原因 |
-|---|---|
-| 删除/重命名 `01-dsh-plugin` 目录 | DSH profile 用 **junction** 指向它，删了插件直接失效 |
-| 重命名/移动 `02-browser-extension` | Edge 用目录路径加载扩展，路径变了扩展失效（需重新加载） |
-| 手改 `data\products.db`、`data\machine.json`、`data\.ifast-acct.key` | 分别是商品库（SQLite 单文件） / 设备标识 / 账号加密密钥，改坏不可恢复 |
-| 用 `node -e` 跑带中文或嵌套引号的脚本 | PowerShell 会吃掉引号；一律写 `.cjs` 文件再执行 |
-| 把采集浏览器开成 `--headless` | Amazon 会立刻风控，采集返回 0 条 |
-| 调 `POST /api/products/sync`、`POST /api/collect/run` | 这两个接口会**写假数据**（随机价格/随机商品），除非用户明确要求演示 |
-| 未确认就执行 `POST /api/ifast/add`、`/api/ifast/upload` | 会真的上架到 ifast/亚马逊 |
+### 2.1 软件
 
-> **Node 版本红线**：本地后端用 Node 内置 `node:sqlite`，必须 **Node.js >= 22.5.0**。
-> 优先用 DSH 桌面端自带的 Node（`$env:ELECTRON_RUN_AS_NODE='1'` 以 Node 模式执行脚本）；
-> 如果机器上有独立 Node.js，直接 `node <file>` 也可以，但同样要 >= 22.5.0。
-
----
-
-## 1. 前置条件（缺一不可）
-
-| 项 | 要求 | 自检 |
+| 项 | 要求 | 检查 |
 |---|---|---|
-| 操作系统 | Windows 10/11 x64 | `[Environment]::OSVersion.VersionString` |
-| DSH | DeepSeek Harness **桌面端**已安装且能启动 | 能找到 DSH 主程序（安装路径因机器而异，脚本里用变量，不要写死） |
-| Node.js | **>= 22.5.0**（或 DSH 自带的 Node） | `node -v` |
-| 浏览器 | Microsoft Edge | 存在 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` |
-| 端口 | 3088（ERP）、9222（采集浏览器 CDP）空闲 | `Get-NetTCPConnection -LocalPort 3088 -State Listen` 应无输出 |
-| 智赢账号 | 已开通、有可用店铺（BG 需要） | 见第 5 节 |
+| Node.js | **≥ 22.5**（用 `node:sqlite` 内置模块） | `node -v` |
+| Edge 或 Chrome | 任意新版（采集浏览器要求 **headed**） | `msedge --version` |
+| Orca / DSH | 已安装并登录（装插件面板用） | DSH 能正常打开 |
+| PowerShell | Windows 自带（脚本用） | `pwsh -v` |
 
-> 包内 **不带** 商品库、token/cookie、账号密码 —— 这些必须由用户首次登录/采集自己生成。
+> ⚠ **绝不能把采集浏览器设成 headless**：Amazon 会直接判定机器人，采集全部失败。
+> 隐藏窗口用「最小化」或「离屏定位」，不要用 `--headless`。
 
----
+### 2.2 账号（决定哪些功能可用）
 
-## 2. 解压与目录约定
+| 账号 | 用途 | 缺失影响 |
+|---|---|---|
+| **卖家精灵**（sellersprite.com） | 市场数据（批量预览、兜底） | 批量数据少一档 |
+| **智赢 ERP**（erp.zying.net） | 店铺列表、BG 可售判定、运费、上架 | `BG 检测失败`、无法上架 |
+| **ifast**（www.ifast.top） | 上架目标平台 + 已上架商品同步 | `ifast 实时查询失败` |
+| **Amazon** | 采集浏览器里登录（Cookie 供 HTTP 抓取） | HTTP 抓取全部失败（验证页） |
 
-把 zip 解压到**固定路径**（不要放临时目录/会被清理的下载缓存），例如：
-
-```
-<你的解压路径>\            ← 本文用 $PKG 表示这个路径
-├─ AGENTS.md                 ← 装完后给后续 Agent 的第一入口
-├─ INSTALL-AGENT.md          ← 本文件
-├─ ARCHITECTURE.md / DESIGN.md / FRONTEND.md / PLANS.md / PRODUCT_SENSE.md
-├─ docs\                     ← 全套文档（安装/操作/接口/数据字典/源码地图）
-├─ 01-dsh-plugin\            ← DSH 插件 + ERP 后端（包名 zying-erp）
-└─ 02-browser-extension\     ← Edge 扩展（MV3）
-```
-
-```powershell
-$PKG = '<你的解压路径>'      # 改成实际解压路径, 例: Join-Path $env:USERPROFILE '搞薯条'
-Set-Location $PKG
-Get-ChildItem   # 应看到上面 7 项
-```
+四个账号**相互独立**，没配的那个只影响它自己那块数据。
 
 ---
 
-## 3. 安装 DSH 插件（01-dsh-plugin）
+## 3. 目录结构
 
-### 3.1 建 junction 到当前 profile
-
-```powershell
-$PROFILE_DIR = Join-Path $env:USERPROFILE '.dsh\profiles\desktop'
-$MODS = Join-Path $PROFILE_DIR 'node_modules'
-New-Item -ItemType Directory -Path $MODS -Force | Out-Null
-$target = Join-Path $MODS 'zying-erp'
-if (Test-Path $target) { (Get-Item $target).Delete() }     # 只删链接，不删源目录
-New-Item -ItemType Junction -Path $target -Target (Join-Path $PKG '01-dsh-plugin')
+```
+搞薯条/                          ← 源码根（不是 git 仓库）
+├── 01-dsh-plugin/               ← DSH 插件 + ERP 后端
+│   ├── index.js                 ← 插件入口（路由注册、同源代理）
+│   ├── lib/client.js            ← 面板 UI（React，5 个页签）
+│   ├── cordis.patch.yml         ← 插件补丁
+│   ├── package.json             ← npm 脚本（verify 等）
+│   ├── erp/                     ← 后端
+│   │   ├── server.js            ← 主服务（路由 + 采集 + 筛选 + 商品库）
+│   │   ├── links-collector.js   ← 多链接采集调度
+│   │   ├── link-jobs.js         ← 采集任务断点续跑
+│   │   ├── amazon-list-parser.js / amazon-detail-parser.js
+│   │   ├── sellersprite-api.js  ← 卖家精灵接口
+│   │   ├── zy-standalone.js / zy-accounts.js / zy-freight.js ← 智赢
+│   │   ├── ifast-client.js      ← ifast
+│   │   ├── products-db.js       ← SQLite 商品库
+│   │   ├── modules/             ← bg-cache / filter-engine / collect-reports / sell-state
+│   │   └── scripts/             ← unit-test.cjs / smoke-test.cjs
+│   └── scripts/                 ← check-syntax / check-routes / check-hygiene / sync-and-verify
+├── 02-browser-extension/        ← 浏览器扩展（manifest v3）
+└── docs/                        ← 补充文档
 ```
 
-### 3.2 让 profile 认识这个包
+### 3.1 数据目录（最重要）
 
-编辑 `$PROFILE_DIR\package.json`，补齐两处（保留原有内容，只加行）：
-
-```json
-{
-  "dependencies": { "zying-erp": "link:<你的解压路径>/01-dsh-plugin" },
-  "dsh": { "profile": { "bundles": [ /* 原有项 */ , "zying-erp" ] } }
-}
+```
+%USERPROFILE%\.zying-erp\data\
+├── products.db            ← 商品库主存储（SQLite，可能 100MB+）
+├── products.json          ← 旧版导出/备份（不再作主存储）
+├── selection-archive.json ← 选品归档
+├── listing-records.json   ← 上架台账（哪个 ASIN 上了哪个站）
+├── listing-claims.json    ← 认领/占用记录
+├── collect-reports.json   ← 采集记录
+├── ifast-items.json       ← ifast 已上架商品缓存
+├── ip-cache.json          ← 知产查重缓存
+├── ss-auth.json           ← 卖家精灵凭据（token + 设备指纹，48h）
+├── zy-tokens.json         ← 智赢 token
+├── zy-accounts.json       ← 智赢账号
+├── ifast-cookie.json      ← ifast 登录态
+└── bg-cache.json          ← BG 检测结果缓存（72h）
 ```
 
-> 若是通过 DSH 插件管理界面安装（Plugins → Add plugin → 选 `01-dsh-plugin` 目录），DSH 会自动完成 3.1/3.2，**优先用界面方式**。
+**备份就备份整个 `data` 目录**；换机器只拷这一个目录 + 重新登录三方账号。
 
-### 3.3 重启 DSH
+---
 
-**完全退出** DeepSeek Harness（托盘也要退出）再启动。启动即会：
-- 注册 `zying_*` 工具（可用 `zying_health` 自检）
-- 注册同源代理 `/api/zying-proxy`（给 DSH 界面用）
-- 自动拉起 ERP 后端（3088）
+## 4. 安装步骤（按顺序，每步有验收）
 
-### 3.4 确认后端起来
+### Step 1 — 放代码
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:3088/api/health     # 期望 ok=True
+$PKG = '<搞薯条源码目录>'   # 例如 D:\apps\搞薯条
+Test-Path "$PKG\01-dsh-plugin\erp\server.js"   # 期望 True
 ```
 
-没起来就手动拉起：
+### Step 2 — 检查 Node 与依赖
 
 ```powershell
-$env:ELECTRON_RUN_AS_NODE='1'
+node -v                                          # 期望 v22.5.0 或更高
+cd "$PKG\01-dsh-plugin"; npm install             # 无第三方二进制依赖，秒完成
+```
+
+**失败排查**：`node:sqlite` 报错 → Node 版本太低，升级 Node。
+
+### Step 3 — 数据目录
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.zying-erp\data" | Out-Null
 $env:ZYING_DATA = "$env:USERPROFILE\.zying-erp\data"
-Start-Process -FilePath '<DSH 主程序路径>' `
-  -ArgumentList 'server.js','3088' `
-  -WorkingDirectory (Join-Path $PKG '01-dsh-plugin\erp') -WindowStyle Hidden
 ```
 
----
-
-## 4. 许可（MIT，无需授权文件）
-
-本项目以 **MIT** 协议开源，**不需要任何授权**：
-
-- 没有 `license.key` 这一步，也没有设备指纹 / 到期日 / 功能锁。
-- 代码里保留了历史授权模块，但开关是 `01-dsh-plugin/erp/license.config.json` 里的 `enforce: false`，默认不校验。
-- 想确认状态（可选）：
+### Step 4 — 启动 ERP 后端
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:3088/api/license/status   # enforce=False 即视为完全放行
+$env:ZYING_DATA = "$env:USERPROFILE\.zying-erp\data"
+cd "$PKG\01-dsh-plugin\erp"
+node server.js 3088
 ```
 
-> 如果 `enforce` 被改成 `true`（例如你自己做二次分发时想加门禁），才需要授权文件；默认安装请保持 `false`。
-
----
-
-## 5. 智赢数据源 token（BG/采集的前提）
-
-三种方式，任选其一：
-
+**验收**：
 ```powershell
-# ① 从浏览器插件取（需第 6 步的采集浏览器 + 智赢选品插件已登录）
-Invoke-RestMethod http://127.0.0.1:3088/api/zy/token -Method POST -Body '{"bootstrap":true}' -ContentType 'application/json'
-
-# ② 手动贴 token
-$b = @{ token = '<token>' } | ConvertTo-Json
-Invoke-RestMethod http://127.0.0.1:3088/api/zy/token -Method POST -Body $b -ContentType 'application/json'
-
-# ③ 账号密码登录（可能要短信验证码，按返回提示继续）
-$b = @{ name='账号'; pwd='密码' } | ConvertTo-Json
-Invoke-RestMethod http://127.0.0.1:3088/api/zy/login -Method POST -Body $b -ContentType 'application/json'
+Invoke-RestMethod http://127.0.0.1:3088/api/health
+# 期望 {"ok":true,…, "port":3088}
 ```
 
-验收：
+**失败排查**：
+- `EADDRINUSE` → `Get-NetTCPConnection -LocalPort 3088 -State Listen` 找到 PID 结束。
+- `⚠ 当前未启用授权校验` → 开发模式，正常；分发前改 `erp/license.config.json`。
 
-```powershell
-$st = Invoke-RestMethod http://127.0.0.1:3088/api/zy/status
-$st.hasToken; $st.tokenValid; $st.accounts; $st.usable      # 期望 True / True / 5 / 5
-```
+### Step 5 — 安装 DSH 插件
 
----
+1. 把 `01-dsh-plugin` 装进 DSH 插件目录。
+2. 重启 DSH。
+3. **验收**：DSH 里出现「搞薯条」页签，5 个子页签可见。
+4. `proxy-unavailable` → ERP 没起（回到 Step 4）。
 
-## 5.5 卖家精灵 Token（基础数据主通道：价格 / 排名 / 配送 / 品牌）
+### Step 6 — 安装浏览器扩展
 
-> **重要**：不配置卖家精灵 Token 时，面板和采集会自动降级走智赢接口或 `/dp/` 页面抓取（速度更慢且部分站点缺数据）。新电脑务必配好卖家精灵 Token！
+**Edge（推荐）**：
+1. `edge://extensions` → 打开「开发人员模式」
+2. 「加载解压缩的扩展」→ 选 `02-browser-extension`
+3. **验收**：Amazon 商品页右下角有橙色「🍟」按钮，点开有面板
 
-三种方式，任选其一（**方式 A 最快，不需要装扩展也不需要开浏览器**）：
+**ego lite / Chrome**：地址换成 `ego://extensions` / `chrome://extensions`。
 
-### 方式 A（最推荐，v1.4.0+ 内置）：在插件里直接扫码登录
-1. 打开「搞薯条」插件 →「⚙️ 设置」→「🔑 卖家精灵 Token」→ 点 **「📱 扫码登录卖家精灵」**（浏览器扩展面板的「设置 → 🔮 卖家精灵 Token」里也有同样的按钮）。
-2. 二维码会直接显示在面板里，用微信扫码（120 秒有效，过期点按钮重新出码）。
-3. 扫完自动完成：换取扩展 token → 写入本地凭据 → 立刻用真实数据接口验证，成功后状态显示 ✅（失败会给出具体原因）。
+**注意**：手动加载的扩展**重启浏览器后可能需要重新启用**。
 
-对应后端接口（可脚本化，用于无界面环境）：
-```powershell
-$qr = Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/qr'          # {ok, ticket, qrUrl, expireSec}
-# 浏览器/终端里显示 $qr.qrUrl 的二维码，用微信扫；然后轮询：
-Invoke-RestMethod ('http://127.0.0.1:3088/api/sprite/qr-state?ticket=' + $qr.ticket)
-#   state = waiting / expired / done；done 时带 user 与 probe(接口实测结果)
-```
-
-> 原理：走卖家精灵**官方扩展通道** `/v2/extension/wechat/getQrCodeTicket` → `getQrState` → `/v2/extension/wechat/signin?ticket=`，请求必须带 `language=cn`（英文会返回 `WeChat login is only available in Chinese`）与固定的 `Auth-FP` 设备指纹。
-
-### 本地配置说明（AI 安装 / 换电脑必读）
-- **凭据文件**：`%USERPROFILE%\.zying-erp\data\ss-auth.json`（JSON，权限按当前用户）：
-```json
-{
-  "user": { "token": "<74 位左右的 token>", "nickname": "…", "email": "…" },
-  "fp":   { "value": "<32 位十六进制设备指纹>", "expire": 1797254651884 },
-  "savedAt": "2026-12-12T13:24:11.000Z"
-}
-```
-- **token 有效期 48 小时**：过期后 `GET /api/sprite/status` 的 `fpExpired=true`，重新扫码即可；面板顶部会有黄色提示。
-- **`fp.value` 必须固定**：它是登录时绑定的设备指纹，之后每次请求都用同一个 `Auth-FP`。**不要每次请求重新生成**，否则服务端会判 token 失效。扫码登录会自动沿用并保存它。
-- **校验命令**（安装后必须跑）：
-```powershell
-$sp = Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/status?verify=1'
-$sp.configured   # True
-$sp.liveOk       # True  ← 为 False 时看 $sp.liveError
-```
-- **手动导入**（已有别的电脑的凭据时）：`POST /api/sprite/set-token`，body `{"token":"…","fp":"…"}`。
-- **代理注意**：如果系统里设置了 `HTTP_PROXY/HTTPS_PROXY` 而代理本身不可用，卖家精灵请求会直接 `ECONNREFUSED 127.0.0.1:<代理端口>`。本项目已把卖家精灵请求改成**独立 https Agent 直连**（绕过系统代理），所以代理挂了不影响卖家精灵；但其它走全局代理的请求仍会受影响，建议把代理软件恢复正常。
-- **常见报错**：
-  | 现象 | 原因 / 处理 |
-  |---|---|
-  | `TOKEN expired. please sign out and login again.` | token 过期 → 重新扫码 |
-  | `WeChat login is only available in Chinese` | 客户端 `language` 不是 `cn`（内置实现已固定 cn） |
-  | `r is not defined` | 老版本 bug，v1.4.0 之后的 commit 已修 → 更新代码并重启 ERP |
-  | `fetch failed` / `ECONNREFUSED` | 系统代理不可用 → 更新到已直连的版本，或修好代理 |
-
-### 方式 B（推荐备选）：在采集浏览器安装并登录卖家精灵扩展，自动同步
-1. 在第 6 节启动的**采集浏览器**（Edge 或 Chrome 均可）中，打开扩展商店搜索并安装官方 **「卖家精灵 SellerSprite」** 扩展（同时兼容 Edge 商店版 `ecanjpklimgeijdcdpdfoooofephbbln` 与 Chrome 商店版 `lnbmbgocenenhhhdojdielgnmeflbnfb`，无需写死 ID）。
-2. 在采集浏览器中登录卖家精灵账号（也可调 `POST /api/sprite/open-login` 自动打开登录页）。
-3. 触发同步并验证：
-```powershell
-Invoke-RestMethod http://127.0.0.1:3088/api/sprite/sync-token -Method POST -Body '{}' -ContentType 'application/json'
-```
-
-### 方式 C（免装卖家精灵扩展）：直接导入 Token / 复用其他已登录电脑的 `ss-auth.json`
-如果当前电脑不想装卖家精灵扩展，可直接把已登录电脑 `%USERPROFILE%\.zying-erp\data\ss-auth.json` 的内容提交给接口：
-```powershell
-$b = @{ token = '<user.token>'; fp = '<fp.value>' } | ConvertTo-Json
-Invoke-RestMethod http://127.0.0.1:3088/api/sprite/set-token -Method POST -Body $b -ContentType 'application/json'
-```
-
-验收：
-```powershell
-$sp = Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/status?verify=1'
-$sp.configured; $sp.liveOk                                  # 期望 True / True
-```
-
----
-
-## 6. 采集浏览器 + Edge 扩展
-
-### 6.1 启动带 CDP 的采集浏览器
+### Step 7 — 启动采集浏览器（带 CDP）
 
 ```powershell
 $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-$ext  = Join-Path $PKG '02-browser-extension'
+$prof = "$env:LOCALAPPDATA\Microsoft\Edge\User"
+$ext  = "$PKG\02-browser-extension"
 Start-Process $edge -ArgumentList @(
   '--remote-debugging-port=9222',
-  "--user-data-dir=$env:LOCALAPPDATA\Microsoft\Edge\User",
+  "--user-data-dir=$prof",
   '--no-first-run','--no-default-browser-check',
   '--disable-features=DisableLoadExtensionCommandLineSwitch',
   "--load-extension=$ext",
-  'https://www.amazon.co.uk/'
-)
+  '--start-minimized'
+) -WindowStyle Minimized
 ```
 
-验收：`Invoke-RestMethod http://127.0.0.1:9222/json/version` → 返回 `Browser: Edg/...`
+**验收**：`Invoke-RestMethod http://127.0.0.1:9222/json/version`
 
-> **必须 headed**（不要 `--headless`）。这个 profile 里需要登录：Amazon 站点、智赢选品插件（如果要用 token bootstrap）。
+**为什么必须开着**：HTTP 抓 Amazon 页面要用这个浏览器里的**登录 Cookie**；关掉后抓回验证页，面板显示空/旧数据（最常见的「数据不对」原因）。
 
-### 6.2 如果扩展没随浏览器加载
+### Step 8 — 商品库初始化/迁移
 
-`edge://extensions` → 打开「开发人员模式」→「加载解压缩的扩展」→ 选 `$PKG\02-browser-extension`。
+首次为空库；迁移机器就拷旧的 `products.db`。
 
-验收：打开任意 Amazon 商品详情页 → 右侧出现 **🍟 圆球**（默认收起，点开是面板）。
+**验收**：`Invoke-RestMethod http://127.0.0.1:3088/api/products/health`
 
-### 6.3 采集浏览器「不弹窗」与后端「后台静默」（AI 安装时必须配置）
+---
 
-搞薯条会在两种情况下**自动拉起采集浏览器**：卖家精灵 Token 快到期自动续期（48h TTL，提前 4h）、以及面板里点「获取 Token / 登录卖家精灵」。如果每次都以普通窗口启动，用户会被反复弹窗打扰。安装时请配好下面两项，并把结论写进给用户的说明。
+## 5. 环境变量全表
 
-**① 采集浏览器启动模式**（环境变量，由 ERP 进程读取，改完要重启 ERP）
+| 变量 | 默认 | 作用 | 什么时候改 |
+|---|---|---|---|
+| `ZYING_DATA` | `erp/data` | 数据目录（**生产必须设**到用户目录） | 安装/迁移 |
+| `ZYING_HOST` | `127.0.0.1` | 监听地址；`0.0.0.0` 才允许局域网访问 | 多机访问（有风险） |
+| `ZYING_HTTP_CONC` | `6` | HTTP 抓页面并发数 | 更快 → 8；被风控 → 3 |
+| `ZYING_HTTP_TTL_MS` | `600000` | HTTP 结果陈旧缓存（10 分钟） | 更实时 → 60000 |
+| `ZYING_SPRITE_MODE` | `off` | 采集是否用卖家精灵批量预取；`auto` 开启 | 想加速批量采集（数据口径不同） |
+| `ZYING_KEEP_PROXY` | 未设 | 设 `1` 保留系统代理；默认启动清代理直连 | 公司网络必须走代理 |
+| `ZYING_COLLECT_BROWSER_MODE` | `minimized` | 自动拉起的采集浏览器窗口：`minimized`/`offscreen`/`visible` | 首次登录用 `visible` |
+| `ZYING_CDP_PORT` | `9222` | 采集浏览器调试端口 | 端口冲突 |
+| `ZYING_COLLECT_EXT` | 自动探测 | 采集浏览器加载的扩展目录 | 扩展路径非标准 |
+| `ZYING_BODY_LIMIT` | 内置 | 请求体上限 | 大文件导入 |
+| `ZYING_TOKEN` | 未设 | 外部调用鉴权 token | 安全加固 |
 
-| `ZYING_COLLECT_BROWSER_MODE` | 行为 | 适用 |
+> 代理：ERP 启动会**同步清掉 `HTTP(S)_PROXY`**（死代理会让所有 fetch 报 `fetch failed`）。要保留就设 `ZYING_KEEP_PROXY=1`。
+
+---
+
+## 6. 数据源配置
+
+### 6.1 卖家精灵（市场数据）
+
+**三种拿 Token 的方式**（设置 → 🔑 卖家精灵 Token）：
+
+| 方式 | 操作 | 扩展 | 浏览器 |
+|---|---|---|---|
+| ① **扫码登录**（推荐） | 「📱 扫码登录卖家精灵」→ 微信扫码 → 自动保存验证 | ❌ | ❌ |
+| ② **网页登录兑换** | 采集浏览器登录 sellersprite.com →「🔑 从浏览器获取 Token」→ 后端走官方续期 `/v2/extension/tk/signin` | ❌ | ✅ |
+| ③ 导入 | `POST /api/sprite/set-token` `{"token","fp"}` | ❌ | ❌ |
+
+**验收**：`Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/status?verify=1'` → `configured/liveOk` 都 True
+
+**关键认知**：
+- 卖家精灵 `price` 是**某卖家挂牌价，不是 Buy Box**（多卖家商品差很多）
+- 面板/采集的**价格/排名/配送以 HTTP 解析亚马逊为准**，卖家精灵做批量预览/兜底
+- token 48h；guest 账号更短，建议正式账号
+- `ss-auth.json` 的 `fp.value` 是设备指纹，**不要每次重生成**
+
+### 6.2 智赢 ERP（店铺/BG/运费/上架）
+
+设置 →「👤 智赢账号管理」→ 账号密码 → 登录并保存（短信验证码按提示）。
+
+**验收**：`/api/zy/status` 的 `tokenValid` True、`accounts` 非空
+
+**失败排查**：
+- `token expired` → 重新登录
+- `用户名或密码错误，如果错误超过5次将禁止5分钟` → **别连续试**，等 5 分钟或官网确认密码
+
+### 6.3 ifast（上架平台）
+
+采集浏览器登录 `https://www.ifast.top` → 设置 → ifast 直连 →「从浏览器同步登录态」
+
+**验收**：`/api/ifast/status` 的 `ok` True、shops/sites 非空
+
+### 6.4 Amazon（采集 Cookie）
+
+采集浏览器里登录每个目标站点（UK/DE/FR/IT/ES/AU…），**保持浏览器运行**。
+
+**验收**：`GET /api/products/http-probe?asin=B0FFN19MVJ&sites=uk,de` 每站有 price/rankParent，无「HTTP 解析失败」
+
+---
+
+## 7. 采集功能（重点）
+
+### 7.1 三种入口
+
+| 入口 | 位置 | 适合 |
 |---|---|---|
-| `minimized`（**默认**） | 每次拉起都是**任务栏最小化**窗口（`--start-minimized` + `-WindowStyle Minimized`） | 日常使用，不打扰用户 |
-| `offscreen` | 窗口放在 `-32000,-32000`（**有头但完全离屏**，风控更友好） | 想彻底看不见窗口 |
-| `visible` | 老行为：完整可见窗口 | 首次登录卖家精灵 / 排查问题 |
+| 单/多链接采集 | 采集面板 → 粘贴链接（一行一个） | 指定商品/店铺 URL |
+| 店铺链接采集 | 采集面板 →「店铺链接」 | 抓整店（分页 + 品牌跳转） |
+| 扩展采集 | Amazon 列表/商品页悬浮面板 | 边看边采 |
 
-Windows 持久化（当前用户，重启后仍生效）：
-
-```powershell
-[Environment]::SetEnvironmentVariable('ZYING_COLLECT_BROWSER_MODE','minimized','User')
+底层接口：
+```
+POST /api/collect/shop-links               多链接采集（返回 jobId）
+GET  /api/collect/link-jobs                任务列表（计数）
+GET  /api/collect/link-job?jobId=x&full=1  全量单元结果
+GET  /api/collect/links-result             最近一次结果
+POST /api/collect/stop                     停止
+POST /api/collect/seeds                    采集种子（店铺/品牌）
+GET  /api/collect/progress                 进度
+GET  /api/collect/seeds                    种子列表
 ```
 
-> 注意：**不要**用 `--headless` 代替。采集浏览器必须是有头（headed）的，否则 Amazon 风控与卖家精灵登录都会失败；「不弹窗」靠最小化/离屏，不靠无头。
+### 7.2 采集浏览器（必须）
 
-**② 后端（网关 3088）后台运行，不弹终端**
+- 端口 **9222**，建议独立 profile
+- 必须加载搞薯条扩展（登录态/同源请求）
+- 形态：`minimized`（默认）/`offscreen`/`visible`
+- **不要 headless**
 
-- 插件自带启动器 `lib/erp-launcher.js` 已经是 `detached + windowsHide + stdio:'ignore' + unref()`，**正常由 DSH 拉起时不会出现控制台窗口**；此时 `3088` 的监听进程就是 `DeepSeek Harness.exe` 本体（验证：`Get-NetTCPConnection -LocalPort 3088` 的 OwningProcess 是 DSH）。
-- 如果你是**手动**启动 ERP（例如自己写脚本），务必用隐藏方式并落日志，不要留一个黑窗口：
+ERP 采集前会探测 9222，不通自动 `ensureCollectBrowser()` 拉起（日志有活动记录）。
 
-```powershell
-$pkg = '<你的安装目录>'
-Start-Process -FilePath 'node' -ArgumentList @('erp/server.js','3088') `
-  -WorkingDirectory (Join-Path $pkg 'erp') -WindowStyle Hidden `
-  -RedirectStandardOutput (Join-Path $pkg 'erp/logs/erp.out.log') `
-  -RedirectStandardError  (Join-Path $pkg 'erp/logs/erp.err.log')
-```
+### 7.3 参数与数据源
 
-- 日志目录不存在时先 `New-Item -ItemType Directory -Force (Join-Path $pkg 'erp/logs')`；出问题先看这两个日志，别去翻有没有窗口。
-
-**③ 验收（装完必须逐项确认）**
-
-```powershell
-# 只应存在一个采集浏览器、且 CDP 可用
-Invoke-RestMethod http://127.0.0.1:9222/json/version
-(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" |
-  Where-Object { $_.CommandLine -like '*remote-debugging-port=9222*' }).Count   # 1
-# 后端健康
-(Invoke-RestMethod http://127.0.0.1:3088/api/health).ok                        # True
-```
-
-**④ 给用户的说明里要写清**：采集浏览器会常驻（最小化/离屏），**关掉它就采不了页**；它由插件按需拉起，不需要用户自己点。若用户希望「完全看不见」，把上面的环境变量改成 `offscreen` 后重启 ERP。
-
----
-
-## 7. 验收清单（必须全过）
-
-```powershell
-# 1 后端
-(Invoke-RestMethod http://127.0.0.1:3088/api/health).ok                       # True
-# 2 数据源
-$st = Invoke-RestMethod http://127.0.0.1:3088/api/zy/status
-$st.tokenValid; $st.usable                                                    # True; 5
-# 3 采集浏览器
-(Invoke-RestMethod http://127.0.0.1:9222/json/version).Browser                # Edg/...
-# 4 HTTP 抓取链路（不产生副作用）
-$p = Invoke-RestMethod 'http://127.0.0.1:3088/api/collect/hc-probe?site=uk&url=https://www.amazon.co.uk/s%3Fk%3Dtest'
-$p.ok; $p.status; $p.asinCount                                                # True; 200; >0
-# 5 商品库(可选, 空库也正常)
-(Invoke-RestMethod http://127.0.0.1:3088/api/products?limit=1).ok              # True
-# 6 DSH 界面：打开「搞薯条」页签，应能看到各个业务页签
-#   采集面板 / 商品管理 / 知产查重 / 选品归档
-```
-
-**可选功能验收**（会真的写数据，先问用户）：
-
-```powershell
-# 采一个列表页（异步，30~90 秒）
-$b = @{ url='https://www.amazon.co.uk/s?k=phone+case'; maxItems=5; maxPages=1 } | ConvertTo-Json
-Invoke-RestMethod http://127.0.0.1:3088/api/collect/direct -Method POST -Body $b -ContentType 'application/json'
-# 进度 → 采集后流水线（BG→分类→可售站点取数）
-Invoke-RestMethod http://127.0.0.1:3088/api/collect/direct/status
-Invoke-RestMethod http://127.0.0.1:3088/api/collect/post-status
-# 只看可售
-Invoke-RestMethod 'http://127.0.0.1:3088/api/products?limit=5&sellState=sellable'
-```
-
----
-
-## 8. 故障对照表
-
-| 症状 | 定位 | 处理 |
+| 参数 | 位置 | 说明 |
 |---|---|---|
-| 后端启动即退出，报 `node:sqlite` / `No such built-in module` | `node -v` | Node < 22.5.0：升级 Node，或改用 DSH 自带 Node（`ELECTRON_RUN_AS_NODE=1`） |
-| 采集报「还没有 token」 | `GET /api/zy/status` | 第 5 节；token 过期用账号密码重登 |
-| 获取卖家精灵 Token 失败 / 提示未安装扩展 | `node 01-dsh-plugin/scripts/doctor.cjs` | 第 5.5 节：在采集浏览器装 Edge/Chrome 商店版卖家精灵扩展并登录，或用 `POST /api/sprite/set-token` 直接导入 |
-| 面板基础数据走了智赢而不是卖家精灵 | `GET /api/sprite/status?verify=1` | 确认 `configured=True` 且 `liveOk=True`；未配卖家精灵 Token 时系统会自动降级走智赢 |
-| 采集抓 0 个商品 | `GET /api/collect/hc-probe?site=uk&url=…` | `challenge=true`/`cookieCount=0` → 浏览器重新登录 Amazon；`asinCount=0` 且 200 → 该链接是 JS 渲染页（换列表页） |
-| 3088 `EADDRINUSE` | `Get-NetTCPConnection -LocalPort 3088 -State Listen` | 杀掉旧进程再启动 |
-| 9222 连不上 | `GET /api/browser/status` | 用 6.1 命令重开浏览器；确认没开 headless |
-| 面板显示「Extension context invalidated」 | — | 扩展重载后必须 F5 刷新页面 |
-| 界面空白 / 重复注册告警 | DSH 控制台 | 客户端插件改动后必须**完全重启 DSH**；不要重复注册同一 bundle |
-| 插件没出现「搞薯条」页签 | `$PROFILE_DIR\package.json` | 确认 `dependencies` 与 `dsh.profile.bundles` 都有 `zying-erp`，且 junction 存在 |
-| 商品库查询总为空 | `GET /api/products?limit=1` | 正常（新装是空库），先按第 6/7 节采集 |
+| 站点 | 采集面板 | 多选 UK/DE/FR/IT/ES/AU… |
+| 过滤规则 | 采集面板「筛选条件」 | 价格/排名/评分/评论数/月销/品牌/类目/BG/卖家数（`filter-engine`） |
+| BG 可售 | 采集面板 | 依赖智赢账号 |
+| 并发 | `ZYING_HTTP_CONC` | 默认 6；采集通道自适应 2~6 |
+| 卖家精灵预取 | `ZYING_SPRITE_MODE` | 默认 `off`（纯 HTTP）；`auto` 开启 |
+| 明细抓取 | 自动 | 列表解析 → 详情解析 |
+
+### 7.4 采集质量要点
+
+1. **价格解析**：优先 `#apex-pricetopay-accessibility-label`，其次 `a-offscreen`（跳过空值）→ `a-price-whole + fraction`。**别用 parseInt**（12.99 → 12）。
+2. **排名**：`rankParent` + `rankChild`；子变体无 BSR 用父 ASIN 兜底。
+3. **失败重试**：HTTP 失败重试一次（验证页常见）。
+4. **失败不缓存**：只缓存 45 秒，避免站点锁死空值。
+5. **风控**：并发 ≤ 8；连续验证页就降并发/换 Cookie。
+
+### 7.5 断点续跑
+
+- 粒度：**链接 / 卖家 / 品牌**（无页级 checkpoint）
+- 续跑：`POST /api/collect/shop-links` `{jobId:"…"}`，或 `jobId:"last"`
+
+### 7.6 结果在哪
+
+- 商品库 `products.db`（主存储）
+- 采集记录 `collect-reports.json`（面板「采集记录」）
+- 接口：`GET /api/products?…`、`GET /api/collect/logs`
 
 ---
 
-## 9. 安装完成后要告诉用户什么
+## 8. 搞薯条面板（重点）
 
-1. 三件套版本：插件 `zying-erp` 1.4.0（MIT）、扩展 2.11.27、ERP 端口 3088（Node.js >= 22.5.0）。
-2. 数据目录位置：`%USERPROFILE%\.zying-erp\data`（商品库是其中的 `products.db`，**整个目录才是完整数据**，备份就拷它）。
-3. 智赢店铺可用数 / token 状态。
-4. 采集浏览器会常驻（默认**任务栏最小化**，可用 `ZYING_COLLECT_BROWSER_MODE=offscreen` 改成完全离屏）；**关掉它就采不了页**，但它由插件按需拉起，不需要用户自己点。
-5. ERP（网关 3088）默认由 DSH 插件在后台拉起，**不显示控制台窗口**；手动启动时请用 6.3 里的隐藏方式 + 日志文件。
-6. 重启矩阵：改 `erp/*.js` → 重启 ERP；改 `lib/client.js` → 重启 DSH；改扩展 → 重载扩展 + F5。
+五个页签：**🛰 采集面板 / 📦 商品管理 / ⚖️ 知产查重 / 🗄 选品归档 / ⚙️ 设置**
 
----
+### 8.1 采集面板
 
-## 10. 深度文档（装完后按需读）
+- 粘贴链接/店铺链接/品牌 → 选站点与筛选条件 → 开始
+- 实时进度、可停止、采集记录
+- 筛选条件可保存为规则（`/api/collect-rules`）
 
-| 你的下一步 | 读这个 |
+### 8.2 商品管理
+
+- 列表：筛选（时间/站点/类目/价格/排名/BG/上架状态）→ 分页
+- 卡片：品牌、价格、排名、评分、月销、BG、上架状态
+- 详情：价格/运费/利润测算、变体、上架到 ifast、导出 Excel
+- **商品库健康度**：条数/体积/内存超阈值顶部橙色告警
+  - 阈值：商品数 **> 100,000** 或库 **> 300MB** 或 RSS **> 900MB**
+  - 清理：`POST /api/products/cleanup`（默认清不可售 + 90 天未更新，可选空壳），执行后 `VACUUM`
+  - 接口：`GET /api/products/health`
+
+### 8.3 站点数据（面板站点表 / 扩展面板）
+
+- **数据源：HTTP 实时解析 Amazon `/dp/` 页面**（与官方一致），不是卖家精灵
+- 并发 6、单站 8s 超时、10 分钟陈旧缓存 + 后台刷新（重复打开 0.01s）
+- 字段 `source: "http"`；失败显示「HTTP 解析失败（验证页/无 Cookie）」
+- 单商品核对：`GET /api/products/http-probe?asin=…&sites=uk,de,fr`
+
+### 8.4 知产查重 / 选品归档
+
+- 知产：`/api/ip/*`（缓存 `ip-cache.json`）
+- 归档：`/api/archive/*`（独立于商品库）
+
+### 8.5 设置
+
+| 分区 | 关键项 |
 |---|---|
-| 日常怎么用（采集/筛选/上架/导出） | `docs/operations/runbook.md` |
-| 后端接口清单 | `docs/generated/api-reference.md` |
-| 数据文件与字段字典 | `docs/generated/db-schema.md` |
-| DSH 工具清单 | `docs/generated/tool-reference.md` |
-| 源码怎么分层、改哪里 | `AGENTS.md`、`docs/generated/source-map.md` |
-| 算价口径 / 采集后流水线 | `docs/design-docs/*.md` |
-| 已知问题与后续计划 | `PLANS.md`、`docs/exec-plans/` |
+| 🔑 卖家精灵 Token | 扫码登录 / 从浏览器获取 / 检测状态 / 打开登录页 |
+| 👤 智赢账号管理 | 账号密码登录、token 列表与切换 |
+| ifast 直连 | 登录、从浏览器同步登录态、账号列表 |
+| 采集浏览器 / 服务器 | 端口、活动流水、开关 |
+| 授权 | `license.config.json`（enforce=false 为开发模式） |
+| 界面缩放、导出设置 | 本地偏好 |
+
+### 8.6 扩展悬浮面板（Amazon 页面）
+
+- 商品页：① 商品信息（**BuyBox/排名优先实时，标「· 实时」**）② 变体与算价 ③ 运费 ④ 上架店铺 ⑤ BG 多站点检测表
+- 站点表：站点 / BG 结果 / 配送 / 排名 / 价格 / 上架状态 / 检测时间
+  - 数值只取 **HTTP 实时**（`S.siteStats`），BG 列只显示可售判定
+- 列表页：批量卡片（`/api/zy/cards`）
 
 ---
 
-**版本**：插件 `zying-erp` 1.4.0（MIT）/ 浏览器扩展 2.11.27 / 文档 `docs/` 40 篇。
-**许可**：MIT，见仓库根目录 `LICENSE`。
+## 9. 健康检查与验收
+
+```powershell
+cd "$PKG\01-dsh-plugin"
+npm run verify        # 语法/路由/卫生/单测/ESM
+npm run test:smoke    # 冒烟（需 3088 在跑）
+pwsh -NoProfile -File scripts\sync-and-verify.ps1 -Dst '<运行目录>'
+```
+
+接口自查：
+```powershell
+Invoke-RestMethod http://127.0.0.1:3088/api/health
+Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/status?verify=1'
+Invoke-RestMethod http://127.0.0.1:3088/api/zy/status
+Invoke-RestMethod http://127.0.0.1:3088/api/ifast/status
+Invoke-RestMethod 'http://127.0.0.1:3088/api/products/health'
+Invoke-RestMethod 'http://127.0.0.1:3088/api/products/http-probe?asin=B0FFN19MVJ&sites=uk'
+```
+
+---
+
+## 10. 常见故障排查表
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| `proxy-unavailable` / 连不上 | ERP 没启动 / 端口不对 | 起 3088；`/api/health` |
+| 面板数据旧值/空 | **采集浏览器没开**（无 Cookie → 验证页） | 启动采集浏览器；ERP 也会自动拉起 |
+| `BG 检测失败: fetch failed` | 智赢未登录 / token 过期 | 设置里重新登录智赢 |
+| `ifast 实时查询失败` | ifast 登录态过期 | 采集浏览器登录 ifast → 同步 |
+| `TOKEN expired`（卖家精灵） | 到期（48h / guest 更短） | 扫码或「从浏览器获取」 |
+| 价格整数化（12.99→12） | 解析取到空 `a-offscreen` | 升级到含 apex 标签修复版本 |
+| 站点表数值串行（DE 显示 FR 价） | 旧版 BG 覆盖 + 长缓存 | 升级：只取 HTTP 实时值，失败只缓存 45s |
+| `ECONNREFUSED 127.0.0.1:7892` | 系统代理挂了 | 启动自动禁用代理；`ZYING_KEEP_PROXY` 控制 |
+| 采集浏览器起不来 | 端口占用/安全软件/profile 占用 | 关占用 9222 的窗口，或换 `ZYING_CDP_PORT` |
+| 采集全是验证页 | 并发过高 / Cookie 失效 | 降并发到 3，浏览器重新登录 |
+| 商品库告警/卡顿 | 数据量大 | 面板「🧹 清理商品库」（先预览） |
+| `r is not defined` | 老版本 bug | 升级 |
+
+---
+
+## 11. 升级与备份
+
+```powershell
+Copy-Item "$env:USERPROFILE\.zying-erp\data" "$env:USERPROFILE\.zying-erp\data.bak-$(Get-Date -Format yyyyMMdd-HHmm)" -Recurse
+```
+
+升级：停 ERP → 替换代码（保留 data）→ 重启 → 重载 DSH 面板 → 重载扩展 → `npm run verify` + 第 9 章自查。
+
+**不要**删 `data`；不要把 `ss-auth.json`/`ifast-cookie.json` 提交进 git。
+
+---
+
+## 12. 安全与分发注意
+
+- 默认只监听 `127.0.0.1`；`ZYING_HOST=0.0.0.0` 会暴露到局域网（危险接口有 `isLocalAddr` 限制，但别这么做）。
+- `erp/license.config.json` 的 `enforce=false` 是**开发模式**，分发给客户前必须改 `true` 并配好授权。
+- 仓库里不得出现真实 token/cookie、手机号、个人姓名、本机绝对路径（`check-hygiene.cjs` 会拦）。
+- 采集必须用**有头浏览器**，遵守目标站点条款；高频采集有封号风险，自行控并发。
