@@ -5787,7 +5787,8 @@ async function hcStreamCollectAndPersist(asins, site, opts) {
   const aidById = new Map(bgAccs.map((a) => [String(a.id), a]));
   /* ★ 2026-12-08 A/B 开关: ZYING_SPRITE_MODE=off 强制走纯自采(页面/dp 详情), 便于对比两种数据源;
      默认(未设/auto) = 卖家精灵优先 + 失败自动回退自采。 */
-  const __spriteMode = String(process.env.ZYING_SPRITE_MODE || 'auto').toLowerCase();
+  /* ★ 2026-12-12 主人要求：采集基础数据坚持 HTTP 解析（/dp/ 并发通道），卖家精灵默认不再前置批量查询；需要时设 ZYING_SPRITE_MODE=auto 恢复。 */
+  const __spriteMode = String(process.env.ZYING_SPRITE_MODE || 'off').toLowerCase();
   const hasSpriteCfg = __spriteMode !== 'off' && !!sellerSprite.readAuth();
   let processed = 0;
 
