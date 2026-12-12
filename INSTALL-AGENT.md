@@ -177,9 +177,51 @@ $st.hasToken; $st.tokenValid; $st.accounts; $st.usable      # 期望 True / True
 
 > **重要**：不配置卖家精灵 Token 时，面板和采集会自动降级走智赢接口或 `/dp/` 页面抓取（速度更慢且部分站点缺数据）。新电脑务必配好卖家精灵 Token！
 
-两种方式，任选其一：
+三种方式，任选其一（**方式 A 最快，不需要装扩展也不需要开浏览器**）：
 
-### 方式 A（推荐）：在采集浏览器安装并登录卖家精灵扩展，自动同步
+### 方式 A（最推荐，v1.4.0+ 内置）：在插件里直接扫码登录
+1. 打开「搞薯条」插件 →「⚙️ 设置」→「🔑 卖家精灵 Token」→ 点 **「📱 扫码登录卖家精灵」**（浏览器扩展面板的「设置 → 🔮 卖家精灵 Token」里也有同样的按钮）。
+2. 二维码会直接显示在面板里，用微信扫码（120 秒有效，过期点按钮重新出码）。
+3. 扫完自动完成：换取扩展 token → 写入本地凭据 → 立刻用真实数据接口验证，成功后状态显示 ✅（失败会给出具体原因）。
+
+对应后端接口（可脚本化，用于无界面环境）：
+```powershell
+$qr = Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/qr'          # {ok, ticket, qrUrl, expireSec}
+# 浏览器/终端里显示 $qr.qrUrl 的二维码，用微信扫；然后轮询：
+Invoke-RestMethod ('http://127.0.0.1:3088/api/sprite/qr-state?ticket=' + $qr.ticket)
+#   state = waiting / expired / done；done 时带 user 与 probe(接口实测结果)
+```
+
+> 原理：走卖家精灵**官方扩展通道** `/v2/extension/wechat/getQrCodeTicket` → `getQrState` → `/v2/extension/wechat/signin?ticket=`，请求必须带 `language=cn`（英文会返回 `WeChat login is only available in Chinese`）与固定的 `Auth-FP` 设备指纹。
+
+### 本地配置说明（AI 安装 / 换电脑必读）
+- **凭据文件**：`%USERPROFILE%\.zying-erp\data\ss-auth.json`（JSON，权限按当前用户）：
+```json
+{
+  "user": { "token": "<74 位左右的 token>", "nickname": "…", "email": "…" },
+  "fp":   { "value": "<32 位十六进制设备指纹>", "expire": 1797254651884 },
+  "savedAt": "2026-12-12T13:24:11.000Z"
+}
+```
+- **token 有效期 48 小时**：过期后 `GET /api/sprite/status` 的 `fpExpired=true`，重新扫码即可；面板顶部会有黄色提示。
+- **`fp.value` 必须固定**：它是登录时绑定的设备指纹，之后每次请求都用同一个 `Auth-FP`。**不要每次请求重新生成**，否则服务端会判 token 失效。扫码登录会自动沿用并保存它。
+- **校验命令**（安装后必须跑）：
+```powershell
+$sp = Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/status?verify=1'
+$sp.configured   # True
+$sp.liveOk       # True  ← 为 False 时看 $sp.liveError
+```
+- **手动导入**（已有别的电脑的凭据时）：`POST /api/sprite/set-token`，body `{"token":"…","fp":"…"}`。
+- **代理注意**：如果系统里设置了 `HTTP_PROXY/HTTPS_PROXY` 而代理本身不可用，卖家精灵请求会直接 `ECONNREFUSED 127.0.0.1:<代理端口>`。本项目已把卖家精灵请求改成**独立 https Agent 直连**（绕过系统代理），所以代理挂了不影响卖家精灵；但其它走全局代理的请求仍会受影响，建议把代理软件恢复正常。
+- **常见报错**：
+  | 现象 | 原因 / 处理 |
+  |---|---|
+  | `TOKEN expired. please sign out and login again.` | token 过期 → 重新扫码 |
+  | `WeChat login is only available in Chinese` | 客户端 `language` 不是 `cn`（内置实现已固定 cn） |
+  | `r is not defined` | 老版本 bug，v1.4.0 之后的 commit 已修 → 更新代码并重启 ERP |
+  | `fetch failed` / `ECONNREFUSED` | 系统代理不可用 → 更新到已直连的版本，或修好代理 |
+
+### 方式 B（推荐备选）：在采集浏览器安装并登录卖家精灵扩展，自动同步
 1. 在第 6 节启动的**采集浏览器**（Edge 或 Chrome 均可）中，打开扩展商店搜索并安装官方 **「卖家精灵 SellerSprite」** 扩展（同时兼容 Edge 商店版 `ecanjpklimgeijdcdpdfoooofephbbln` 与 Chrome 商店版 `lnbmbgocenenhhhdojdielgnmeflbnfb`，无需写死 ID）。
 2. 在采集浏览器中登录卖家精灵账号（也可调 `POST /api/sprite/open-login` 自动打开登录页）。
 3. 触发同步并验证：
@@ -187,7 +229,7 @@ $st.hasToken; $st.tokenValid; $st.accounts; $st.usable      # 期望 True / True
 Invoke-RestMethod http://127.0.0.1:3088/api/sprite/sync-token -Method POST -Body '{}' -ContentType 'application/json'
 ```
 
-### 方式 B（免装卖家精灵扩展）：直接导入 Token / 复用其他已登录电脑的 `ss-auth.json`
+### 方式 C（免装卖家精灵扩展）：直接导入 Token / 复用其他已登录电脑的 `ss-auth.json`
 如果当前电脑不想装卖家精灵扩展，可直接把已登录电脑 `%USERPROFILE%\.zying-erp\data\ss-auth.json` 的内容提交给接口：
 ```powershell
 $b = @{ token = '<user.token>'; fp = '<fp.value>' } | ConvertTo-Json

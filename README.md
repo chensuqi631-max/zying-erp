@@ -37,5 +37,6 @@
 - **商品库主存储是 SQLite**：`%USERPROFILE%\.zying-erp\data\products.db`（Node 内置 `node:sqlite`，无原生依赖）；早期版本用的 `products.json` 已不再作为主存储。
 - **不含**任何 token / cookie / 账号密码 / 真实店铺数据 —— 这些属于用户数据，由用户自己首次登录/采集生成。
 - 数据目录（安装后生成）：`%USERPROFILE%\.zying-erp\data`，**整个目录才是完整数据**，备份就拷它。
+- **卖家精灵数据接口**：装好后在插件「⚙️ 设置」或扩展面板「设置」里点 **「📱 扫码登录卖家精灵」**，微信扫码即可自动获取并验证 Token（无需安装卖家精灵扩展、不用开浏览器）；凭据存 `~/.zying-erp/data/ss-auth.json`，48 小时有效，过期重新扫码即可。本地配置细节见 [INSTALL-AGENT.md](INSTALL-AGENT.md) 的 5.5 节。
 - 采集浏览器必须是 **headed**（headless 会被 Amazon 风控）。
 - 许可：**MIT**，见 `LICENSE`；不需要授权文件，也不做设备绑定或功能锁。
