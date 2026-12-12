@@ -20,27 +20,18 @@ const collectReportsMod = require('./modules/collect-reports.js');
 let lastLinksResult = null;      // 多链接采集的异步结果（供 GET /api/collect/links-result 取）
 /* ★ 2026-12-12 启动时探测系统代理：代理端口不可连就清掉代理环境变量。
  *   否则 undici/fetch 会一直走死代理，表现为 BG / ifast / 智赢 / 卖家精灵全部 "fetch failed"。 */
-(function disableDeadProxyOnce() {
+/* ★ 2026-12-12 外网请求统一直连：本机代理一旦失效，undici/fetch 会全局走死代理，
+ *   表现就是 BG / ifast / 智赢 / 卖家精灵 全部 "fetch failed"（实测 127.0.0.1:7892 挂掉时）。
+ *   这里在启动最早期同步清掉代理环境变量（在任何 fetch 之前），需要代理时设 ZYING_KEEP_PROXY=1。
+ */
+(function disableProxyEnv() {
   try {
-    const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
-    if (!proxy) return;
-    const u = new URL(proxy);
-    const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
-    const s = require('net').connect({ host: u.hostname, port });
-    let done = false;
-    const finish = function (alive) {
-      if (done) return; done = true;
-      try { s.destroy(); } catch (e) {}
-      if (!alive) {
-        ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy']
-          .forEach(function (k) { delete process.env[k]; });
-        console.warn('[net] 系统代理 ' + proxy + ' 不可用 → 已禁用代理，外网请求改直连');
-      }
-    };
-    s.setTimeout(1500);
-    s.on('connect', function () { finish(true); });
-    s.on('timeout', function () { finish(false); });
-    s.on('error', function () { finish(false); });
+    if (String(process.env.ZYING_KEEP_PROXY || '') === '1') return;
+    const keys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+    const had = keys.filter(function (k) { return !!process.env[k]; }).map(function (k) { return k + '=' + String(process.env[k] || ''); });
+    if (!had.length) return;
+    keys.forEach(function (k) { delete process.env[k]; });
+    console.warn('[net] 已禁用系统代理（' + had.join(', ') + '）→ 外网请求全部直连；需要代理请设 ZYING_KEEP_PROXY=1');
   } catch (e) {}
 })();
 let lastAsyncResult = null;      // ★ 2026-11-18 跟卖/品牌/批量（HTTP）后台结果（供 /api/collect/async-result 取）
@@ -17283,6 +17274,80 @@ const opHandler = (req, res) => {
             .split(',').map((x) => x.trim().toLowerCase())
             .filter((x) => /^[a-z]{2}$/.test(x)).slice(0, 12);
           if (!sites.length) return send(200, { ok: false, error: '缺少 sites' });
+          /* ★ 2026-12-12 面板基础数据全部改为「HTTP 实时解析 Amazon 页面」（与官方页面一致），
+           *   多站点并发抓取（默认 5 并发，环境变量 ZYING_HTTP_CONC 可调）+ 60 秒短缓存。
+           *   串行时 6 站点约 12~18s；并发 + 缓存后首次约 2~4s，60s 内重复打开几乎瞬时。 */
+          if (String(url.searchParams.get('src') || 'http') !== 'sprite') {
+            const CONC_H = Math.max(1, Math.min(8, Number(process.env.ZYING_HTTP_CONC) || 6));
+            const HTTP_TTL_MS = Math.max(30000, Number(process.env.ZYING_HTTP_TTL_MS) || 10 * 60 * 1000); // 10 分钟陈旧缓存 + 后台刷新
+            const mkRow = (dp, ts) => {
+              const row = {
+                price: dp.price != null ? dp.price : null,
+                currency: dp.currency || null,
+                rankParent: dp.rankParent != null ? dp.rankParent : null,
+                rankChild: dp.rankChild != null ? dp.rankChild : null,
+                rankFromParent: false,
+                fulfill: dp.fulfill || null,
+                amazonSell: !!dp.amazonSell,
+                sellerId: dp.sellerId || null,
+                seller: dp.mainSeller || null,
+                brand: dp.brand || null,
+                unavailable: !!dp.unavailable,
+                bsr: (dp.bsr || []).slice(0, 3),
+                source: 'http',
+                ms: ts ? (Date.now() - ts) : null,
+              };
+              if (row.rankParent == null) row.noRank = !row.unavailable;
+              return row;
+            };
+            const t0h = Date.now();
+            global.__zypHttpSites = global.__zypHttpSites || new Map();
+            const hcache = global.__zypHttpSites;
+            const itemsH = {};
+            const queue = sites.slice();
+            const nowH = Date.now();
+            const worker = async () => {
+              while (queue.length) {
+                const st = queue.shift();
+                const key = asin + '|' + st;
+                const hit = hcache.get(key);
+                if (hit) {
+                  const age = nowH - hit.at;
+                  if (age < HTTP_TTL_MS) {
+                    /* 10 分钟内直接用缓存；超过 60 秒在后台刷新，前台不等 */
+                    itemsH[st] = Object.assign({}, hit.v, { cached: true, ageMs: age });
+                    if (age > 60000) {
+                      (async () => {
+                        try {
+                          const dp2 = await Promise.race([
+                            fetchAndParseDetailHttp(asin, st, { fresh: true }),
+                            new Promise((r) => setTimeout(() => r(null), 10000)),
+                          ]);
+                          if (dp2) hcache.set(key, { at: Date.now(), v: mkRow(dp2, null) });
+                        } catch (e) {}
+                      })();
+                    }
+                    continue;
+                  }
+                }
+                const ts = Date.now();
+                let dp = null;
+                try {
+                  dp = await Promise.race([
+                    fetchAndParseDetailHttp(asin, st, { fresh: true }),
+                    new Promise((r) => setTimeout(() => r(null), 8000)),
+                  ]);
+                } catch (e) { dp = null; }
+                let row;
+                if (dp) row = mkRow(dp, ts);
+                else row = { error: 'HTTP 解析失败（验证页/无 Cookie）', source: 'http', ms: Date.now() - ts };
+                hcache.set(key, { at: Date.now(), v: row });
+                itemsH[st] = row;
+              }
+            };
+            await Promise.all(Array.from({ length: Math.max(1, Math.min(CONC_H, sites.length)) }, worker));
+            return send(200, { ok: true, asin, source: 'http', concurrency: CONC_H, ms: Date.now() - t0h, items: itemsH });
+          }
           const nowMs = Date.now();
           const TTL = 30 * 60 * 1000;
           const NEG_TTL = 5 * 60 * 1000;
@@ -18289,6 +18354,31 @@ const opHandler = (req, res) => {
       }
 
       // 面板补全更新 (对已入库商品重新读插件面板, 全程 CDP, 修正品牌/商标/排名/销量)
+
+      /* ★ 2026-12-12 单个商品的 HTTP 真实数据探测（面板核对用）：
+       *   GET /api/products/http-probe?asin=B0XXXXXXXX&sites=uk,de,fr
+       *   逐站点实时抓 Amazon /dp/ 页面并解析，返回价格/大排名/配送/卖家等「官方页面数据」。 */
+      if (p === '/api/products/http-probe' && req.method === 'GET') {
+        try {
+          const asin = String(url.searchParams.get('asin') || '').trim().toUpperCase();
+          if (!/^[A-Z0-9]{10}$/.test(asin)) return send(200, { ok: false, error: 'ASIN 不合法' });
+          const sites = String(url.searchParams.get('sites') || 'uk').split(',').map((x) => x.trim().toLowerCase()).filter((x) => /^[a-z]{2}$/.test(x)).slice(0, 8);
+          const out = {};
+          for (const st of sites) {
+            const t0 = Date.now();
+            let dp = null;
+            try { dp = await fetchAndParseDetailHttp(asin, st, { fresh: true }); } catch (e) { dp = null; }
+            out[st] = dp ? {
+              ok: true, ms: Date.now() - t0,
+              price: dp.price, currency: dp.currency, unavailable: !!dp.unavailable,
+              rankParent: dp.rankParent, rankChild: dp.rankChild, bsr: (dp.bsr || []).slice(0, 3),
+              fulfill: dp.fulfill, amazonSell: !!dp.amazonSell, sellerId: dp.sellerId || null,
+              brand: dp.brand || null, title: dp.title ? String(dp.title).slice(0, 70) : null,
+            } : { ok: false, ms: Date.now() - t0, error: 'HTTP 解析失败（可能触发验证页/无 Cookie）' };
+          }
+          return send(200, { ok: true, asin, at: new Date().toISOString(), sites: out });
+        } catch (e) { return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
+      }
 
       /* ★ 2026-12-12 卖家精灵 vs HTTP 基准对照：抽查 N 个商品，比较
        *   卖家精灵返回的 price / rankParent / fulfill 与「实时解析 Amazon /dp/ 页面」是否一致。 */
