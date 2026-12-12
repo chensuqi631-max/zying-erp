@@ -17253,6 +17253,11 @@ const opHandler = (req, res) => {
                 cache.set(key, { at: nowMs, v: items[st] });
                 return;
               }
+              /* ★ 2026-12-12 主人要求：面板基础数据只用【卖家精灵】实时接口，不再回退智赢接口 / Amazon HTML / 本地库。
+               *   卖家精灵没数据就如实返回 misses，不再用别家数据「补」成看似完整的一行。 */
+              items[st] = { error: '卖家精灵无该站数据', source: 'sellersprite-miss', noRank: true, at: new Date().toISOString() };
+              cache.set(key, { at: nowMs, v: items[st] });
+              return;
               /* ★ 2026-11-24 并行请求 + 2.5s 上限 + 本地库兜底，6 站点总耗时从 15s 降到 ~2.5s */
               const __raw = await zyStandalone.moreAboutAsinRaw([asin], st, { gapMs: 0, retries: 0, timeoutMs: 2500, skipSprite: true }).catch(() => null);
               const rec = (__raw && __raw.data && __raw.data[asin]) || null;
