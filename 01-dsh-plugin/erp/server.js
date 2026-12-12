@@ -2604,9 +2604,26 @@ async function startUserCollectBrowser() {
   const ext = collectExtDir();
   const args = ['--remote-debugging-port=' + CDP_PORT_USER, '--user-data-dir=' + profile,
     '--no-first-run', '--no-default-browser-check', '--disable-features=DisableLoadExtensionCommandLineSwitch'];
+  /* ★ 2026-12-09 采集浏览器隐藏模式（供 AI 安装时配置，避免卖家精灵 Token 续期反复弹窗）：
+   *   ZYING_COLLECT_BROWSER_MODE=minimized(默认) | offscreen | visible
+   *   · minimized：Start-Process -WindowStyle Minimized + --start-minimized（任务栏最小化，不打扰）
+   *   · offscreen：--window-position=-32000,-32000（仍是有头，风控更友好，但完全离屏）
+   *   · visible：老行为，每次拉起都是可见窗口（调试/首次登录卖家精灵时用）
+   *   该变量在 ERP 进程启动时读取一次；改完需重启 3088 生效。 */
+  const __cbMode = String(process.env.ZYING_COLLECT_BROWSER_MODE || 'minimized').toLowerCase();
+  let __cbHideWindow = false;
+  if (__cbMode === 'visible') {
+    /* 保持可见（老行为） */
+  } else if (__cbMode === 'offscreen') {
+    args.push('--window-position=-32000,-32000');
+    __cbHideWindow = true;
+  } else {
+    args.push('--start-minimized');
+    __cbHideWindow = true;
+  }
   if (ext) args.push('--load-extension=' + ext);
   args.push('https://www.amazon.co.uk/');
-  const ps = 'Start-Process -FilePath ' + JSON.stringify(exe) + ' -ArgumentList @(' + args.map((a) => JSON.stringify(a)).join(',') + ')';
+  const ps = 'Start-Process -FilePath ' + JSON.stringify(exe) + ' -ArgumentList @(' + args.map((a) => JSON.stringify(a)).join(',') + ')' + (__cbHideWindow ? ' -WindowStyle Minimized' : '');
   await new Promise((resolve) => {
     require('child_process').execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 25000 }, () => resolve());
   });

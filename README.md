@@ -6,7 +6,7 @@
 
 | 你是谁 | 先读 |
 |---|---|
-| **AI Agent，负责安装** | [INSTALL-AGENT.md](INSTALL-AGENT.md) —— 可从上到下直接执行（含验收清单、故障表、硬规则） |
+| **AI Agent，负责安装** | [INSTALL-AGENT.md](INSTALL-AGENT.md) —— 可从上到下直接执行（含验收清单、故障表、硬规则；**6.3 节必须配置**：采集浏览器不弹窗、后端后台静默） |
 | AI Agent，负责开发/改代码 | [AGENTS.md](AGENTS.md) → [ARCHITECTURE.md](ARCHITECTURE.md) → [docs/](docs/) |
 | 人，第一次用 | [INSTALL-AGENT.md](INSTALL-AGENT.md) 第 1–7 节 → [docs/operations/runbook.md](docs/operations/runbook.md) |
 | 想了解数据/接口 | [docs/generated/api-reference.md](docs/generated/api-reference.md)、[docs/generated/db-schema.md](docs/generated/db-schema.md) |

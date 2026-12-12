@@ -229,6 +229,54 @@ Start-Process $edge -ArgumentList @(
 
 验收：打开任意 Amazon 商品详情页 → 右侧出现 **🍟 圆球**（默认收起，点开是面板）。
 
+### 6.3 采集浏览器「不弹窗」与后端「后台静默」（AI 安装时必须配置）
+
+搞薯条会在两种情况下**自动拉起采集浏览器**：卖家精灵 Token 快到期自动续期（48h TTL，提前 4h）、以及面板里点「获取 Token / 登录卖家精灵」。如果每次都以普通窗口启动，用户会被反复弹窗打扰。安装时请配好下面两项，并把结论写进给用户的说明。
+
+**① 采集浏览器启动模式**（环境变量，由 ERP 进程读取，改完要重启 ERP）
+
+| `ZYING_COLLECT_BROWSER_MODE` | 行为 | 适用 |
+|---|---|---|
+| `minimized`（**默认**） | 每次拉起都是**任务栏最小化**窗口（`--start-minimized` + `-WindowStyle Minimized`） | 日常使用，不打扰用户 |
+| `offscreen` | 窗口放在 `-32000,-32000`（**有头但完全离屏**，风控更友好） | 想彻底看不见窗口 |
+| `visible` | 老行为：完整可见窗口 | 首次登录卖家精灵 / 排查问题 |
+
+Windows 持久化（当前用户，重启后仍生效）：
+
+```powershell
+[Environment]::SetEnvironmentVariable('ZYING_COLLECT_BROWSER_MODE','minimized','User')
+```
+
+> 注意：**不要**用 `--headless` 代替。采集浏览器必须是有头（headed）的，否则 Amazon 风控与卖家精灵登录都会失败；「不弹窗」靠最小化/离屏，不靠无头。
+
+**② 后端（网关 3088）后台运行，不弹终端**
+
+- 插件自带启动器 `lib/erp-launcher.js` 已经是 `detached + windowsHide + stdio:'ignore' + unref()`，**正常由 DSH 拉起时不会出现控制台窗口**；此时 `3088` 的监听进程就是 `DeepSeek Harness.exe` 本体（验证：`Get-NetTCPConnection -LocalPort 3088` 的 OwningProcess 是 DSH）。
+- 如果你是**手动**启动 ERP（例如自己写脚本），务必用隐藏方式并落日志，不要留一个黑窗口：
+
+```powershell
+$pkg = '<你的安装目录>'
+Start-Process -FilePath 'node' -ArgumentList @('erp/server.js','3088') `
+  -WorkingDirectory (Join-Path $pkg 'erp') -WindowStyle Hidden `
+  -RedirectStandardOutput (Join-Path $pkg 'erp/logs/erp.out.log') `
+  -RedirectStandardError  (Join-Path $pkg 'erp/logs/erp.err.log')
+```
+
+- 日志目录不存在时先 `New-Item -ItemType Directory -Force (Join-Path $pkg 'erp/logs')`；出问题先看这两个日志，别去翻有没有窗口。
+
+**③ 验收（装完必须逐项确认）**
+
+```powershell
+# 只应存在一个采集浏览器、且 CDP 可用
+Invoke-RestMethod http://127.0.0.1:9222/json/version
+(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" |
+  Where-Object { $_.CommandLine -like '*remote-debugging-port=9222*' }).Count   # 1
+# 后端健康
+(Invoke-RestMethod http://127.0.0.1:3088/api/health).ok                        # True
+```
+
+**④ 给用户的说明里要写清**：采集浏览器会常驻（最小化/离屏），**关掉它就采不了页**；它由插件按需拉起，不需要用户自己点。若用户希望「完全看不见」，把上面的环境变量改成 `offscreen` 后重启 ERP。
+
 ---
 
 ## 7. 验收清单（必须全过）
@@ -288,8 +336,9 @@ Invoke-RestMethod 'http://127.0.0.1:3088/api/products?limit=5&sellState=sellable
 1. 三件套版本：插件 `zying-erp` 1.4.0（MIT）、扩展 2.11.27、ERP 端口 3088（Node.js >= 22.5.0）。
 2. 数据目录位置：`%USERPROFILE%\.zying-erp\data`（商品库是其中的 `products.db`，**整个目录才是完整数据**，备份就拷它）。
 3. 智赢店铺可用数 / token 状态。
-4. 采集浏览器必须保持这个窗口开着（关了就采不了页）。
-5. 重启矩阵：改 `erp/*.js` → 重启 ERP；改 `lib/client.js` → 重启 DSH；改扩展 → 重载扩展 + F5。
+4. 采集浏览器会常驻（默认**任务栏最小化**，可用 `ZYING_COLLECT_BROWSER_MODE=offscreen` 改成完全离屏）；**关掉它就采不了页**，但它由插件按需拉起，不需要用户自己点。
+5. ERP（网关 3088）默认由 DSH 插件在后台拉起，**不显示控制台窗口**；手动启动时请用 6.3 里的隐藏方式 + 日志文件。
+6. 重启矩阵：改 `erp/*.js` → 重启 ERP；改 `lib/client.js` → 重启 DSH；改扩展 → 重载扩展 + F5。
 
 ---
 
