@@ -4888,6 +4888,60 @@ async function syncSellerSpriteTokenFromBrowser(opts) {
     const user = extracted && extracted.__SIGN_IN_USER;
     const fp = extracted && extracted.__FP;
     if (!user || !user.token || !fp || !fp.value) {
+      /* ★ 2026-12-12 兜底：扩展 storage 里没 token 但【网页版已登录】时，
+       *   用页面 cookie 里的 token 调官方扩展续期接口 /v2/extension/tk/signin 换可用 token。
+       *   （实测：网页 token 直接打数据接口会 TOKEN expired，但走续期接口能换到有效扩展 token） */
+      try {
+        const pageTgt = (targets || []).find((t) => t && t.type === 'page' && /sellersprite\.com/i.test(String(t.url || '')));
+        if (pageTgt && pageTgt.webSocketDebuggerUrl) {
+          const cookieStr = await new Promise((resolve) => {
+            let ws = null;
+            try { ws = new WebSocket(pageTgt.webSocketDebuggerUrl); } catch (e) { return resolve(''); }
+            const timer = setTimeout(() => { try { ws.close(); } catch (e) {} resolve(''); }, 12000);
+            ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'document.cookie', returnByValue: true } }));
+            ws.onmessage = (ev) => {
+              let m = null; try { m = JSON.parse(ev.data); } catch (e) {}
+              if (m && m.id === 1) { clearTimeout(timer); try { ws.close(); } catch (e) {} resolve((m.result && m.result.result && m.result.result.value) || ''); }
+            };
+            ws.onerror = () => { clearTimeout(timer); resolve(''); };
+          });
+          const ck = {};
+          String(cookieStr || '').split(';').forEach((x) => { const i = x.indexOf('='); if (i > 0) ck[x.slice(0, i).trim()] = x.slice(i + 1); });
+          let webToken = '';
+          try { webToken = JSON.parse(Buffer.from(decodeURIComponent(ck['rank-login-user-info'] || '').replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')).token || ''; } catch (e) {}
+          const webFp = ck['_fp'] || '';
+          if (webToken) {
+            const Q = 'version=5.0.7&language=cn&extension=ecanjpklimgeijdcdpdfoooofephbbln&source=extension';
+            const r2 = await new Promise((resolve) => {
+              const rq = require('https').request({ hostname: 'www.sellersprite.com', path: '/v2/extension/tk/signin?' + Q, method: 'GET', headers: {
+                'Auth-Token': webToken, 'Auth-FP': webFp, 'Random-Token': require('crypto').randomUUID(),
+                'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
+                timeout: 20000, agent: new (require('https').Agent)({ keepAlive: false }) }, (res) => {
+                let d = ''; res.on('data', (c) => d += c); res.on('end', () => { let j = null; try { j = JSON.parse(d); } catch (e) {} resolve(j); });
+              });
+              rq.on('timeout', () => { rq.destroy(); resolve(null); });
+              rq.on('error', () => resolve(null));
+              rq.end();
+            });
+            const u2 = r2 && r2.data;
+            const tok2 = u2 && (u2.token || (u2.user && u2.user.token));
+            if (tok2) {
+              const su = Object.assign({}, u2, { token: tok2 });
+              delete su['k-token'];
+              sellerSprite.saveAuth({ user: su, fp: { value: webFp || spriteApiFp(), expire: Date.now() + 48 * 3600 * 1000 } });
+              const probe2 = await sellerSprite.fetchAsins(['B0GSGVJ4FX'], 'uk', { timeoutMs: 12000 }).catch(() => ({ ok: false }));
+              const ok2 = !!(probe2 && probe2.ok);
+              if (ok2) { spriteGuardState.lastAutoSyncOk = true; spriteGuardState.lastError = null; spriteGuardState.warning = null; try { _spriteCircuitOpenUntil = 0; _spriteLastErr = null; } catch (e) {} }
+              return { ok: ok2, synced: true, via: 'web-token-renewal', liveOk: ok2,
+                liveCount: probe2 && probe2.items ? Object.keys(probe2.items).length : 0,
+                liveError: ok2 ? null : ((probe2 && probe2.error) || null),
+                status: sellerSprite.status(),
+                message: ok2 ? ('✓ 已用网页登录态换取并验证卖家精灵 Token（' + (su.nickname || '') + '）')
+                  : '⚠ 已换取 Token 但接口校验失败，请重新登录卖家精灵' };
+            }
+          }
+        }
+      } catch (eWeb) {}
       const noExt = installedSsIds.length === 0 && !extTargets.some((t) => KNOWN_SS_IDS.some((id) => String(t.url || '').includes(id)));
       const err = noExt
         ? '当前采集浏览器未安装卖家精灵扩展（请先在采集浏览器 Edge/Chrome 商店安装“卖家精灵”并登录，再点获取；或通过 POST /api/sprite/set-token 手动导入 Token）'
@@ -18210,6 +18264,53 @@ const opHandler = (req, res) => {
       }
 
       // 面板补全更新 (对已入库商品重新读插件面板, 全程 CDP, 修正品牌/商标/排名/销量)
+
+      /* ★ 2026-12-12 数据准确性抽查：用「HTTP 解析 Amazon /dp/ 页面」当基准，抽查商品库里
+       *   price / rankParent / fulfill 与基准是否一致。GET/POST /api/products/verify-sites?limit=100&sites=uk,de */
+      if (p === '/api/products/verify-sites' && (req.method === 'GET' || req.method === 'POST')) {
+        try {
+          const limit = Math.max(1, Math.min(300, Number((req.method === 'POST' ? j.limit : url.searchParams.get('limit')) || 50)));
+          const sitesArg = String((req.method === 'POST' ? j.sites : url.searchParams.get('sites')) || '').split(',').map((x) => x.trim().toLowerCase()).filter((x) => /^[a-z]{2}$/.test(x));
+          const pool = products.filter((x) => x && /^[A-Z0-9]{10}$/.test(String(x.asin || '')) && (!sitesArg.length || sitesArg.includes(String(x.site || '').toLowerCase())));
+          if (!pool.length) return send(200, { ok: true, checked: 0, note: '没有可抽查的商品' });
+          /* 均匀抽样，避免全是同一批时间/站点 */
+          const step = Math.max(1, Math.floor(pool.length / limit));
+          const picked = [];
+          for (let i = 0; i < pool.length && picked.length < limit; i += step) picked.push(pool[i]);
+          const out = { ok: true, requested: limit, picked: picked.length, checked: 0, matched: 0, parseFailed: 0, fields: { price: 0, rankParent: 0, fulfill: 0 }, mismatches: [], samples: [] };
+          for (const it of picked) {
+            const st = String(it.site || 'uk').toLowerCase();
+            let dp = null;
+            try {
+              dp = await fetchAndParseDetailHttp(it.asin, st, { fresh: true });
+            } catch (e) { dp = null; }
+            out.checked++;
+            if (!dp) { out.parseFailed++; if (out.samples.length < 10) out.samples.push({ asin: it.asin, site: st, error: 'HTTP 解析失败/挑战页' }); continue; }
+            const issues = [];
+            const dbPrice = it.price != null ? Number(it.price) : null;
+            const httpPrice = dp.price != null ? Number(dp.price) : null;
+            if (dbPrice != null && httpPrice != null && Math.abs(dbPrice - httpPrice) > Math.max(0.02, httpPrice * 0.01)) issues.push('price');
+            const dbRank = it.rankParent != null ? Number(it.rankParent) : null;
+            const httpRank = dp.rankParent != null ? Number(dp.rankParent) : null;
+            if (dbRank != null && httpRank != null && dbRank !== httpRank) issues.push('rankParent');
+            const dbFul = it.fulfill ? String(it.fulfill).toUpperCase() : null;
+            const httpFul = dp.fulfill ? String(dp.fulfill).toUpperCase() : null;
+            if (dbFul && httpFul && dbFul !== httpFul) issues.push('fulfill');
+            if (!issues.length) out.matched++;
+            else {
+              issues.forEach((f) => { out.fields[f]++; });
+              out.mismatches.push({ asin: it.asin, site: st, issues,
+                db: { price: dbPrice, rankParent: dbRank, fulfill: dbFul, bgStatus: it.bgStatus || null },
+                http: { price: httpPrice, rankParent: httpRank, fulfill: httpFul } });
+            }
+            if (out.samples.length < 10) out.samples.push({ asin: it.asin, site: st, dbPrice, httpPrice, dbRank, httpRank, issues });
+            await new Promise((r) => setTimeout(r, 350));
+          }
+          out.accuracy = out.checked ? Math.round(((out.matched / out.checked) * 1000)) / 10 : null;
+          out.at = new Date().toISOString();
+          return send(200, out);
+        } catch (e) { return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
+      }
 
       /* ★ 2026-12-12 商品库健康度 + 一键清理（主人要求：超过阈值提示、可清理过期/不可售数据） */
       if (p === '/api/products/health' && req.method === 'GET') {
