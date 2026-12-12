@@ -4771,7 +4771,11 @@ async function syncSellerSpriteTokenFromBrowser(opts) {
       setSpriteFailureWarning(err);
       return { ok: false, synced: false, liveOk: false, error: err, warning: spriteGuardState.warning, status: sellerSprite.status(), autoRefresh: getSpriteGuardSummary() };
     }
-    const SS_EXT_ID = 'ecanjpklimgeijdcdpdfoooofephbbln';
+    /* ★ 2026-12-12 跨设备适配：支持 Edge 商店版 + Chrome 商店版 + 任意已加载卖家精灵扩展动态发现，不再硬编码单一 ID 弹出“无法访问”页 */
+    const KNOWN_SS_IDS = [
+      'ecanjpklimgeijdcdpdfoooofephbbln', // Edge 商店版 SellerSprite
+      'lnbmbgocenenhhhdojdielgnmeflbnfb', // Chrome 商店版 SellerSprite
+    ];
     const fetchCdpList = (port) => new Promise((res) => {
       http.get({ host: '127.0.0.1', port, path: '/json/list', timeout: 2500 }, (r) => {
         let d = ''; r.on('data', (c) => d += c);
@@ -4787,57 +4791,92 @@ async function syncSellerSpriteTokenFromBrowser(opts) {
       }
     }
     if (!Array.isArray(targets)) {
-      const err = '未检测到运行中的采集浏览器（CDP 未就绪），请先打开浏览器并登录卖家精灵后重试';
+      try {
+        const ens = await ensureCollectBrowser('/api/sprite/sync-token');
+        if (ens && ens.ok && ens.port) { port = ens.port; targets = await fetchCdpList(port); }
+      } catch (e) {}
+    }
+    if (!Array.isArray(targets)) {
+      const err = '未检测到运行中的采集浏览器（CDP 未就绪），请先运行 setup-env.ps1 启动采集浏览器并登录卖家精灵，或调用 POST /api/sprite/set-token 手动写入 Token';
       setSpriteFailureWarning(err);
       return { ok: false, error: err, warning: spriteGuardState.warning, status: sellerSprite.status(), autoRefresh: getSpriteGuardSummary() };
     }
-    const findSsTarget = (list) => (list || []).find((t) =>
-      t && t.webSocketDebuggerUrl && String(t.url || '').includes('chrome-extension://' + SS_EXT_ID)
-    );
-    let target = findSsTarget(targets);
-    let tempTabId = null;
-    if (!target) {
-      const wakeBody = await new Promise((res) => {
-        const req2 = http.request({
-          host: '127.0.0.1', port,
-          path: '/json/new?' + encodeURIComponent('chrome-extension://' + SS_EXT_ID + '/manifest.json'),
-          method: 'PUT', timeout: 5000 }, (r) => { let d = ''; r.on('data', (c) => d += c); r.on('end', () => res(d)); });
-        req2.on('error', () => res('')); req2.on('timeout', () => { req2.destroy(); res(''); });
-        req2.end();
-      });
-      try { const wt = JSON.parse(wakeBody); if (wt && wt.id) tempTabId = wt.id; } catch (e) {}
-      await new Promise((r) => setTimeout(r, 1500));
-      targets = await fetchCdpList(port);
-      target = findSsTarget(targets);
-    }
+    const evalStorageFromTarget = async (tgt) => {
+      if (!tgt || !tgt.webSocketDebuggerUrl) return null;
+      const c = await cdpConnect(tgt.webSocketDebuggerUrl).catch(() => null);
+      if (!c) return null;
+      try {
+        const ev = await c.send('Runtime.evaluate', {
+          expression: "new Promise(r => (typeof chrome!=='undefined' && chrome.storage && chrome.storage.local) ? chrome.storage.local.get(['__SIGN_IN_USER','__FP','__SIGN_IN_USER_TS'], d => r(d || {})) : r(null))",
+          awaitPromise: true,
+          returnByValue: true });
+        const val = (ev && ev.result && ev.result.value) || null;
+        if (val && val.__SIGN_IN_USER && val.__SIGN_IN_USER.token && val.__FP && val.__FP.value) return val;
+      } catch (e) {} finally {
+        try { c.ws.close(); } catch (e) {}
+      }
+      return null;
+    };
+    const extTargets = (targets || []).filter((t) => t && t.webSocketDebuggerUrl && String(t.url || '').startsWith('chrome-extension://'));
+    extTargets.sort((a, b) => {
+      const aKnown = KNOWN_SS_IDS.some((id) => String(a.url || '').includes(id)) ? 0 : 1;
+      const bKnown = KNOWN_SS_IDS.some((id) => String(b.url || '').includes(id)) ? 0 : 1;
+      return aKnown - bKnown;
+    });
     let extracted = null;
-    try {
-      if (target && target.webSocketDebuggerUrl) {
-        const c = await cdpConnect(target.webSocketDebuggerUrl);
-        try {
-          const ev = await c.send('Runtime.evaluate', {
-            expression: "new Promise(r => chrome.storage.local.get(['__SIGN_IN_USER','__FP','__SIGN_IN_USER_TS'], d => r(d || {})))",
-            awaitPromise: true,
-            returnByValue: true });
-          extracted = (ev && ev.result && ev.result.value) || null;
-        } finally {
-          try { c.ws.close(); } catch (e) {}
+    for (const tgt of extTargets) {
+      extracted = await evalStorageFromTarget(tgt);
+      if (extracted) break;
+    }
+    const installedSsIds = [];
+    if (!extracted) {
+      const localApp = process.env.LOCALAPPDATA || '';
+      const extRoots = [
+        path.join(localApp, 'Microsoft', 'Edge', 'User', 'Default', 'Extensions'),
+        path.join(localApp, 'Microsoft', 'Edge', 'User Data', 'Default', 'Extensions'),
+        path.join(localApp, 'Google', 'Chrome', 'User Data', 'Default', 'Extensions'),
+      ];
+      for (const id of KNOWN_SS_IDS) {
+        if (extRoots.some((dir) => { try { return fs.existsSync(path.join(dir, id)); } catch (e) { return false; } })) {
+          installedSsIds.push(id);
         }
       }
-    } finally {
-      if (tempTabId) {
-        await new Promise((res) => {
-          http.get({ host: '127.0.0.1', port, path: '/json/close/' + encodeURIComponent(tempTabId), timeout: 2000 }, () => res())
-            .on('error', () => res());
-        });
+      for (const id of installedSsIds) {
+        let tempTabId = null;
+        try {
+          const wakeBody = await new Promise((res) => {
+            const req2 = http.request({
+              host: '127.0.0.1', port,
+              path: '/json/new?' + encodeURIComponent('chrome-extension://' + id + '/manifest.json'),
+              method: 'PUT', timeout: 5000 }, (r) => { let d = ''; r.on('data', (c) => d += c); r.on('end', () => res(d)); });
+            req2.on('error', () => res('')); req2.on('timeout', () => { req2.destroy(); res(''); });
+            req2.end();
+          });
+          try { const wt = JSON.parse(wakeBody); if (wt && wt.id) tempTabId = wt.id; } catch (e) {}
+          await new Promise((r) => setTimeout(r, 1500));
+          const list2 = await fetchCdpList(port);
+          const tgt2 = (list2 || []).find((t) => t && t.webSocketDebuggerUrl && String(t.url || '').includes('chrome-extension://' + id));
+          extracted = await evalStorageFromTarget(tgt2);
+        } finally {
+          if (tempTabId) {
+            await new Promise((res) => {
+              http.get({ host: '127.0.0.1', port, path: '/json/close/' + encodeURIComponent(tempTabId), timeout: 2000 }, () => res())
+                .on('error', () => res());
+            });
+          }
+        }
+        if (extracted) break;
       }
     }
     const user = extracted && extracted.__SIGN_IN_USER;
     const fp = extracted && extracted.__FP;
     if (!user || !user.token || !fp || !fp.value) {
-      const err = '未获取到卖家精灵 Token，请确认已在采集浏览器中安装并登录卖家精灵插件（或打开 sellersprite.com 登录）后再试';
+      const noExt = installedSsIds.length === 0 && !extTargets.some((t) => KNOWN_SS_IDS.some((id) => String(t.url || '').includes(id)));
+      const err = noExt
+        ? '当前采集浏览器未安装卖家精灵扩展（请先在采集浏览器 Edge/Chrome 商店安装“卖家精灵”并登录，再点获取；或通过 POST /api/sprite/set-token 手动导入 Token）'
+        : '未获取到卖家精灵 Token，请确认已在采集浏览器中登录卖家精灵插件后再试';
       setSpriteFailureWarning(err);
-      return { ok: false, error: err, warning: spriteGuardState.warning, status: sellerSprite.status(), autoRefresh: getSpriteGuardSummary() };
+      return { ok: false, extensionMissing: noExt, error: err, warning: spriteGuardState.warning, status: sellerSprite.status(), autoRefresh: getSpriteGuardSummary() };
     }
     const savedStatus = sellerSprite.saveAuth({ user, fp });
     const probe = await sellerSprite.fetchAsins(['B0GSGVJ4FX'], 'uk', { timeoutMs: 8000 }).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
@@ -19140,8 +19179,24 @@ const opHandler = (req, res) => {
       }
       if (p === '/api/sprite/open-login' && req.method === 'POST') {
         try {
+          await ensureCollectBrowser('/api/sprite/open-login').catch(() => null);
           await hcWatchOpen('https://www.sellersprite.com/cn/w/user/login');
           return send(200, { ok: true, url: 'https://www.sellersprite.com/cn/w/user/login' });
+        } catch (e) {
+          return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) });
+        }
+      }
+      if (p === '/api/sprite/set-token' && req.method === 'POST') {
+        try {
+          const tok = String((j && ((j.user && j.user.token) || j.token)) || '').trim();
+          const fpVal = String((j && ((j.fp && j.fp.value) || j.fp || j.authFp)) || '').trim();
+          if (!tok || !fpVal) return send(400, { ok: false, error: '需要 token 与 fp（可从已登录电脑的 ss-auth.json 导入）' });
+          const userObj = (j.user && typeof j.user === 'object') ? Object.assign({}, j.user, { token: tok }) : { token: tok, email: j.email || null, nickname: j.nickname || null };
+          const fpObj = (j.fp && typeof j.fp === 'object') ? Object.assign({}, j.fp, { value: fpVal }) : { value: fpVal, expire: Date.now() + 48 * 3600 * 1000 };
+          const savedStatus = sellerSprite.saveAuth({ user: userObj, fp: fpObj });
+          const probe = await sellerSprite.fetchAsins(['B0GSGVJ4FX'], 'uk', { timeoutMs: 8000 }).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+          if (probe.ok) { _spriteCircuitOpenUntil = 0; _spriteLastErr = null; spriteGuardState.warning = null; }
+          return send(200, { ok: !!probe.ok, saved: true, liveOk: !!probe.ok, liveMs: probe.ms || 0, liveError: probe.ok ? null : (probe.error || '接口校验失败'), status: savedStatus });
         } catch (e) {
           return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) });
         }

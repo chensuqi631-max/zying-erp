@@ -29,7 +29,11 @@ function candidateAuthPaths() {
   if (process.env.SS_AUTH_FILE) list.push(process.env.SS_AUTH_FILE);
   if (process.env.ZYING_DATA) list.push(path.join(process.env.ZYING_DATA, 'ss-auth.json'));
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  if (home) list.push(path.join(home, 'ss-auth.json'));
+  if (home) {
+    const defData = path.join(home, '.zying-erp', 'data', 'ss-auth.json');
+    if (!list.includes(defData)) list.push(defData);
+    list.push(path.join(home, 'ss-auth.json'));
+  }
   return list;
 }
 

@@ -2,9 +2,26 @@
 
 > **你是谁**：接到「把这个包装到这台 Windows 机器上」的 Agent。
 > **你的目标**：让「搞薯条」三件套跑起来并通过第 7 节全部验收；不是你改代码。
-> **完成定义**：验收命令全部返回期望值 + 界面上能看到「搞薯条」页签 + 采集浏览器能出 🍟 面板。
-> **预计耗时**：15–30 分钟（取决于是否已有智赢账号与可用的 Node.js）。
+> **完成定义**：`doctor.cjs` 零阻塞项 + `npm run verify` 全绿 + 界面上能看到「搞薯条」页签 + 采集浏览器能出 🍟 面板 + 卖家精灵与智赢 Token 就绪。
+> **预计耗时**：3–10 分钟（优先跑下面的「一键适配脚本」，不要手工一步步拼路径）。
 > **许可**：MIT，开源免费，**不需要任何授权文件**（见第 4 节）。
+
+## ⚡ AI Agent 一键适配入口（推荐第一步直接执行）
+
+从 GitHub 克隆到固定目录后，直接运行仓库自带的跨设备初始化脚本：
+
+```powershell
+# 1) 自动检查 Node >= 22.5、创建 ~/.zying-erp/data、注册 DSH 插件、拉起 ERP 3088 与 CDP 采集浏览器
+powershell -NoProfile -ExecutionPolicy Bypass -File .\01-dsh-plugin\scripts\setup-env.ps1
+
+# 2) 输出结构化体检报告（供 AI 逐项检查剩余登录项：智赢账号 / 卖家精灵 Token）
+node .\01-dsh-plugin\scripts\doctor.cjs --json
+
+# 3) 运行离线代码自检（语法 / 路由 / 单测 / 冒烟）
+npm --prefix .\01-dsh-plugin run verify
+```
+
+> 跑完 `setup-env.ps1` 后，只剩需要用户本人登录的账号项（第 5 节智赢 + 第 5.5 节卖家精灵）。下面的第 1~6 节是手工细节与排障参考。
 
 ---
 
@@ -156,6 +173,35 @@ $st.hasToken; $st.tokenValid; $st.accounts; $st.usable      # 期望 True / True
 
 ---
 
+## 5.5 卖家精灵 Token（基础数据主通道：价格 / 排名 / 配送 / 品牌）
+
+> **重要**：不配置卖家精灵 Token 时，面板和采集会自动降级走智赢接口或 `/dp/` 页面抓取（速度更慢且部分站点缺数据）。新电脑务必配好卖家精灵 Token！
+
+两种方式，任选其一：
+
+### 方式 A（推荐）：在采集浏览器安装并登录卖家精灵扩展，自动同步
+1. 在第 6 节启动的**采集浏览器**（Edge 或 Chrome 均可）中，打开扩展商店搜索并安装官方 **「卖家精灵 SellerSprite」** 扩展（同时兼容 Edge 商店版 `ecanjpklimgeijdcdpdfoooofephbbln` 与 Chrome 商店版 `lnbmbgocenenhhhdojdielgnmeflbnfb`，无需写死 ID）。
+2. 在采集浏览器中登录卖家精灵账号（也可调 `POST /api/sprite/open-login` 自动打开登录页）。
+3. 触发同步并验证：
+```powershell
+Invoke-RestMethod http://127.0.0.1:3088/api/sprite/sync-token -Method POST -Body '{}' -ContentType 'application/json'
+```
+
+### 方式 B（免装卖家精灵扩展）：直接导入 Token / 复用其他已登录电脑的 `ss-auth.json`
+如果当前电脑不想装卖家精灵扩展，可直接把已登录电脑 `%USERPROFILE%\.zying-erp\data\ss-auth.json` 的内容提交给接口：
+```powershell
+$b = @{ token = '<user.token>'; fp = '<fp.value>' } | ConvertTo-Json
+Invoke-RestMethod http://127.0.0.1:3088/api/sprite/set-token -Method POST -Body $b -ContentType 'application/json'
+```
+
+验收：
+```powershell
+$sp = Invoke-RestMethod 'http://127.0.0.1:3088/api/sprite/status?verify=1'
+$sp.configured; $sp.liveOk                                  # 期望 True / True
+```
+
+---
+
 ## 6. 采集浏览器 + Edge 扩展
 
 ### 6.1 启动带 CDP 的采集浏览器
@@ -224,7 +270,9 @@ Invoke-RestMethod 'http://127.0.0.1:3088/api/products?limit=5&sellState=sellable
 | 症状 | 定位 | 处理 |
 |---|---|---|
 | 后端启动即退出，报 `node:sqlite` / `No such built-in module` | `node -v` | Node < 22.5.0：升级 Node，或改用 DSH 自带 Node（`ELECTRON_RUN_AS_NODE=1`） |
-| 采集报「还没有 token」 | `GET /api/zy/status` | 第 5 节；token 过期用 `{bootstrap:true}` 重新取 |
+| 采集报「还没有 token」 | `GET /api/zy/status` | 第 5 节；token 过期用账号密码重登 |
+| 获取卖家精灵 Token 失败 / 提示未安装扩展 | `node 01-dsh-plugin/scripts/doctor.cjs` | 第 5.5 节：在采集浏览器装 Edge/Chrome 商店版卖家精灵扩展并登录，或用 `POST /api/sprite/set-token` 直接导入 |
+| 面板基础数据走了智赢而不是卖家精灵 | `GET /api/sprite/status?verify=1` | 确认 `configured=True` 且 `liveOk=True`；未配卖家精灵 Token 时系统会自动降级走智赢 |
 | 采集抓 0 个商品 | `GET /api/collect/hc-probe?site=uk&url=…` | `challenge=true`/`cookieCount=0` → 浏览器重新登录 Amazon；`asinCount=0` 且 200 → 该链接是 JS 渲染页（换列表页） |
 | 3088 `EADDRINUSE` | `Get-NetTCPConnection -LocalPort 3088 -State Listen` | 杀掉旧进程再启动 |
 | 9222 连不上 | `GET /api/browser/status` | 用 6.1 命令重开浏览器；确认没开 headless |
