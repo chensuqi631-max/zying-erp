@@ -219,7 +219,7 @@ async function fetchAsinsChunk(chunk, site, opts) {
       const n = normalizeItem(raw, st);
       if (n) items[n.asin] = n;
     }
-    return { ok: true, status: r.status, ms, count: Object.keys(items).length, items };
+    return { ok: true, status: rr.status, ms, count: Object.keys(items).length, items };
   } catch (e) {
     return { ok: false, status: 0, ms: Date.now() - t0, error: String((e && e.message) || e), items: {} };
   }
