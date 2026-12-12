@@ -1556,9 +1556,29 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     html += '<div style="flex:1;min-width:0">';
     html += '<div style="font-size:12px;line-height:1.45;max-height:36px;overflow:hidden">' + esc(p.title || '') + '</div>'
       + '<div class="note">' + esc(S.asin) + ' · ' + esc(p.brand || '-') + '</div>';
-    html += '<div class="kv"><span>BuyBox</span><b>' + (p.price != null ? esc(p.price + ' ' + (p.currency || '')) : '-') + '</b>'
-      + '<span class="note">' + (p.sales ? ('月销 ' + esc(p.sales)) : '') + (p.isFba === true ? ' · FBA' : (p.isFba === false ? ' · FBM' : '')) + '</span></div>';
-    if (Array.isArray(p.bsr) && p.bsr.length) html += '<div class="kv"><span>排名</span><b>' + esc(p.bsr.map(function (b) { return '#' + b.rank; }).join(' / ')) + '</b></div>';
+    /* ★ 2026-12-12 商品信息块优先用「卖家精灵/HTTP 实时」数据（S.siteStats 当前站点），
+     *   否则会和下面站点表矛盾（表格是实时值，这里却是采集时的旧库值）。 */
+    var __liveSt = null;
+    try {
+      var __sk0 = String(S.site || '').toLowerCase();
+      __liveSt = (S.siteStats && S.siteStats[__sk0]) || null;
+      if (__liveSt && __liveSt.error) __liveSt = null;
+    } catch (eLive) { __liveSt = null; }
+    var __bbPrice = (__liveSt && __liveSt.price != null) ? __liveSt.price : p.price;
+    var __bbCur = (__liveSt && __liveSt.price != null) ? (__liveSt.currency || '') : (p.currency || '');
+    var __bbFul = (__liveSt && (__liveSt.fulfill || __liveSt.amazonSell))
+      ? (__liveSt.amazonSell ? 'AMZ' : (__liveSt.fulfill || ''))
+      : (p.isFba === true ? 'FBA' : (p.isFba === false ? 'FBM' : ''));
+    html += '<div class="kv"><span>BuyBox</span><b>' + (__bbPrice != null ? esc(__bbPrice + ' ' + __bbCur) : '-') + '</b>'
+      + '<span class="note">' + (__liveSt ? ' · 实时' : '') + (__bbFul ? (' · ' + esc(__bbFul)) : '') + (p.sales ? (' · 月销 ' + esc(p.sales)) : '') + '</span></div>';
+    var __rkTxt = '';
+    if (__liveSt && __liveSt.rankParent != null) {
+      __rkTxt = '#' + Number(__liveSt.rankParent).toLocaleString('en-US')
+        + (__liveSt.rankChild != null ? (' / #' + Number(__liveSt.rankChild).toLocaleString('en-US')) : '');
+    } else if (!__liveSt && Array.isArray(p.bsr) && p.bsr.length) {
+      __rkTxt = p.bsr.map(function (b) { return '#' + b.rank; }).join(' / ');
+    }
+    if (__rkTxt) html += '<div class="kv"><span>排名</span><b>' + esc(__rkTxt) + '</b>' + (__liveSt ? '<span class="note"> · 实时</span>' : '') + '</div>';
     html += '<div class="kv"><span>品牌</span><b>' + esc(p.brand || '-') + '</b>'
       + '<span class="note">' + (p.brandHasRecord ? ('备案 ' + esc((p.brandSources || []).slice(0, 1).join(','))) : '备案 未查到') + '</span></div>';
     if (p.sellerId || p.offers != null) html += '<div class="kv"><span>跟卖/卖家</span><b>' + (p.offers != null ? (p.offers + ' 家') : '-') + '</b><span class="note">' + esc(p.sellerId || '') + '</span></div>';
