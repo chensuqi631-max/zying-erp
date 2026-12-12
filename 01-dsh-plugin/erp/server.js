@@ -18,6 +18,31 @@ const filterEngine = require('./modules/filter-engine.js')
 const sellState = require('./modules/sell-state.js');
 const collectReportsMod = require('./modules/collect-reports.js');
 let lastLinksResult = null;      // 多链接采集的异步结果（供 GET /api/collect/links-result 取）
+/* ★ 2026-12-12 启动时探测系统代理：代理端口不可连就清掉代理环境变量。
+ *   否则 undici/fetch 会一直走死代理，表现为 BG / ifast / 智赢 / 卖家精灵全部 "fetch failed"。 */
+(function disableDeadProxyOnce() {
+  try {
+    const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
+    if (!proxy) return;
+    const u = new URL(proxy);
+    const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+    const s = require('net').connect({ host: u.hostname, port });
+    let done = false;
+    const finish = function (alive) {
+      if (done) return; done = true;
+      try { s.destroy(); } catch (e) {}
+      if (!alive) {
+        ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy']
+          .forEach(function (k) { delete process.env[k]; });
+        console.warn('[net] 系统代理 ' + proxy + ' 不可用 → 已禁用代理，外网请求改直连');
+      }
+    };
+    s.setTimeout(1500);
+    s.on('connect', function () { finish(true); });
+    s.on('timeout', function () { finish(false); });
+    s.on('error', function () { finish(false); });
+  } catch (e) {}
+})();
 let lastAsyncResult = null;      // ★ 2026-11-18 跟卖/品牌/批量（HTTP）后台结果（供 /api/collect/async-result 取）
 let enrichJob = null;            // ★ 2026-11-20 商品管理「按筛选获取BG/多站点数据」后台任务
 
@@ -18264,6 +18289,65 @@ const opHandler = (req, res) => {
       }
 
       // 面板补全更新 (对已入库商品重新读插件面板, 全程 CDP, 修正品牌/商标/排名/销量)
+
+      /* ★ 2026-12-12 卖家精灵 vs HTTP 基准对照：抽查 N 个商品，比较
+       *   卖家精灵返回的 price / rankParent / fulfill 与「实时解析 Amazon /dp/ 页面」是否一致。 */
+      if (p === '/api/products/verify-sprite' && (req.method === 'GET' || req.method === 'POST')) {
+        try {
+          const limit = Math.max(1, Math.min(300, Number((req.method === 'POST' ? j.limit : url.searchParams.get('limit')) || 50)));
+          const sitesArg = String((req.method === 'POST' ? j.sites : url.searchParams.get('sites')) || '').split(',').map((x) => x.trim().toLowerCase()).filter((x) => /^[a-z]{2}$/.test(x));
+          const pool = products.filter((x) => x && /^[A-Z0-9]{10}$/.test(String(x.asin || '')) && (!sitesArg.length || sitesArg.includes(String(x.site || '').toLowerCase())));
+          if (!pool.length) return send(200, { ok: true, checked: 0, note: '没有可抽查的商品' });
+          const step = Math.max(1, Math.floor(pool.length / limit));
+          const picked = [];
+          for (let i = 0; i < pool.length && picked.length < limit; i += step) picked.push(pool[i]);
+          const out = { ok: true, requested: limit, picked: picked.length, checked: 0, matched: 0,
+            spriteMiss: 0, httpFail: 0, both: 0,
+            fields: { price: 0, rankParent: 0, fulfill: 0 }, mismatches: [], samples: [], bySite: {}, at: new Date().toISOString() };
+          for (const it of picked) {
+            const st = String(it.site || 'uk').toLowerCase();
+            out.bySite[st] = out.bySite[st] || { checked: 0, matched: 0 };
+            let sp = null, dp = null;
+            try { const r = await sellerSprite.fetchAsins([it.asin], st, { timeoutMs: 8000 }); sp = r && r.ok && r.items ? r.items[it.asin] : null; } catch (e) { sp = null; }
+            try { dp = await fetchAndParseDetailHttp(it.asin, st, { fresh: true }); } catch (e) { dp = null; }
+            out.checked++; out.bySite[st].checked++;
+            if (!sp) out.spriteMiss++;
+            if (!dp) out.httpFail++;
+            if (!sp || !dp) {
+              if (out.samples.length < 12) out.samples.push({ asin: it.asin, site: st, sprite: sp ? 'ok' : 'miss', http: dp ? 'ok' : 'fail' });
+              await new Promise((r2) => setTimeout(r2, 250));
+              continue;
+            }
+            out.both++;
+            const issues = [];
+            const spPrice = sp.price != null ? Number(sp.price) : null;
+            const hpPrice = dp.price != null ? Number(dp.price) : null;
+            if (spPrice != null && hpPrice != null && Math.abs(spPrice - hpPrice) > Math.max(0.5, hpPrice * 0.02)) issues.push('price');
+            const spRank = sp.rankParent != null ? Number(sp.rankParent) : null;
+            const hpRank = dp.rankParent != null ? Number(dp.rankParent) : null;
+            if (spRank != null && hpRank != null) {
+              const __rankDiff = Math.abs(spRank - hpRank) / Math.max(1, hpRank);
+              if (__rankDiff > 0.10) issues.push('rankParent');
+              else if (__rankDiff > 0.005) out.rankDrift = (out.rankDrift || 0) + 1;
+            }
+            const spFul = sp.fulfill ? String(sp.fulfill).toUpperCase() : null;
+            const hpFul = dp.fulfill ? String(dp.fulfill).toUpperCase() : null;
+            if (spFul && hpFul && spFul !== hpFul) issues.push('fulfill');
+            if (!issues.length) { out.matched++; out.bySite[st].matched++; }
+            else {
+              issues.forEach((f) => { out.fields[f]++; });
+              out.mismatches.push({ asin: it.asin, site: st, issues,
+                sprite: { price: spPrice, rankParent: spRank, fulfill: spFul, unavailable: !!sp.unavailable },
+                http: { price: hpPrice, rankParent: hpRank, fulfill: hpFul } });
+            }
+            if (out.samples.length < 12) out.samples.push({ asin: it.asin, site: st, spritePrice: spPrice, httpPrice: hpPrice, spriteRank: spRank, httpRank: hpRank, issues });
+            await new Promise((r2) => setTimeout(r2, 300));
+          }
+          out.accuracy = out.both ? Math.round((out.matched / out.both) * 1000) / 10 : null;
+          out.spriteCoverage = out.checked ? Math.round((out.both / out.checked) * 1000) / 10 : null;
+          return send(200, out);
+        } catch (e) { return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
+      }
 
       /* ★ 2026-12-12 数据准确性抽查：用「HTTP 解析 Amazon /dp/ 页面」当基准，抽查商品库里
        *   price / rankParent / fulfill 与基准是否一致。GET/POST /api/products/verify-sites?limit=100&sites=uk,de */
