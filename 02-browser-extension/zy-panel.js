@@ -1586,7 +1586,9 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         var it = src[sg[1]] || null;
         var m = it ? (BG[it.status] || { t: it.status, c: '#8c8c8c', bg: '#1f1f26', b: '#444' }) : null;
         var __sk = String(sg[0]).toLowerCase();
-        var __st = (S.bgSiteStats && S.bgSiteStats[__sk]) || (S.siteStats && S.siteStats[__sk]) || null;
+        /* ★ 2026-12-12 站点表数值只认卖家精灵（S.siteStats）；BG 探测结果只用于「BG 结果」那一列，
+         *   不再覆盖配送/排名/价格（以前 bgSiteStats 优先，BG 失败或换商品没刷新时会把别的站点的值留在这一行）。 */
+        var __st = (S.siteStats && S.siteStats[__sk]) || (S.bgSiteStats && S.bgSiteStats[__sk]) || null;
         if (__sk === String(S.site || '').toLowerCase()) {
           var __curV = (S.variants || []).filter(function (v) { return v.asin === S.asin; })[0] || (S.variants || [])[0] || null;
           var __pRank = null;
