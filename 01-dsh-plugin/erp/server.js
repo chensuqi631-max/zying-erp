@@ -17279,6 +17279,13 @@ const opHandler = (req, res) => {
            *   多站点并发抓取（默认 5 并发，环境变量 ZYING_HTTP_CONC 可调）+ 60 秒短缓存。
            *   串行时 6 站点约 12~18s；并发 + 缓存后首次约 2~4s，60s 内重复打开几乎瞬时。 */
           if (String(url.searchParams.get('src') || 'http') !== 'sprite') {
+            /* ★ 2026-12-12 HTTP 抓取依赖采集浏览器里的 Amazon 登录 Cookie：
+             *   浏览器没开 → 抓回来是验证页 → 面板全是空/旧值。这里先确保采集浏览器在线。 */
+            try {
+              let __cdpOk = false;
+              try { __cdpOk = await browserSvc.probe(CDP_PORT_USER); } catch (e) { __cdpOk = false; }
+              if (!__cdpOk) await ensureCollectBrowser('asin-sites-http');
+            } catch (e) {}
             const CONC_H = Math.max(1, Math.min(8, Number(process.env.ZYING_HTTP_CONC) || 6));
             const HTTP_TTL_MS = Math.max(30000, Number(process.env.ZYING_HTTP_TTL_MS) || 10 * 60 * 1000); // 10 分钟陈旧缓存 + 后台刷新
             const mkRow = (dp, ts) => {
@@ -17314,10 +17321,11 @@ const opHandler = (req, res) => {
                 const hit = hcache.get(key);
                 if (hit) {
                   const age = nowH - hit.at;
-                  if (age < HTTP_TTL_MS) {
-                    /* 10 分钟内直接用缓存；超过 60 秒在后台刷新，前台不等 */
+                  /* ★ 失败结果只缓存 45 秒，避免一次验证页/超时把该站点「锁死」10 分钟 */
+                  const ttl = hit.fail ? 45000 : HTTP_TTL_MS;
+                  if (age < ttl) {
                     itemsH[st] = Object.assign({}, hit.v, { cached: true, ageMs: age });
-                    if (age > 60000) {
+                    if (!hit.fail && age > 60000) {
                       (async () => {
                         try {
                           const dp2 = await Promise.race([
@@ -17339,10 +17347,20 @@ const opHandler = (req, res) => {
                     new Promise((r) => setTimeout(() => r(null), 8000)),
                   ]);
                 } catch (e) { dp = null; }
+                /* ★ 失败重试一次（亚马逊偶发验证页/超时，重试通常能过） */
+                if (!dp) {
+                  await new Promise((r) => setTimeout(r, 700));
+                  try {
+                    dp = await Promise.race([
+                      fetchAndParseDetailHttp(asin, st, { fresh: true }),
+                      new Promise((r) => setTimeout(() => r(null), 9000)),
+                    ]);
+                  } catch (e) { dp = null; }
+                }
                 let row;
                 if (dp) row = mkRow(dp, ts);
                 else row = { error: 'HTTP 解析失败（验证页/无 Cookie）', source: 'http', ms: Date.now() - ts };
-                hcache.set(key, { at: Date.now(), v: row });
+                hcache.set(key, { at: Date.now(), v: row, fail: !dp });
                 itemsH[st] = row;
               }
             };
@@ -18369,6 +18387,10 @@ const opHandler = (req, res) => {
             const t0 = Date.now();
             let dp = null;
             try { dp = await fetchAndParseDetailHttp(asin, st, { fresh: true }); } catch (e) { dp = null; }
+            if (!dp) {
+              await new Promise((r) => setTimeout(r, 900));
+              try { dp = await fetchAndParseDetailHttp(asin, st, { fresh: true }); } catch (e) { dp = null; }
+            }
             out[st] = dp ? {
               ok: true, ms: Date.now() - t0,
               price: dp.price, currency: dp.currency, unavailable: !!dp.unavailable,
