@@ -129,7 +129,12 @@ function createProductsStore(dataDir) {
     try { db.close(); } catch (e) {}
   }
 
-  return { dbPath, loadAll, syncAll, upsertOne, close, _snapshotKeys: () => Array.from(snapshotMap.keys()) };
+  /* ★ 2026-12-12 商品库清理后压缩文件（VACUUM），把删掉的行真正从磁盘收回来 */
+  function vacuum() {
+    try { db.exec('VACUUM'); return { ok: true }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  }
+
+  return { dbPath, loadAll, syncAll, upsertOne, vacuum, close, _snapshotKeys: () => Array.from(snapshotMap.keys()) };
 }
 
 module.exports = { createProductsStore };

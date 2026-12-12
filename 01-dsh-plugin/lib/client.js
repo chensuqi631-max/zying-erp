@@ -6107,6 +6107,38 @@ comp ? h('div', { className: 'zyp-card' },
     function ZyRoot() {
       const [tp, setTp] = React.useState('collect');
       const [spriteWarn, setSpriteWarn] = React.useState('');
+      /* ★ 2026-12-12 商品库健康度：超过阈值提示「内存/存储偏高」，并给一键清理（不可售/过期/空壳 + VACUUM） */
+      const [dbHealth, setDbHealth] = React.useState(null);
+      const [dbBusy, setDbBusy] = React.useState(false);
+      const loadDbHealth = function () {
+        api('/api/products/health', 'GET', null).then(function (r) {
+          const j = (r && r.json) || {};
+          if (j && j.ok !== false) setDbHealth(j);
+        }).catch(function () {});
+      };
+      React.useEffect(function () {
+        loadDbHealth();
+        const t = setInterval(loadDbHealth, 5 * 60 * 1000);
+        return function () { clearInterval(t); };
+      }, []);
+      const runDbCleanup = function () {
+        if (dbBusy) return;
+        setDbBusy(true);
+        api('/api/products/cleanup', 'POST', { dryRun: true, days: 90, dropUnsellable: true, dropEmpty: true }).then(function (r) {
+          const pv = (r && r.json) || {};
+          if (!pv.ok) { setDbBusy(false); alert('清理预览失败：' + (pv.error || '未知错误')); return; }
+          if (!pv.candidates) { setDbBusy(false); alert('没有需要清理的数据（不可售 / 过期 / 空壳都是 0）'); return; }
+          const rsn = pv.reasons || {};
+          const ok = confirm('将清理 ' + pv.candidates + ' 条商品：\n· 不可售 / 无该 ASIN：' + (rsn.unsellable || 0) + '\n· 超过 ' + pv.days + ' 天未更新：' + (rsn.old || 0) + '\n· 空壳（无价格且无排名）：' + (rsn.empty || 0) + '\n\n会删除这些商品并压缩数据库（不可撤销，建议先备份 products.db）。继续？');
+          if (!ok) { setDbBusy(false); return; }
+          api('/api/products/cleanup', 'POST', { dryRun: false, days: pv.days, dropUnsellable: true, dropEmpty: true }).then(function (r2) {
+            const j2 = (r2 && r2.json) || {};
+            setDbBusy(false);
+            alert(j2.ok ? ('✅ 已清理 ' + j2.deleted + ' 条，剩余 ' + j2.remain + ' 条，商品库现在 ' + j2.dbMB + 'MB') : ('清理失败：' + (j2.error || '未知错误')));
+            loadDbHealth();
+          }).catch(function (e) { setDbBusy(false); alert('清理失败：' + ((e && e.message) || e)); });
+        }).catch(function (e) { setDbBusy(false); alert('清理预览失败：' + ((e && e.message) || e)); });
+      };
       const [spriteWarnDetail, setSpriteWarnDetail] = React.useState('');
       const applySpriteStatus = function (j) {
         const w = (j && j.autoRefresh && j.autoRefresh.warning) || '';
@@ -6182,6 +6214,29 @@ comp ? h('div', { className: 'zyp-card' },
             className: 'zywb-btn',
             style: { borderColor: 'rgba(248, 81, 73, 0.6)', color: '#ffd5d2', padding: '3px 10px', fontSize: 12 },
             onClick: function () { setTp('settings'); } }, '前往设置重新获取 →') : null) : null,
+        (dbHealth && dbHealth.level && dbHealth.level !== 'ok') ? h('div', {
+          id: 'db-health-warning',
+          style: {
+            margin: '8px 14px 0',
+            padding: '8px 12px',
+            borderRadius: 8,
+            background: 'rgba(240, 178, 83, 0.14)',
+            border: '1px solid rgba(240, 178, 83, 0.5)',
+            color: '#ffd9a0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            fontSize: 12.5,
+            flexWrap: 'wrap' }
+        },
+          h('span', null, (dbHealth.message || '⚠️ 商品库数据量偏高，可能影响采集速度与界面响应')
+            + '（当前 ' + dbHealth.count + ' 条 / ' + dbHealth.dbMB + 'MB / 进程 ' + dbHealth.rssMB + 'MB）'),
+          h('button', {
+            className: 'zywb-btn',
+            disabled: dbBusy,
+            style: { borderColor: 'rgba(240, 178, 83, 0.7)', color: '#ffe6bf', padding: '3px 10px', fontSize: 12 },
+            onClick: runDbCleanup }, dbBusy ? '⏳ 清理中…' : '🧹 清理商品库')) : null,
         tp === 'settings'
           ? h('div', { className: 'zywb-body' }, h(SettingsPage, { api: api, onStatusChange: applySpriteStatus }))
           : (tp === 'archive'

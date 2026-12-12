@@ -18211,6 +18211,72 @@ const opHandler = (req, res) => {
 
       // 面板补全更新 (对已入库商品重新读插件面板, 全程 CDP, 修正品牌/商标/排名/销量)
 
+      /* ★ 2026-12-12 商品库健康度 + 一键清理（主人要求：超过阈值提示、可清理过期/不可售数据） */
+      if (p === '/api/products/health' && req.method === 'GET') {
+        try {
+          const dbPath = path.join(DATA, 'products.db');
+          let dbBytes = 0;
+          try { dbBytes = fs.statSync(dbPath).size; } catch (e) {}
+          const count = products.length;
+          const rssMB = Math.round(process.memoryUsage().rss / 1048576);
+          const TH = { dbMB: 300, count: 100000, rssMB: 900 };
+          const dbMB = Math.round(dbBytes / 1048576);
+          const hits = [];
+          if (dbMB > TH.dbMB) hits.push('商品库文件 ' + dbMB + 'MB（阈值 ' + TH.dbMB + 'MB）');
+          if (count > TH.count) hits.push('商品数 ' + count + '（阈值 ' + TH.count + '）');
+          if (rssMB > TH.rssMB) hits.push('进程内存 ' + rssMB + 'MB（阈值 ' + TH.rssMB + 'MB）');
+          return send(200, {
+            ok: true, count, dbMB, dbBytes, rssMB, thresholds: TH,
+            level: !hits.length ? 'ok' : (hits.length > 1 ? 'danger' : 'warn'),
+            hits,
+            message: hits.length ? ('⚠️ 内存/存储偏高，可能影响采集速度与界面响应：' + hits.join('；') + '，建议清理商品库') : '',
+          });
+        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/products/cleanup' && req.method === 'POST') {
+        if (!isLocalAddr(req)) return send(403, { error: '仅允许本机调用(危险操作)' });
+        try {
+          const days = Math.max(1, Math.min(3650, Number(j.days) || 90));
+          const dropUnsellable = j.dropUnsellable !== false;   // 默认清「不可售/需批准失败/无该 ASIN」
+          const dropEmpty = j.dropEmpty === true;              // 可选：清价格与排名都空的空壳
+          const dryRun = j.dryRun !== false;                   // 默认只预览
+          const cutoff = Date.now() - days * 86400000;
+          const reasons = { unsellable: 0, old: 0, empty: 0 };
+          const keep = [];
+          const dropSample = [];
+          for (const it of products) {
+            if (!it) continue;
+            const bg = String(it.bgStatus || '').toUpperCase();
+            const t = Date.parse(it.collectedAt || '');
+            const isOld = isFinite(t) && t < cutoff;
+            const isEmpty = it.price == null && it.rankParent == null;
+            let why = null;
+            if (dropUnsellable && (bg === 'NOT_ELIGIBLE' || bg === 'ASIN_NOT_FOUND' || it.unavailable === true)) why = 'unsellable';
+            else if (isOld) why = 'old';
+            else if (dropEmpty && isEmpty) why = 'empty';
+            if (why) {
+              reasons[why]++;
+              if (dropSample.length < 20) dropSample.push({ asin: it.asin, site: it.site, bgStatus: it.bgStatus || null, collectedAt: it.collectedAt || null, why });
+              continue;
+            }
+            keep.push(it);
+          }
+          const before = products.length;
+          if (dryRun) return send(200, { ok: true, dryRun: true, total: before, candidates: before - keep.length, reasons, days, sample: dropSample });
+          products = keep;
+          let syncResult = null;
+          try { syncResult = productsDb.syncAll(products); } catch (e) {}
+          try { save('products.json', products, true); } catch (e) {}
+          let vac = null;
+          try { vac = productsDb.vacuum(); } catch (e) {}
+          try { invalidateListedCache(); } catch (e) {}
+          try { hcDetailCache.clear(); hcCardCache.clear(); } catch (e) {}
+          let dbMB = 0;
+          try { dbMB = Math.round(fs.statSync(path.join(DATA, 'products.db')).size / 1048576); } catch (e) {}
+          return send(200, { ok: true, dryRun: false, deleted: before - products.length, remain: products.length, reasons, days, dbMB, vacuum: vac, sync: syncResult, at: new Date().toISOString() });
+        } catch (e) { return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
+      }
+
       // 批量删除商品
       if (p === '/api/products/delete' && req.method === 'POST') {
         if (!isLocalAddr(req)) return send(403, { error: '仅允许本机调用(危险操作)' });
