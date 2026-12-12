@@ -174,6 +174,17 @@ function extractBrand(html, detailMap) {
 }
 
 function extractPrice(html, site) {
+  /* ★ 2026-12-12 首选 Amazon 自己的无障碍价格标签（完整带小数，如 "£19.99"）：
+   *   页面结构变体多（a-price-whole 里嵌 a-price-decimal、fraction 可能缺失），
+   *   这个标签最稳定，先取它。 */
+  const apexLbl = html.match(/id=["']apex-pricetopay-accessibility-label["'][^>]*>([\s\S]*?)<\/span>/i);
+  if (apexLbl) {
+    const txt = cleanText(apexLbl[1]);
+    /* 标签里可能带 "with 15 percent savings" 之类的附加数字 → 只取第一个价格形态的数字 */
+    const numM = txt.match(/[0-9]+(?:[.,][0-9]{1,2})?/);
+    const v = parseLocaleNumber(numM ? numM[0] : txt);
+    if (v != null && v > 0) return { price: v, currency: detectCurrency(txt, site) };
+  }
   const blockIds = [
     'corePriceDisplay_desktop_feature_div',
     'corePrice_feature_div',
@@ -187,9 +198,12 @@ function extractPrice(html, site) {
     const idx = html.indexOf(`id="${id}"`) >= 0 ? html.indexOf(`id="${id}"`) : html.indexOf(`id='${id}'`);
     if (idx < 0) continue;
     const slice = html.slice(idx, idx + 8000);
-    const offscreen = slice.match(/<span[^>]*class=["'][^"']*a-offscreen[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
-    if (offscreen) {
-      const txt = cleanText(offscreen[1]);
+    /* ★ 2026-12-12 修：页面上常有【空的 a-offscreen】(占位/隐藏)，原来的单个 match 会选中空串
+     *   → 落到 whole/fraction 分支，而该块里 fraction 可能缺失 → 价格被截成整数（12.99 → 12）。
+     *   现在遍历所有 offscreen，跳过空值取第一个能解析的价格。 */
+    const offs = slice.match(/<span[^>]*class=["'][^"']*a-offscreen[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi) || [];
+    for (const rawSpan of offs) {
+      const txt = cleanText(rawSpan.replace(/^<span[^>]*>/i, '').replace(/<\/span>$/i, ''));
       const val = parseLocaleNumber(txt);
       if (val != null && val > 0) {
         return { price: val, currency: detectCurrency(txt, site) };
@@ -198,12 +212,21 @@ function extractPrice(html, site) {
     const whole = slice.match(/<span[^>]*class=["'][^"']*a-price-whole[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
     const frac = slice.match(/<span[^>]*class=["'][^"']*a-price-fraction[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
     const sym = slice.match(/<span[^>]*class=["'][^"']*a-price-symbol[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
-    if (whole) {
+    if (whole && frac) {
       const w = cleanText(whole[1]).replace(/[.,]/g, '');
-      const f = frac ? cleanText(frac[1]).replace(/[^\d]/g, '') : '00';
-      const val = parseFloat(`${w}.${f}`);
+      const f = cleanText(frac[1]).replace(/[^\d]/g, '');
+      const val = parseFloat(`${w}.${f || '00'}`);
       if (Number.isFinite(val) && val > 0) {
         return { price: val, currency: detectCurrency(sym ? cleanText(sym[1]) : '', site) };
+      }
+    }
+    /* 只有 whole 没有 fraction：再看 a-price 整块的可见文本（例如 "12.99" 在一个 span 里） */
+    if (whole) {
+      const priceBlock = slice.match(/<span[^>]*class=["'][^"']*\ba-price\b(?!-)[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
+      const rawTxt = cleanText(priceBlock ? priceBlock[1] : whole[1]);
+      const val2 = parseLocaleNumber(rawTxt);
+      if (val2 != null && val2 > 0) {
+        return { price: val2, currency: detectCurrency(sym ? cleanText(sym[1]) : rawTxt, site) };
       }
     }
   }
