@@ -4957,6 +4957,92 @@ if (typeof sellerSprite.setOnTokenExpired === 'function') {
 }
 setTimeout(() => { runSpriteAutoRefreshCheck({ reason: 'startup' }).catch(() => {}); }, 15 * 1000).unref();
 setInterval(() => { runSpriteAutoRefreshCheck({ reason: 'scheduled' }).catch(() => {}); }, 30 * 60 * 1000).unref();
+
+/* ★ 2026-12-12 卖家精灵「扫码登录」（官方扩展通道，服务端直连）
+ *   已实测：GET /v2/extension/wechat/getQrCodeTicket（需 language=cn）
+ *           → 微信扫码 → GET getQrState 出现 data → POST /v2/extension/wechat/signin?ticket=
+ *           → data.token 直接可调 /v2/extension/asin/<SITE>（Auth-Token + Auth-FP）
+ *   这里用固定设备指纹（优先复用已保存的 fp），登录成功后写 ss-auth.json 并立即实测一次。 */
+const SPRITE_QR_VER = '5.0.7';
+const SPRITE_QR_EXT_ID = 'ecanjpklimgeijdcdpdfoooofephbbln';
+let _spriteQrState = { ticket: null, at: 0, done: null };
+function spriteApiFp() {
+  try { const a = sellerSprite.readAuth(); if (a && a.fp) return String(a.fp); } catch (e) {}
+  try {
+    return require('crypto').createHash('md5')
+      .update('zying-erp-' + (process.env.COMPUTERNAME || 'pc') + '-' + (process.env.USERNAME || 'user')).digest('hex');
+  } catch (e) { return 'zying-erp-collector'; }
+}
+function spriteQrQuery() {
+  return 'version=' + SPRITE_QR_VER + '&language=cn&extension=' + SPRITE_QR_EXT_ID + '&source=extension';
+}
+function spriteExtJson(pathname, opts) {
+  const o = opts || {};
+  return new Promise((resolve) => {
+    const body = o.body ? JSON.stringify(o.body) : null;
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept': 'application/json', 'Content-Type': 'application/json',
+      'Auth-FP': spriteApiFp(), 'Random-Token': require('crypto').randomUUID(),
+    };
+    if (body) headers['Content-Length'] = Buffer.byteLength(body);
+    const req2 = require('https').request({ hostname: 'www.sellersprite.com', path: pathname, method: o.method || 'GET', headers, timeout: 20000, agent: new (require('https').Agent)({ keepAlive: false }) }, (r) => {
+      let d = ''; r.on('data', (c) => d += c);
+      r.on('end', () => { let j = null; try { j = JSON.parse(d); } catch (e) {} resolve({ status: r.statusCode, json: j, text: d }); });
+    });
+    req2.on('timeout', () => { req2.destroy(); resolve({ status: 0, error: 'timeout' }); });
+    req2.on('error', (e) => resolve({ status: 0, error: String((e && e.message) || e) }));
+    if (body) req2.write(body);
+    req2.end();
+  });
+}
+async function spriteQrNewTicket() {
+  const r = await spriteExtJson('/v2/extension/wechat/getQrCodeTicket?' + spriteQrQuery());
+  const tk = r.json && r.json.data && r.json.data.ticket;
+  if (!tk) return { ok: false, error: (r.json && (r.json.message || r.json.code)) || r.error || ('HTTP ' + r.status) };
+  _spriteQrState = { ticket: tk, at: Date.now(), done: null };
+  return {
+    ok: true, ticket: tk,
+    qrUrl: 'https://mp.weixin.qq.com/cgi-bin/showqrcode?ticket=' + encodeURIComponent(tk),
+    expireSec: Number(r.json.data.expire_seconds) || 120 };
+}
+async function spriteQrPollAndLogin(tk) {
+  if (_spriteQrState.done && _spriteQrState.ticket === tk) return Object.assign({ ok: true }, _spriteQrState.done);
+  const st = await spriteExtJson('/v2/extension/wechat/getQrState?ticket=' + encodeURIComponent(tk) + '&' + spriteQrQuery());
+  const sj = (st.json || {});
+  const d = sj.data || null;
+  const scanned = !!(d && (d.ticket || d.token || d.nickname || d.user));
+  if (!scanned) {
+    const expired = _spriteQrState.ticket === tk && (Date.now() - _spriteQrState.at > 120 * 1000);
+    return { ok: true, state: expired ? 'expired' : 'waiting' };
+  }
+  const sg = await spriteExtJson('/v2/extension/wechat/signin?ticket=' + encodeURIComponent(d.ticket || tk) + '&' + spriteQrQuery(), { method: 'POST', body: {} });
+  const u = (sg.json && sg.json.data) || null;
+  const token = u && (u.token || (u.user && u.user.token)) || null;
+  if (!token) return { ok: false, state: 'signin-failed', error: (sg.json && (sg.json.message || sg.json.code)) || '登录失败' };
+  const fp = spriteApiFp();
+  const savedUser = Object.assign({}, u, { token });
+  delete savedUser['k-token'];
+  let saved = null;
+  try { saved = sellerSprite.saveAuth({ user: savedUser, fp: { value: fp, expire: Date.now() + 48 * 3600 * 1000 } }); } catch (e) {}
+  let probe = null;
+  try { probe = await sellerSprite.fetchAsins(['B0GSGVJ4FX'], 'uk', { timeoutMs: 12000 }); } catch (e) { probe = { ok: false, error: String((e && e.message) || e) }; }
+  const okProbe = !!(probe && probe.ok);
+  if (okProbe) {
+    spriteGuardState.lastAutoSyncOk = true; spriteGuardState.lastError = null; spriteGuardState.warning = null;
+    try { _spriteCircuitOpenUntil = 0; _spriteLastErr = null; } catch (e) {}
+  }
+  const payload = {
+    ok: okProbe, state: 'done',
+    user: { nickname: savedUser.nickname || null, email: savedUser.email || null, mobile: savedUser.mobile || null, guest: !!savedUser.guest, tokenLen: String(token).length },
+    probe: { ok: okProbe, items: probe && probe.items ? Object.keys(probe.items).length : 0, error: okProbe ? null : (probe && probe.error) || null, ms: (probe && probe.ms) || 0 },
+    status: sellerSprite.status(),
+  };
+  _spriteQrState.done = payload;
+  try { pushActivity('sprite', '卖家精灵扫码登录成功: ' + (savedUser.nickname || savedUser.email || '') + ' · 接口' + (okProbe ? '可用' : '不可用')); } catch (e) {}
+  return payload;
+}
+
 async function fetchAndParseDetailHttp(asin, site, opts) {
   const a = String(asin || '').trim().toUpperCase();
   const st = String(site || 'de').trim().toLowerCase();
@@ -19193,6 +19279,25 @@ const opHandler = (req, res) => {
           }
         }
         return send(200, Object.assign({ ok: true }, stInfo, { autoRefresh: getSpriteGuardSummary() }));
+      }
+      /* ★ 2026-12-12 卖家精灵「扫码登录」（扩展通道，服务端直连，不依赖浏览器/扩展）
+       *   GET /api/sprite/qr?fresh=1        取微信二维码 ticket
+       *   GET /api/sprite/qr-state?ticket=  轮询；扫码成功自动换 token、落盘 ss-auth.json 并实测一次接口
+       *   说明：官方扩展自己就是 Auth-Token + Auth-FP 调 /v2/extension/*，这里用固定设备指纹复刻。 */
+      if (p === '/api/sprite/qr' && req.method === 'GET') {
+        try {
+          const tk = await spriteQrNewTicket();
+          if (!tk || !tk.ok) return send(200, { ok: false, error: (tk && tk.error) || '取二维码失败' });
+          return send(200, tk);
+        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/sprite/qr-state' && req.method === 'GET') {
+        try {
+          const tk = String(url.searchParams.get('ticket') || (_spriteQrState && _spriteQrState.ticket) || '').trim();
+          if (!tk) return send(400, { ok: false, error: '缺少 ticket' });
+          const r = await spriteQrPollAndLogin(tk);
+          return send(200, r);
+        } catch (e) { return send(200, { ok: false, state: 'error', error: String((e && e.message) || e).slice(0, 200) }); }
       }
       if (p === '/api/sprite/open-login' && req.method === 'POST') {
         try {

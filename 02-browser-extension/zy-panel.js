@@ -1004,7 +1004,11 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
           '<button class="btn pri" data-set="sprite-sync">🔑 获取卖家精灵 Token</button>'
           + '<button class="btn" data-set="sprite-verify" style="margin-left:6px">🔍 检测状态</button>'
           + '<button class="btn" data-set="sprite-open" style="margin-left:6px">🌐 打开卖家精灵登录页</button>'
-          + '<div class="note" data-sprite="msg" style="margin-top:4px"></div>'));
+          + '<div class="note" data-sprite="msg" style="margin-top:4px"></div>')
+      + sRow('扫码登录',
+          '<button class="btn pri" data-set="sprite-qr">📱 扫码登录卖家精灵</button>'
+          + '<span class="note" style="margin-left:6px">二维码直接显示在面板里，扫完自动保存 Token 并验证</span>'
+          + '<div data-sprite="qr" style="margin-top:6px"></div>'));
 
     /* 👤 智赢账号管理 */
     var tokLis = (S.tokens && S.tokens.accounts) || [];
@@ -1114,6 +1118,43 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         erp('POST', '/api/sprite/open-login', {}).then(function () {
           if (msgEl) { msgEl.style.color = '#8ab4ff'; msgEl.textContent = '🌐 已在采集浏览器打开卖家精灵登录页，登录完成后点击「🔑 获取卖家精灵 Token」。'; }
         }).catch(function () {});
+      });
+      /* ★ 2026-12-12 扫码登录：二维码直接显示在面板里，服务端换 token 并验证 */
+      var bQr = bd.querySelector('[data-set=sprite-qr]');
+      var qrEl = bd.querySelector('[data-sprite=qr]');
+      var qrTimer = null;
+      if (bQr) bQr.addEventListener('click', function () {
+        if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+        if (msgEl) { msgEl.style.color = '#8ab4ff'; msgEl.textContent = '⏳ 正在获取卖家精灵登录二维码…'; }
+        erp('GET', '/api/sprite/qr').then(function (j) {
+          if (!j || !j.ok || !j.qrUrl) {
+            if (msgEl) { msgEl.style.color = '#e06c72'; msgEl.textContent = '✖ 取二维码失败：' + ((j && j.error) || '未知错误'); }
+            return;
+          }
+          if (qrEl) qrEl.innerHTML = '<img src="' + j.qrUrl + '" style="width:170px;height:170px;background:#fff;padding:6px;border-radius:6px"><div class="note">微信扫码（120 秒有效）</div>';
+          if (msgEl) { msgEl.style.color = '#8ab4ff'; msgEl.textContent = '📱 请用微信扫描二维码登录卖家精灵'; }
+          var tk = j.ticket;
+          qrTimer = setInterval(function () {
+            erp('GET', '/api/sprite/qr-state?ticket=' + encodeURIComponent(tk)).then(function (r) {
+              if (!r) return;
+              if (r.state === 'done') {
+                if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+                if (qrEl) qrEl.innerHTML = '';
+                renderSpriteSt(Object.assign({ ok: true, liveOk: !!r.ok }, r.status || {}));
+                if (msgEl) {
+                  msgEl.style.color = r.ok ? '#5fd08a' : '#e0b25c';
+                  msgEl.textContent = r.ok
+                    ? ('✅ 扫码登录成功：' + ((r.user && r.user.nickname) || '') + '，数据接口已验证可用')
+                    : ('⚠ 扫码登录成功但接口校验失败：' + ((r.probe && r.probe.error) || '未知原因'));
+                }
+              } else if (r.state === 'expired') {
+                if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+                if (qrEl) qrEl.innerHTML = '';
+                if (msgEl) { msgEl.style.color = '#e06c72'; msgEl.textContent = '⌛ 二维码已过期，请重新点「📱 扫码登录卖家精灵」'; }
+              }
+            }).catch(function () {});
+          }, 2000);
+        }).catch(function (e) { if (msgEl) { msgEl.style.color = '#e06c72'; msgEl.textContent = '✖ ' + e.message; } });
       });
     })();
     /* ★ 2026-11-21 税率控件：改完立即存（不依赖「保存并返回」） */

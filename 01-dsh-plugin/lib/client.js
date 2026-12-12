@@ -5874,6 +5874,8 @@ comp ? h('div', { className: 'zyp-card' },
       const [checking, setChecking] = React.useState(false);
       const [msg, setMsg] = React.useState('');
       const [msgTone, setMsgTone] = React.useState('info'); // info | ok | err
+      const [qr, setQr] = React.useState(null);            // 卖家精灵扫码登录 {ticket, qrUrl}
+      const [qrBusy, setQrBusy] = React.useState(false);
 
       const loadStatus = function (verify) {
         setChecking(true);
@@ -5940,6 +5942,50 @@ comp ? h('div', { className: 'zyp-card' },
         });
       };
 
+      /* ★ 2026-12-12 扫码登录：二维码直接显示在设置页，扫完服务端换 token 并实测接口 */
+      const startQr = function () {
+        setQrBusy(true); setMsgTone('info'); setMsg('⏳ 正在获取卖家精灵登录二维码…');
+        api('/api/sprite/qr', 'GET', null).then(function (r) {
+          const j = (r && r.json) || {};
+          setQrBusy(false);
+          if (j.ok && j.qrUrl) {
+            setQr({ ticket: j.ticket, qrUrl: j.qrUrl });
+            setMsgTone('info');
+            setMsg('📱 请用微信扫描下方二维码登录卖家精灵（120 秒内有效）');
+          } else {
+            setMsgTone('err');
+            setMsg('✗ 获取二维码失败：' + (j.error || '未知错误'));
+          }
+        }).catch(function (e) {
+          setQrBusy(false); setMsgTone('err');
+          setMsg('✗ 请求失败：' + String((e && e.message) || e));
+        });
+      };
+      React.useEffect(function () {
+        if (!qr || !qr.ticket) return;
+        let stop = false;
+        const tick = function () {
+          api('/api/sprite/qr-state?ticket=' + encodeURIComponent(qr.ticket), 'GET', null).then(function (r) {
+            if (stop) return;
+            const j = (r && r.json) || {};
+            if (j.state === 'done') {
+              setQr(null);
+              if (j.status) { setSt(j.status); if (typeof onStatusChange === 'function') onStatusChange(j.status); }
+              const u = j.user || {};
+              setMsgTone(j.ok ? 'ok' : 'err');
+              setMsg(j.ok
+                ? '✓ 扫码登录成功：' + (u.nickname || u.email || '') + '，数据接口已验证可用。'
+                : '⚠ 扫码登录成功，但接口校验失败：' + ((j.probe && j.probe.error) || '未知原因'));
+            } else if (j.state === 'expired') {
+              setQr(null); setMsgTone('err'); setMsg('⌛ 二维码已过期，请重新点「扫码登录卖家精灵」');
+            }
+          }).catch(function () {});
+        };
+        const t = setInterval(tick, 2000);
+        tick();
+        return function () { stop = true; clearInterval(t); };
+      }, [qr && qr.ticket]);
+
       const fmtTime = function (iso) {
         if (!iso) return '-';
         try {
@@ -5981,11 +6027,17 @@ comp ? h('div', { className: 'zyp-card' },
           }, '⚠️ 重要提示：需先在浏览器中登录卖家精灵账号并打开卖家精灵（或已登录并启用卖家精灵插件），再点击下方「获取卖家精灵 Token」按钮，才可正常获取数据。Token 过期后重新登录卖家精灵并再点一次即可刷新。'),
           h('div', { style: { display: 'flex', gap: 10, marginTop: 14, flexWrap: 'wrap', alignItems: 'center' } },
             h('button', {
-              id: 'btn-sync-sprite-token',
+              id: 'btn-qr-sprite-login',
               className: 'zywb-btn primary',
+              disabled: busy || qrBusy,
+              style: { padding: '7px 16px', fontWeight: 600 },
+              onClick: startQr }, qrBusy ? '⏳ 取二维码中…' : '📱 扫码登录卖家精灵'),
+            h('button', {
+              id: 'btn-sync-sprite-token',
+              className: 'zywb-btn',
               disabled: busy,
               style: { padding: '7px 16px', fontWeight: 600 },
-              onClick: syncToken }, busy ? '⏳ 获取并验证中…' : '🔑 获取卖家精灵 Token'),
+              onClick: syncToken }, busy ? '⏳ 获取并验证中…' : '🔑 从浏览器获取 Token'),
             h('button', {
               id: 'btn-check-sprite-token',
               className: 'zywb-btn',
@@ -5996,6 +6048,18 @@ comp ? h('div', { className: 'zyp-card' },
               className: 'zywb-btn',
               disabled: busy,
               onClick: openLogin }, '🌐 打开卖家精灵登录页')),
+          qr ? h('div', {
+            id: 'sprite-qr-box',
+            style: { marginTop: 12, padding: 12, borderRadius: 8, background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.12)', display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' } },
+            h('img', { src: qr.qrUrl, width: 180, height: 180, alt: '卖家精灵登录二维码', style: { background: '#fff', padding: 6, borderRadius: 8 } }),
+            h('div', { style: { fontSize: 12.5, lineHeight: 1.7, color: '#cfd6e4' } },
+              h('div', { style: { fontWeight: 600, color: '#fff' } }, '微信扫码登录卖家精灵'),
+              h('div', null, '扫完自动保存 Token 并验证数据接口，无需安装扩展。'),
+              h('div', { style: { color: '#8fb3ff' } }, '二维码 120 秒有效，过期请重新点击按钮。'),
+              h('button', {
+                className: 'zywb-btn',
+                style: { marginTop: 8 },
+                onClick: function () { setQr(null); } }, '取消'))) : null,
           msg ? h('div', {
             id: 'sprite-token-msg',
             className: 'zywb-note',

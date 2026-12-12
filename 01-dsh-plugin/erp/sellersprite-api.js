@@ -157,6 +157,25 @@ async function mapLimit(list, limit, fn) {
   return out;
 }
 
+/* ★ 2026-12-12 直连卖家精灵（绕过系统/全局代理）：独立 Agent，避免环境里失效的 HTTPS_PROXY 让请求直接 ECONNREFUSED */
+function ssHttpGet(url, headers, timeoutMs) {
+  return new Promise((resolve) => {
+    let u = null;
+    try { u = new URL(url); } catch (e) { return resolve({ status: 0, error: 'bad url', text: '' }); }
+    const req = require('https').request({
+      hostname: u.hostname, path: u.pathname + u.search, method: 'GET',
+      headers, timeout: Math.max(1000, Number(timeoutMs) || 8000),
+      agent: new (require('https').Agent)({ keepAlive: false }),
+    }, (r) => {
+      let d = ''; r.on('data', (c) => d += c);
+      r.on('end', () => resolve({ status: r.statusCode, text: d }));
+    });
+    req.on('timeout', () => { req.destroy(); resolve({ status: 0, error: 'timeout', text: '' }); });
+    req.on('error', (e) => resolve({ status: 0, error: String((e && e.message) || e), text: '' }));
+    req.end();
+  });
+}
+
 async function fetchAsinsChunk(chunk, site, opts) {
   const auth = readAuth();
   if (!auth) return { ok: false, error: 'NO_SS_AUTH', items: {} };
@@ -173,30 +192,26 @@ async function fetchAsinsChunk(chunk, site, opts) {
   const url = `${BASE_URL}/v2/extension/asin/${stUp}?${qs.toString()}`;
   const t0 = Date.now();
   try {
-    const r = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'Auth-Token': auth.token,
-        'Auth-FP': auth.fp,
-        'Random-Token': crypto.randomUUID(),
-        'Accept': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await r.text();
+    const rr = await ssHttpGet(url, {
+      'Auth-Token': auth.token,
+      'Auth-FP': auth.fp,
+      'Random-Token': crypto.randomUUID(),
+      'Accept': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    }, timeoutMs);
+    const text = rr.text || '';
     let json = null;
     try { json = JSON.parse(text); } catch (e) {}
     const ms = Date.now() - t0;
-    if (r.status !== 200 || !json) {
-      return { ok: false, status: r.status, ms, error: (json && json.message) || ('HTTP ' + r.status), items: {} };
+    if (rr.status !== 200 || !json) {
+      return { ok: false, status: rr.status, ms, error: (json && json.message) || rr.error || ('HTTP ' + rr.status), items: {} };
     }
     if (json.code && String(json.code) !== 'OK' && String(json.code) !== '200') {
       const errMsg = json.message || String(json.code);
       if (/token\s*expired|invalid\s*token|unauthorized|sign\s*out/i.test(errMsg) && typeof _onTokenExpired === 'function') {
         try { _onTokenExpired(errMsg); } catch (e) {}
       }
-      return { ok: false, status: r.status, code: json.code, ms, error: errMsg, items: {} };
+      return { ok: false, status: rr.status, code: json.code, ms, error: errMsg, items: {} };
     }
     const list = Array.isArray(json.data) ? json.data : (Array.isArray(json) ? json : []);
     const items = {};
