@@ -2420,7 +2420,7 @@ const SITES9 = [['de', '🇩🇪德国'], ['uk', '🇬🇧英国'], ['us', '🇺
           if (fmode !== 'FBM') { setMsg(''); setBusy(''); return doCalc(); }
           const wK = parseFloat(wKg) || (wG > 0 ? wG / 1000 : 1);
           if (!siteCountry) { setBusy(''); setMsg('⚠ 站点 ' + String(p.site || '(空)').toUpperCase() + ' 没有对应国家/运费表, 请手填物流成本'); return 'skip'; }   /* ★ 配套 P0-8: 不再拿 GB 冒充; 用 'skip' 让后面的链真的停住 */
-          return api('/api/zy/freight/quote?country=' + siteCountry + '&weight=' + Math.max(1, Math.round(wK * 1000)), 'GET', null).then(function (r) {
+          return api('/api/zy/freight/quote?refresh=1&country=' + siteCountry + '&weight=' + Math.max(1, Math.round(wK * 1000)), 'GET', null).then(function (r) {
             const j = r && r.json ? r.json : null;
             const best = j && (j.picked || j.cheapest);
             if (best) { setLogi(String(best.price)); setMsg('✔ 物流成本: ' + best.channel + ' ¥' + best.price + '（智赢实时）'); return; }
@@ -2827,7 +2827,7 @@ comp ? h('div', { className: 'zyp-card' },
        *   不能在卡片里逐站调 /api/listing/check(一页 50 卡 × 6 站点 = 300 请求)。 */
       const [listedMap, setListedMap] = React.useState({});
       React.useEffect(function () {
-        api('/api/products/listed-set', 'GET', null).then(function (r) {
+        api('/api/products/listed-set?fresh=1', 'GET', null).then(function (r) {
           const j = (r && r.json) || {};
           if (j.bySite) setListedMap(j.bySite);
         }).catch(function () { });

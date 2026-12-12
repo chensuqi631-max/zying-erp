@@ -630,7 +630,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
   function loadFreight() {
     var cc = CC[S.site] || S.site;
     if (!(S.weightG > 0)) { S.freight = null; S.freightCh = ''; S.freightErr = '页面未读到重量'; render(); return Promise.resolve(); }
-    return erp('GET', '/api/zy/freight/quote?country=' + encodeURIComponent(cc) + '&weight=' + Math.max(1, Math.round(S.weightG)) + '&channel=' + encodeURIComponent('云途普货')).then(function (j) {
+    return erp('GET', '/api/zy/freight/quote?refresh=1&country=' + encodeURIComponent(cc) + '&weight=' + Math.max(1, Math.round(S.weightG)) + '&channel=' + encodeURIComponent('云途普货')).then(function (j) {
       S.dbg = Object.assign(S.dbg || {}, { freight: JSON.stringify(j).slice(0, 300) });
       if (j && j.picked) { S.freight = Number(j.picked.price); S.freightCh = j.picked.channel; S.freightErr = ''; }
       else if (j && j.cheapest) { S.freight = Number(j.cheapest.price); S.freightCh = j.cheapest.channel; S.freightErr = ''; }
@@ -1061,7 +1061,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       if (!st0) return;
       var cc0 = (CC[String(S.site).toUpperCase()] || String(S.site)).toUpperCase();
       st0.style.color = '#e0b25c'; st0.textContent = '正在获取「云途普货」的运价…';
-      erp('GET', '/api/zy/freight/quote?country=' + encodeURIComponent(cc0) + '&weight=200&refresh=0&channel=' + encodeURIComponent('云途普货')).then(function (j) {
+      erp('GET', '/api/zy/freight/quote?country=' + encodeURIComponent(cc0) + '&weight=200&refresh=1&channel=' + encodeURIComponent('云途普货')).then(function (j) {
         var el0 = bd.querySelector('[data-set=chStatus]'); if (!el0) return;
         if (j && j.ok && j.picked) { el0.style.color = '#5fd08a'; el0.textContent = '✔ 云途普货 ¥' + j.picked.price + ' / 200g · ' + cc0; }
         else if (j && j.ok && j.channelMissing) { el0.style.color = '#e06c72'; el0.textContent = '✖ 该站点无云途普货'; }
@@ -1302,7 +1302,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
                 if (el3) { el3.style.color = color; el3.textContent = txt; }
               }, wait);
             };
-            erp('GET', '/api/zy/freight/quote?country=' + encodeURIComponent(ccNow) + '&weight=200&refresh=0&channel=' + encodeURIComponent(D2.channel || '')).then(function (j) {
+            erp('GET', '/api/zy/freight/quote?country=' + encodeURIComponent(ccNow) + '&weight=200&refresh=1&channel=' + encodeURIComponent(D2.channel || '')).then(function (j) {
               if (!stEl) return;
               if (j && j.ok) {
                 if (j.channelMissing) applyStatus('✖ 该站点没有此渠道（' + ccNow + '），保存后运费会自动用最便宜渠道', '#e06c72');

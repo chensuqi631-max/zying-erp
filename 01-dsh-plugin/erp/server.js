@@ -8398,9 +8398,9 @@ function filterNeedsDetail(filter) {
  *   + products.ifastListed===true。claims 台账【不参与】判定(1.7 万条 storeName 空的历史台账会误判)。 */
 let __listedCache = { at: 0, set: null };
 function invalidateListedCache() { __listedCache = { at: 0, set: null }; __listedShopCache = { at: 0, map: null }; }
-function listedAsinSet() {
+function listedAsinSet(force) {
   const nowMs = Date.now();
-  if (__listedCache.set && nowMs - __listedCache.at < 60000) return __listedCache.set;
+  if (!force && __listedCache.set && nowMs - __listedCache.at < 60000) return __listedCache.set;
   const s = new Set();
   const items = (selectionArchive && selectionArchive.items) || {};
   for (const k of Object.keys(items)) {
@@ -17174,7 +17174,7 @@ const opHandler = (req, res) => {
       /* ★ 2026-11-16 已上架 ASIN 集合（商品管理网页端/回归脚本用） */
       if (p === '/api/products/listed-set' && req.method === 'GET') {
         try {
-          const set = listedAsinSet();
+          const set = listedAsinSet(String(url.searchParams.get('fresh') || url.searchParams.get('live') || '') === '1');
           const asins = Array.from(set);
           /* ★ 2026-11-22 附带「ASIN → 已上架站点」映射: 商品卡要按站点显示上架状态,
            *   不能每张卡再去 /api/listing/check 逐站点查(一页 50 张卡 × 6 站点 = 300 请求)。 */
