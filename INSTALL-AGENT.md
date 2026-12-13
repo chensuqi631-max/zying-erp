@@ -237,6 +237,7 @@ Start-Process $edge -ArgumentList @(
 | `ZYING_COLLECT_EXT` | 自动探测 | 采集浏览器加载的扩展目录 | 扩展路径非标准 |
 | `ZYING_BODY_LIMIT` | 内置 | 请求体上限 | 大文件导入 |
 | `ZYING_TOKEN` | 未设 | 外部调用鉴权 token | 安全加固 |
+| `ZYING_SECURITY_WASM` | `$ZYING_DATA\zy-security.wasm` | 智赢签名模块路径（**开源版不含，需自备**） | 换位置/多份 wasm 时 |
 
 > 代理：ERP 启动会**同步清掉 `HTTP(S)_PROXY`**（死代理会让所有 fetch 报 `fetch failed`）。要保留就设 `ZYING_KEEP_PROXY=1`。
 
@@ -264,11 +265,20 @@ Start-Process $edge -ArgumentList @(
 
 ### 6.2 智赢 ERP（店铺/BG/运费/上架）
 
+> ⚠ **开源版不含闭源签名模块 `zy-security.wasm`**。智赢登录/BG 检测依赖它：
+> - 把自备的 `zy-security.wasm` 放到 `%USERPROFILE%\.zying-erp\data\zy-security.wasm`
+>   （或 `$ZYING_DATA\zy-security.wasm`；也可用环境变量 `ZYING_SECURITY_WASM` 指向任意路径）
+> - **放置后无需重启 ERP**，直接重新点「登录并保存」即可
+> - 仓库**不随包分发、也不允许提交任何 `.wasm`**；没有这个文件时登录会报
+>   `缺少签名模块: …zy-security.wasm`
+> - **不需要 BG 检测可以完全不配智赢账号**：不影响 HTTP 实时采集、面板站点数据、卖家精灵与 ifast 上架
+
 设置 →「👤 智赢账号管理」→ 账号密码 → 登录并保存（短信验证码按提示）。
 
 **验收**：`/api/zy/status` 的 `tokenValid` True、`accounts` 非空
 
 **失败排查**：
+- `缺少签名模块: …zy-security.wasm` → 按上面说明放好 wasm 文件（无需重启）
 - `token expired` → 重新登录
 - `用户名或密码错误，如果错误超过5次将禁止5分钟` → **别连续试**，等 5 分钟或官网确认密码
 
@@ -430,6 +440,7 @@ Invoke-RestMethod 'http://127.0.0.1:3088/api/products/http-probe?asin=B0FFN19MVJ
 | 面板数据旧值/空 | **采集浏览器没开**（无 Cookie → 验证页） | 启动采集浏览器；ERP 也会自动拉起 |
 | `BG 检测失败: fetch failed` | 智赢未登录 / token 过期 | 设置里重新登录智赢 |
 | `ifast 实时查询失败` | ifast 登录态过期 | 采集浏览器登录 ifast → 同步 |
+| `缺少签名模块: …zy-security.wasm` | 开源版不含智赢闭源签名模块 | 把自备 `zy-security.wasm` 放到 `%USERPROFILE%\.zying-erp\data\`（或设 `ZYING_SECURITY_WASM`），无需重启；不用 BG 可忽略 |
 | `TOKEN expired`（卖家精灵） | 到期（48h / guest 更短） | 扫码或「从浏览器获取」 |
 | 价格整数化（12.99→12） | 解析取到空 `a-offscreen` | 升级到含 apex 标签修复版本 |
 | 站点表数值串行（DE 显示 FR 价） | 旧版 BG 覆盖 + 长缓存 | 升级：只取 HTTP 实时值，失败只缓存 45s |

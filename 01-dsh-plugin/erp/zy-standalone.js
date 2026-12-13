@@ -24,7 +24,7 @@ let sellerSprite = null;
 try { sellerSprite = require('./sellersprite-api.js'); } catch (e) {}
 
 const DATA = process.env.ZYING_DATA || path.join(os.homedir(), '.zying-erp', 'data');
-const WASM_FILE = process.env.ZYING_SECURITY_WASM || path.join(os.homedir(), '.zying-erp', 'data', 'zy-security.wasm');   /* ★ 2026-12-07 开源脱敏: 不再随包分发, 用户自备 */
+const WASM_FILE = process.env.ZYING_SECURITY_WASM || path.join(DATA, 'zy-security.wasm');   /* ★ 2026-12-07 开源脱敏: 不随包分发, 用户自备；★ 2026-12-12 跟随 ZYING_DATA */
 const TOKEN_FILE = path.join(DATA, 'zy-token.json');
 const AMZ = process.env.ZYING_AMZ_API || 'https://erp.zying.net/api';
 const SELLER = 'https://seller.zying.net/api';
@@ -40,7 +40,7 @@ const EXT_ID = EXT_IDS[0];
 let _signer = null;
 function signer() {
   if (_signer) return _signer;
-  if (!fs.existsSync(WASM_FILE)) throw new Error('缺少签名模块: ' + WASM_FILE);
+  if (!fs.existsSync(WASM_FILE)) throw new Error('缺少签名模块: ' + WASM_FILE + '（开源版不含智赢闭源签名模块，请将自备的 zy-security.wasm 放到该路径，或设置环境变量 ZYING_SECURITY_WASM 指向文件；仅影响智赢登录与 BG 检测，不使用 BG 可忽略）');
   const wasm = fs.readFileSync(WASM_FILE);
   const inst = new WebAssembly.Instance(new WebAssembly.Module(wasm), {});
   const ex = inst.exports;

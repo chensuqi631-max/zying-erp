@@ -20,7 +20,7 @@ zying-erp/
    ├─ server.js                 # 单体主服务：258 路由 / 商品库 / 采集编排 / 算价 / 上架
    ├─ package.json
    ├─ license.js / license.config.json / tools/license-pub.pem   # 授权
-   ├─ tools/zy-security.wasm    # 签名/校验用 wasm
+   ├─ tools/zy-security.wasm    # 签名/校验用 wasm（★ 不入仓：开源版移除，运行时外置到 %USERPROFILE%\.zying-erp\data\zy-security.wasm，可用 ZYING_SECURITY_WASM 覆盖）
    ├─ vendor/crypto-js.js       # 第三方（智赢签名）
    │
    ├─ 【数据源通道】
