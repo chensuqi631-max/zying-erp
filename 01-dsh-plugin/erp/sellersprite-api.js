@@ -2,6 +2,63 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
+
+const SS_MAX_BODY_BYTES = 5 * 1024 * 1024;
+const SS_MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024;
+
+const ssHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30000,
+  maxSockets: 16,
+  maxFreeSockets: 8,
+  scheduling: 'lifo',
+});
+const ssHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30000,
+  maxSockets: 16,
+  maxFreeSockets: 8,
+  scheduling: 'lifo',
+});
+
+function isZlibSizeLimitError(e) {
+  return !!(e && (e.code === 'ERR_BUFFER_TOO_LARGE' || e.code === 'ERR_DECOMPRESS_TOO_LARGE' || /maxOutputLength|cannot create a Buffer larger/i.test(String(e.message || ''))));
+}
+
+function decodeSsBody(buf, encoding, opts) {
+  if (!buf || !buf.length) return '';
+  const enc = String(encoding || '').trim().toLowerCase();
+  const o = opts || {};
+  const maxOut = Math.max(1, Number(o.maxDecompressedBytes || o.maxOutputLength) || SS_MAX_DECOMPRESSED_BYTES);
+  const zOpts = { maxOutputLength: maxOut };
+  try {
+    if (enc.includes('br')) return zlib.brotliDecompressSync(buf, zOpts).toString('utf8');
+    if (enc.includes('gzip') || enc.includes('x-gzip')) return zlib.gunzipSync(buf, zOpts).toString('utf8');
+    if (enc.includes('deflate')) {
+      try { return zlib.inflateSync(buf, zOpts).toString('utf8'); }
+      catch (eDef) {
+        if (isZlibSizeLimitError(eDef)) throw eDef;
+        return zlib.inflateRawSync(buf, zOpts).toString('utf8');
+      }
+    }
+  } catch (e) {
+    if (isZlibSizeLimitError(e)) {
+      const err = new Error('decompressed body too large');
+      err.code = 'ERR_DECOMPRESS_TOO_LARGE';
+      throw err;
+    }
+    return buf.toString('utf8');
+  }
+  return buf.toString('utf8');
+}
+
+function destroyAgent() {
+  try { ssHttpsAgent.destroy(); } catch (_) {}
+  try { ssHttpAgent.destroy(); } catch (_) {}
+}
 
 const BASE_URL = 'https://www.sellersprite.com';
 const EXT_VER = '5.0.6';
@@ -157,21 +214,91 @@ async function mapLimit(list, limit, fn) {
   return out;
 }
 
-/* ★ 2026-12-12 直连卖家精灵（绕过系统/全局代理）：独立 Agent，避免环境里失效的 HTTPS_PROXY 让请求直接 ECONNREFUSED */
-function ssHttpGet(url, headers, timeoutMs) {
+/* ★ 2026-12-13 直连卖家精灵（绕过失效系统代理 + 共享 keepAlive 连接池 + gzip/deflate/br 解压 + 响应体/解压上限保护） */
+function ssHttpGet(url, headers, timeoutMs, opts) {
   return new Promise((resolve) => {
     let u = null;
     try { u = new URL(url); } catch (e) { return resolve({ status: 0, error: 'bad url', text: '' }); }
-    const req = require('https').request({
-      hostname: u.hostname, path: u.pathname + u.search, method: 'GET',
-      headers, timeout: Math.max(1000, Number(timeoutMs) || 8000),
-      agent: new (require('https').Agent)({ keepAlive: false }),
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+      return resolve({ status: 0, error: 'unsupported protocol', text: '' });
+    }
+    const o = opts || {};
+    const isHttps = u.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const agent = isHttps ? ssHttpsAgent : ssHttpAgent;
+    const ms = Math.max(50, Number(timeoutMs) || 8000);
+    const maxBodyBytes = Math.max(1, Number(o.maxBodyBytes) || SS_MAX_BODY_BYTES);
+    const maxDecompressedBytes = Math.max(1, Number(o.maxDecompressedBytes || o.maxOutputLength) || SS_MAX_DECOMPRESSED_BYTES);
+    const reqHeaders = Object.assign({}, headers || {});
+    const hasAE = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'accept-encoding');
+    if (!hasAE) reqHeaders['Accept-Encoding'] = 'gzip, deflate, br';
+    let settled = false;
+    let activeRes = null;
+    let timer = null;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      resolve(val);
+    };
+    const req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (isHttps ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: reqHeaders,
+      agent,
     }, (r) => {
-      let d = ''; r.on('data', (c) => d += c);
-      r.on('end', () => resolve({ status: r.statusCode, text: d }));
+      activeRes = r;
+      r.on('error', (e) => {
+        try { r.destroy(); } catch (_) {}
+        done({ status: 0, error: String((e && e.message) || e), text: '' });
+      });
+      if (settled) {
+        try { r.destroy(); } catch (_) {}
+        return;
+      }
+      const cl = Number(r.headers && r.headers['content-length']);
+      if (Number.isFinite(cl) && cl > maxBodyBytes) {
+        done({ status: 0, error: 'body too large', text: '' });
+        try { r.destroy(); } catch (_) {}
+        try { req.destroy(); } catch (_) {}
+        return;
+      }
+      const chunks = [];
+      let totalBytes = 0;
+      r.on('data', (c) => {
+        if (settled) return;
+        const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        totalBytes += b.length;
+        if (totalBytes > maxBodyBytes) {
+          done({ status: 0, error: 'body too large', text: '' });
+          try { r.destroy(); } catch (_) {}
+          try { req.destroy(); } catch (_) {}
+          return;
+        }
+        chunks.push(b);
+      });
+      r.on('end', () => {
+        if (settled) return;
+        const buf = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+        let text = '';
+        try {
+          text = decodeSsBody(buf, r.headers && r.headers['content-encoding'], { maxDecompressedBytes });
+        } catch (eDec) {
+          return done({ status: 0, error: String((eDec && eDec.message) || 'decompressed body too large'), text: '' });
+        }
+        done({ status: r.statusCode, text });
+      });
     });
-    req.on('timeout', () => { req.destroy(); resolve({ status: 0, error: 'timeout', text: '' }); });
-    req.on('error', (e) => resolve({ status: 0, error: String((e && e.message) || e), text: '' }));
+    timer = setTimeout(() => {
+      try { if (activeRes) activeRes.destroy(); } catch (_) {}
+      try { req.destroy(); } catch (_) {}
+      done({ status: 0, error: 'timeout', text: '' });
+    }, ms);
+    if (timer.unref) timer.unref();
+    req.on('error', (e) => done({ status: 0, error: String((e && e.message) || e), text: '' }));
     req.end();
   });
 }
@@ -338,4 +465,4 @@ function saveAuth(payload) {
   return status();
 }
 
-module.exports = { readAuth, saveAuth, fetchAsins, fetchMultiSites, status, setOnTokenExpired };
+module.exports = { readAuth, saveAuth, fetchAsins, fetchMultiSites, status, setOnTokenExpired, destroyAgent, ssHttpsAgent, ssHttpAgent, ssHttpGet, decodeSsBody };

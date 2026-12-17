@@ -426,9 +426,10 @@ async function moreAboutAsinRaw(asins, site, opts) {
   const stat = { sprite: 0, v1: 0, fail: 0 };
   const meta = o.meta || {};
 
-  /* ① 卖家精灵批量直取（~200ms/批）：价格/排名/配送/品牌/卖家数/重量/尺寸/上架日 */
+  /* ① 卖家精灵批量直取（~200ms/批）：价格/排名/配送/品牌/卖家数/重量/尺寸/上架日（默认 ZYING_SPRITE_MODE=off 关闭） */
   let spriteMap = {};
-  if (!o.skipSprite && sellerSprite) {
+  const __ssEnabled = String(process.env.ZYING_SPRITE_MODE || 'off').toLowerCase() !== 'off';
+  if (!o.skipSprite && __ssEnabled && sellerSprite) {
     try {
       const sr = await sellerSprite.fetchAsins(list, site, { timeoutMs: Math.min(6000, o.timeoutMs || 6000) });
       if (sr && sr.ok && sr.items) spriteMap = sr.items;

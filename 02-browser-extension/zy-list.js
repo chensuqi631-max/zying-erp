@@ -238,6 +238,7 @@
     topParts.push('<span class="kv"><span class="lbl">跟卖</span><b>' + (info.offers != null && info.offers > 0 ? esc(info.offers + ' 家') : '-') + '</b></span>');
     if (info.firstDays != null) topParts.push('<span class="kv"><span class="lbl">上架</span><b>' + info.firstDays + '</b> 天</span>');
     if (info.brandHasRecord) topParts.push('<span class="kv" style="color:#237804">品牌已备案</span>');
+    if (info._batchErr) topParts.push('<span class="er" style="margin-left:auto" title="可点击下方「补全数据」重试">✗ ' + esc(info._batchErr) + '</span>');
 
     /* 找货按钮栏（自适应 4 列/2x2，兼容窄网格卡片） */
     var btnsHtml = '<div class="zyl-btns">' +
@@ -376,9 +377,10 @@
         var reqBg = failedSites.length ? needBg : true;
         btn.disabled = true;
         btn.textContent = '补全中…';
-        send('ZY_ASIN_SITES_FULL', { asin: a, sites: reqSites.join(','), brand: info.brand || '', fresh: true, withBg: reqBg }, function (res) {
+        send('ZY_ASIN_SITES_FULL', { asin: a, sites: reqSites.join(','), brand: info.brand || '', fresh: true, nocache: true, withBg: reqBg }, function (res) {
           btn.disabled = false;
           if (!res || !res.ok) { btn.textContent = '⟳ 重试补全'; return; }
+          info._batchErr = '';
           var mx0 = info.siteMatrix || {};
           var ss0 = res.siteStats || {};
           var bg0 = res.bgSites || {};
@@ -563,34 +565,55 @@
     });
 
     if (!todo.length) return;
-    // 分批：每批 12 个，逐批请求（避免一次太多导致慢）
+    // 分批：每批 6 个 ASIN（匹配后端 6-worker HTTP 池），逐批请求 + 逐批立即渲染，单批失败只标该批不影响其余批次
+    var ZY_CARDS_BATCH_SIZE = 6;
     var chunks = [];
-    for (var i = 0; i < todo.length; i += 12) chunks.push(todo.slice(i, i + 12));
-    chunks.forEach(function (chunk, idx) {
-      setTimeout(function () {
-        send('ZY_CARDS', { asins: chunk.map(function (x) { return x.asin; }), site: siteOf() }, function (res) {
-          if (!res || !res.ok || !res.items) {
-            chunk.forEach(function (c) {
-              var b = blockOf(c.node);
-              if (b) { b.innerHTML = '<span class="er">✗ ' + esc((res && (res.error || res.message)) || '取数失败') + '</span>'; }
-            });
-            return;
-          }
+    for (var i = 0; i < todo.length; i += ZY_CARDS_BATCH_SIZE) chunks.push(todo.slice(i, i + ZY_CARDS_BATCH_SIZE));
+    function runBatch(idx) {
+      if (idx >= chunks.length) return;
+      var chunk = chunks[idx];
+      send('ZY_CARDS', { asins: chunk.map(function (x) { return x.asin; }), site: siteOf() }, function (res) {
+        if (!res || !res.ok || !res.items) {
+          var errTxt = (res && (res.error || res.message)) || '批次取数失败';
           chunk.forEach(function (c) {
-            var info = res.items[c.asin];
-            if (!info) { var b0 = blockOf(c.node); if (b0) b0.style.display = 'none'; return; }
-            info = mergeDomInfo(info, c.dom);
-            cacheSet(c.asin, info);
             var b = blockOf(c.node);
-            renderBlock(b, info);
-            if (b) {
+            if (!b) return;
+            if (c.dom) {
+              var fallbackInfo = Object.assign({}, c.dom, { _batchErr: errTxt });
+              renderBlock(b, fallbackInfo);
               b.setAttribute('data-zyl', '1');
-              scheduleMatrixHydrate(c.asin, b, info);
+            } else {
+              b.innerHTML = '<span class="er">✗ ' + esc(errTxt) + '</span>';
             }
           });
+          runBatch(idx + 1);
+          return;
+        }
+        chunk.forEach(function (c) {
+          var info = res.items[c.asin];
+          if (!info) {
+            var b0 = blockOf(c.node);
+            if (b0 && c.dom) {
+              renderBlock(b0, Object.assign({}, c.dom, { _batchErr: '未返回该商品数据' }));
+            } else if (b0) {
+              b0.innerHTML = '<span class="er">✗ 未返回该商品数据</span>';
+            }
+            return;
+          }
+          info = mergeDomInfo(info, c.dom);
+          info._batchErr = '';
+          cacheSet(c.asin, info);
+          var b = blockOf(c.node);
+          renderBlock(b, info);
+          if (b) {
+            b.setAttribute('data-zyl', '1');
+            scheduleMatrixHydrate(c.asin, b, info);
+          }
         });
-      }, idx * 250);
-    });
+        runBatch(idx + 1);
+      });
+    }
+    runBatch(0);
   }
 
   function blockOf(card) {

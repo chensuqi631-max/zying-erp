@@ -209,6 +209,8 @@ const MODES = [
     { f: 'maxShops', label: '最多进几个店铺 (0=不限, 只有商品页链接才会用到)', type: 'number', def: '0' },
     { f: 'maxItems', label: '每店铺 / 每品牌商品数上限 (0=无限制)', type: 'number', def: '0' },
     { f: 'collectBrands', label: '是否采品牌商品', type: 'check', def: '1', checkLabel: '勾选 = 采集店铺商品去重后的品牌商品（不勾 = 只采店铺）' },
+    { f: 'useCloud', label: '云端分布式采集', type: 'check', def: '0', checkLabel: '☁️ 交由云端执行（免占本机浏览器）' },
+    { f: 'cloudEnrich6', label: '6 国数据同步补齐', type: 'check', def: '1', checkLabel: '🌍 同步补齐英/法/德/意/西/澳 6 国数据' },
     { f: 'delayMs', label: '限速: 每个单元之间等待毫秒 (默认 1500; 5000=更稳更慢)', type: 'number', def: '1500' },
     { f: 'jobId', label: '断点续跑 (可选): 填 last = 继续最近未跑完的任务, 或填具体任务号', ph: '一般不用手填 —— 用下方「🔗 多链接采集任务」卡片上的「继续上次任务 / 重跑失败」按钮' },
     { f: 'zip', label: '配送邮编 (可选, 留空用该站点默认)', ph: '如 2000 (澳洲) / SW1A1AA (英国) / 10001 (美国)' }
@@ -1063,7 +1065,16 @@ styles.insert('.zywb{display:flex;flex-direction:column;height:100%;min-height:0
       };
       // ★ 2026-09: 采集面板原来只定义 loadCatTree 却从不调用 → 统一过滤面板的「类目(排除法)」chips
       //   一直显示"暂无一级类目数据"(等于没有类目排除)。这里与商品管理一致, 挂载时就拉一次类目树。
-      React.useEffect(function () { reloadRules(); reloadCollectLogs(); loadCatTree(); }, []);
+      const [cloudDefaultSites, setCloudDefaultSites] = React.useState(null);
+      const loadCloudDefaultSites = function () {
+        props.api('/api/cloud/config', 'GET', null).then(function (r) {
+          const j = (r && r.json) || {};
+          if (r && r.ok && j && j.ok !== false && Array.isArray(j.defaultEnrichSites)) {
+            setCloudDefaultSites(j.defaultEnrichSites.slice());
+          }
+        }).catch(function () {});
+      };
+      React.useEffect(function () { reloadRules(); reloadCollectLogs(); loadCatTree(); loadCloudDefaultSites(); }, []);
       // 常驻轮询服务端真实进度: 采集可能由别处发起(API/工具/另一标签页), 停止按钮必须按服务端状态启用
       React.useEffect(function () {
         const poll = function () {
@@ -1343,6 +1354,19 @@ const waitGenericDone = function (modeObj, meta) {
         if ((modeObj.mode === 'list-filtered' || modeObj.mode === 'shoplinks') && body.filter) {
           const f2 = Object.assign({}, body.filter); delete f2.sites; delete f2.site; body.filter = f2;
         }
+        if (modeObj.mode === 'shoplinks') {
+          if (body.useCloud) {
+            body.executor = 'cloud';
+            const fallback6 = ['uk', 'de', 'fr', 'it', 'es', 'au'];
+            body.enrichSites = body.cloudEnrich6
+              ? ((Array.isArray(cloudDefaultSites) && cloudDefaultSites.length) ? cloudDefaultSites.slice() : fallback6)
+              : [];
+            delete body.cloudEnrich6;
+          } else {
+            delete body.useCloud;
+            delete body.cloudEnrich6;
+          }
+        }
         /* ★ aod/panel/jumpDetail 这类开关后端判的是 `!== false` / `=== true||1||'1'`,
          *   字符串 '0' 会被前者当成真 → 必须转成真布尔, 否则"关"不掉。【保留】同上。 */
         if (modeObj.mode === 'list-filtered') {
@@ -1387,6 +1411,14 @@ if (r && r.ok && r.json && r.json.async) {
           // 进度条不用管 —— 上面那个 2 秒常驻轮询已经在显示 step/采集数/新增/店铺 x/y 了。
           if (r && r.ok && r.json && r.json.started) {
             var lk = r.json.links || 0;
+            if (r.json.executor === 'cloud') {
+              var esTxt = (Array.isArray(r.json.enrichSites) && r.json.enrichSites.length)
+                ? (' · 补齐 ' + r.json.enrichSites.map(function (s) { return String(s).toUpperCase(); }).join('/'))
+                : '';
+              setLogs(function (ls) { return ls.concat(['☁️ 已提交云端采集 (' + lk + ' 条链接' + esTxt + ' · 任务 ' + (r.json.jobId || '-') + ')，后台自动增量入库']); });
+              waitLinksDone({ name: modeObj.name + '（云端）', links: lk });
+              return;
+            }
             var bs = r.json.batchSize || 20;
             setLogs(function (ls) { return ls.concat(['▶ 已提交, 后台采集中 (' + lk + ' 条链接 · 每批 ' + bs + ' 条 → ' + Math.ceil(lk / bs) + ' 批' + (r.json.resume ? ' · 断点续跑' : '') + ') · 每店 ' + (r.json.shopPages || 1) + ' 页 / 每品牌 ' + (r.json.brandPages || 1) + ' 页' + (r.json.brandSourcePages != null ? (' · 提品牌前 ' + r.json.brandSourcePages + ' 页') : '') + ' · 采品牌商品: ' + (r.json.collectBrands ? '是' : '否') + (r.json.jobId ? ' · 任务 ' + r.json.jobId : '')]); });
             reloadLinkJobs();                       // 任务卡立刻显示新任务
@@ -2121,9 +2153,9 @@ const SITES9 = [['de', '🇩🇪德国'], ['uk', '🇬🇧英国'], ['us', '🇺
       const [siteMsg, setSiteMsg] = React.useState('');
       const siteShop = (String(props.shop || '').toUpperCase() || 'DE');
       const SITES_ALL = ['de', 'fr', 'it', 'es', 'uk', 'au'];
-      const loadSiteData = function () {
+      const loadSiteData = function (nocache) {
         if (!p.asin) return;
-        api('/api/zy/asin-sites?asin=' + encodeURIComponent(p.asin) + '&sites=' + SITES_ALL.join(',') + '&fresh=1', 'GET', null)
+        api('/api/zy/asin-sites?asin=' + encodeURIComponent(p.asin) + '&sites=' + SITES_ALL.join(',') + '&fresh=1' + (nocache ? '&nocache=1' : ''), 'GET', null)
           .then(function (r) { if (r && r.ok && r.json) setSiteData(r.json); })
           .catch(function () {});
         /* 各站点上架记录（✅已上架 时间/价格） */
@@ -2137,7 +2169,7 @@ const SITES9 = [['de', '🇩🇪德国'], ['uk', '🇬🇧英国'], ['us', '🇺
           setSiteListing(m);
         }).catch(function () {});
       };
-      React.useEffect(function () { loadSiteData(); }, [p.asin]);
+      React.useEffect(function () { loadSiteData(false); }, [p.asin]);
       const doSiteBg = function () {
         if (!p.asin) return;
         setSiteBusy(true); setSiteMsg('正在获取全部站点 BG / 配送 / 排名…');
@@ -2148,13 +2180,14 @@ const SITES9 = [['de', '🇩🇪德国'], ['uk', '🇬🇧英国'], ['us', '🇺
           const __cn = { OK: '可售', APPROVAL_REQUIRED: '需批准', NOT_ELIGIBLE: '不可售', ASIN_NOT_FOUND: '无ASIN', ERROR: '失败' };
           const bgs = Object.keys(j.bg || {}).map(function (k) { return k + '=' + (__cn[j.bg[k].status] || j.bg[k].status); }).join(', ');
           setSiteMsg('✔ 已获取 ' + Object.keys(j.items || {}).length + ' 个站点 · BG: ' + (bgs || '-'));
-          loadSiteData();
+          loadSiteData(true);
         }).catch(function (e) { setSiteBusy(false); setSiteMsg('✗ ' + String(e && e.message || e)); });
       };
       const siteCard = h('div', { className: 'zyp-card' },
         h('div', { className: 'zyp-h' }, '🌐 多站点数据 · 全部站点（含 BG/排名/跟卖/配送/中国卖家/链接）'),
         h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 } },
-          h('button', { className: 'zyp-btn', disabled: siteBusy, onClick: doSiteBg }, siteBusy ? '获取中…' : '获取BG检测结果 (全部站点)')),
+          h('button', { className: 'zyp-btn', disabled: siteBusy, onClick: doSiteBg }, siteBusy ? '获取中…' : '获取BG检测结果 (全部站点)'),
+          h('button', { className: 'zyp-btn', disabled: siteBusy, onClick: function () { loadSiteData(true); } }, '⟳ 刷新多站点')),
         siteMsg ? h('div', { className: 'zyp-note', style: { marginBottom: 4 } }, siteMsg) : null,
         (function () {
           const it = (siteData && siteData.items) || {};
@@ -3382,7 +3415,17 @@ comp ? h('div', { className: 'zyp-card' },
       const after = function () { setSel({}); load(); };
       const batchSave = function () { const a = needSel(); if (!a) return; api('/api/products/save', 'POST', { asins: a, saved: true }).then(function (r) { setMsg('✔ 已保存 ' + a.length + ' 个商品到产品库'); load(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); };
       const batchClaim = function () { const a = needSel(); if (!a) return; let ok = 0; const next = function (i) { if (i >= a.length) { setMsg('✔ 已认领 ' + ok + '/' + a.length + ' 个到草稿箱'); return; } api('/api/claims', 'POST', { asin: a[i] }).then(function () { ok++; next(i + 1); }).catch(function () { next(i + 1); }); }; next(0); };
-      const batchSync = function () { const a = needSel(); if (!a) return; api('/api/products/sync', 'POST', { asins: a }).then(function () { setMsg('🔄 已同步刷新 ' + a.length + ' 个商品'); load(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); };
+      const batchSync = function () {
+        const a = needSel(); if (!a) return;
+        setMsg('⏳ 正在刷新 ' + a.length + ' 个商品…');
+        api('/api/products/sync', 'POST', { asins: a }).then(function (r) {
+          const j = (r && r.json) || {};
+          if (!r || !r.ok || j.ok === false) { setMsg('✗ ' + (j.error || (r && r.status ? 'HTTP ' + r.status : '刷新失败'))); return; }
+          const failN = Number(j.failed || 0), okN = Number(j.updated != null ? j.updated : (j.synced || 0));
+          setMsg('🔄 已刷新 ' + okN + ' 个，失败 ' + failN + ' 个');
+          load();
+        }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); });
+      };
       const batchDelete = function () { const a = needSel(); if (!a) return; setMsg(null); setModal2({ title: '删除商品', rows: ['确定删除选中的 ' + a.length + ' 个商品吗?'], onOk: function () { api('/api/products/delete', 'POST', { asins: a }).then(function (r) { setMsg('🗑 已删除 ' + a.length + ' 个商品'); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
       const clearAll = function () { setModal2({ title: '一键清空', rows: ['⚠️ 确定清空全部商品吗? 清空后可点「↩ 重置」恢复种子数据。', '再次确认: 此操作不可撤销。'], onOk: function () { api('/api/products/clear', 'POST', {}).then(function (r) { setMsg('🧹 已清空'); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
       const resetAll = function () { setModal2({ title: '重置种子', rows: ['恢复初始种子数据?'], onOk: function () { api('/api/products/reset', 'POST', {}).then(function () { setMsg('↩ 已重置'); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
@@ -5877,6 +5920,393 @@ comp ? h('div', { className: 'zyp-card' },
       const [qr, setQr] = React.useState(null);            // 卖家精灵扫码登录 {ticket, qrUrl}
       const [qrBusy, setQrBusy] = React.useState(false);
 
+      /* ─── Amazon SP-API 官方直连设置状态 ─── */
+      const SP_REGION_SITES = {
+        EU: ['uk', 'de', 'fr', 'it', 'es', 'nl', 'be', 'se', 'pl', 'ae', 'sa', 'in'],
+        NA: ['us', 'ca', 'mx', 'br'],
+        FE: ['au', 'jp', 'sg'],
+      };
+      const SP_DEFAULT_SITES = {
+        EU: ['uk', 'de', 'fr', 'it', 'es'],
+        NA: ['us', 'ca'],
+        FE: ['au', 'jp'],
+      };
+      const [spStatus, setSpStatus] = React.useState(null);
+      const [spLoadErr, setSpLoadErr] = React.useState('');
+      const [spBusy, setSpBusy] = React.useState(false);
+      const [spTestingId, setSpTestingId] = React.useState('');
+      const [spDelConfirm, setSpDelConfirm] = React.useState('');
+      const [spMsg, setSpMsg] = React.useState('');
+      const [spMsgTone, setSpMsgTone] = React.useState('info');
+      const [spEditId, setSpEditId] = React.useState('');
+      const [spLabel, setSpLabel] = React.useState('');
+      const [spSellerId, setSpSellerId] = React.useState('');
+      const [spRegion, setSpRegion] = React.useState('EU');
+      const [spSites, setSpSites] = React.useState(SP_DEFAULT_SITES.EU.slice());
+      const [spClientId, setSpClientId] = React.useState('');
+      const [spClientSecret, setSpClientSecret] = React.useState('');
+      const [spRefreshToken, setSpRefreshToken] = React.useState('');
+      const [spEnabled, setSpEnabled] = React.useState(true);
+
+      /* ─── 云端采集节点（6 国分布式采集）设置状态 ─── */
+      const CLOUD_ALL_SITES = ['uk', 'de', 'fr', 'it', 'es', 'au'];
+      const cloudMountedRef = React.useRef(true);
+      const cloudOpLockRef = React.useRef(false);
+      const [cloudCfg, setCloudCfg] = React.useState(null);
+      const [cloudLoadErr, setCloudLoadErr] = React.useState('');
+      const [cloudBusy, setCloudBusy] = React.useState(false);
+      const [cloudTesting, setCloudTesting] = React.useState(false);
+      const [cloudEnabled, setCloudEnabled] = React.useState(false);
+      const [cloudEndpoint, setCloudEndpoint] = React.useState('');
+      const [cloudToken, setCloudToken] = React.useState('');
+      const [cloudSites, setCloudSites] = React.useState(CLOUD_ALL_SITES.slice());
+      const [cloudTestInfo, setCloudTestInfo] = React.useState(null);
+      const [cloudMsg, setCloudMsg] = React.useState('');
+      const [cloudMsgTone, setCloudMsgTone] = React.useState('info');
+
+      const applyCloudCfg = function (j) {
+        if (!j || typeof j !== 'object') return;
+        setCloudCfg(j);
+        setCloudEnabled(!!j.enabled);
+        setCloudEndpoint(j.endpoint || '');
+        setCloudSites(Array.isArray(j.defaultEnrichSites) ? j.defaultEnrichSites.slice() : CLOUD_ALL_SITES.slice());
+      };
+
+      const mergeCloudTestStatusOnly = function (j) {
+        if (!j || typeof j !== 'object') return;
+        setCloudCfg(function (prev) {
+          return Object.assign({}, prev || {}, {
+            lastTestAt: j.lastTestAt !== undefined ? j.lastTestAt : (prev && prev.lastTestAt),
+            lastTestOk: j.lastTestOk !== undefined ? j.lastTestOk : (prev && prev.lastTestOk),
+            lastTestErr: j.lastTestErr !== undefined ? j.lastTestErr : (prev && prev.lastTestErr),
+            configured: j.configured !== undefined ? j.configured : (prev && prev.configured),
+            hasToken: j.hasToken !== undefined ? j.hasToken : (prev && prev.hasToken),
+            tokenPreview: j.tokenPreview !== undefined ? j.tokenPreview : (prev && prev.tokenPreview),
+          });
+        });
+      };
+
+      const loadCloudConfig = function () {
+        setCloudLoadErr('');
+        api('/api/cloud/config', 'GET', null).then(function (r) {
+          if (!cloudMountedRef.current) return;
+          const j = (r && r.json) || {};
+          if (r && r.ok && j && j.ok !== false) {
+            applyCloudCfg(j);
+            setCloudLoadErr('');
+          } else {
+            const errTxt = (j && j.error) || ('HTTP ' + ((r && r.status) || '异常'));
+            setCloudLoadErr(errTxt);
+          }
+        }).catch(function (e) {
+          if (!cloudMountedRef.current) return;
+          setCloudLoadErr(String((e && e.message) || e));
+        });
+      };
+
+      const toggleCloudSite = function (siteCode) {
+        setCloudSites(function (prev) {
+          const arr = Array.isArray(prev) ? prev.slice() : [];
+          const idx = arr.indexOf(siteCode);
+          if (idx >= 0) arr.splice(idx, 1);
+          else arr.push(siteCode);
+          return arr;
+        });
+      };
+
+      const saveCloudConfig = function () {
+        if (cloudOpLockRef.current || cloudBusy || cloudTesting) return;
+        const ep = String(cloudEndpoint || '').trim();
+        const tok = String(cloudToken || '').trim();
+        if (cloudEnabled && !ep) {
+          setCloudMsgTone('err');
+          setCloudMsg('✗ 启用云端采集节点前请填写云端服务地址');
+          return;
+        }
+        if (cloudEnabled && !tok && !(cloudCfg && cloudCfg.hasToken)) {
+          setCloudMsgTone('err');
+          setCloudMsg('✗ 首次启用云端采集节点请填写访问密钥');
+          return;
+        }
+        cloudOpLockRef.current = true;
+        setCloudBusy(true);
+        setCloudMsgTone('info');
+        setCloudMsg('⏳ 正在保存云端采集节点配置（密钥本机 AES-256-GCM 加密）…');
+        const payload = {
+          enabled: !!cloudEnabled,
+          endpoint: ep,
+          defaultEnrichSites: cloudSites,
+        };
+        if (tok) payload.token = tok;
+        api('/api/cloud/config', 'POST', payload).then(function (r) {
+          cloudOpLockRef.current = false;
+          if (!cloudMountedRef.current) return;
+          const j = (r && r.json) || {};
+          setCloudBusy(false);
+          if (r && r.ok && j.ok !== false) {
+            applyCloudCfg(j.config || j);
+            setCloudToken('');
+            setCloudTestInfo(null);
+            setCloudMsgTone('ok');
+            setCloudMsg('✓ 云端采集节点配置已保存（访问密钥已本机 AES-256-GCM 加密存储）');
+          } else {
+            setCloudMsgTone('err');
+            setCloudMsg('✗ 保存失败：' + (j.error || '未知错误'));
+          }
+        }).catch(function (e) {
+          cloudOpLockRef.current = false;
+          if (!cloudMountedRef.current) return;
+          setCloudBusy(false);
+          setCloudMsgTone('err');
+          setCloudMsg('✗ 保存失败：' + String((e && e.message) || e));
+        });
+      };
+
+      const fmtCloudMem = function (mem) {
+        if (!mem || typeof mem !== 'object') return '';
+        const freeMb = mem.freeMB != null ? mem.freeMB
+          : (mem.availableMB != null ? mem.availableMB
+            : (mem.freeBytes != null ? Math.round(mem.freeBytes / 1048576) : null));
+        const totalMb = mem.totalMB != null ? mem.totalMB
+          : (mem.totalBytes != null ? Math.round(mem.totalBytes / 1048576) : null);
+        if (freeMb != null && totalMb != null) return '可用内存 ' + freeMb + '/' + totalMb + 'MB';
+        if (freeMb != null) return '可用内存 ' + freeMb + 'MB';
+        if (mem.rssMB != null) return 'RSS ' + mem.rssMB + 'MB';
+        return '';
+      };
+
+      const testCloudNode = function () {
+        if (cloudOpLockRef.current || cloudBusy || cloudTesting) return;
+        cloudOpLockRef.current = true;
+        setCloudTesting(true);
+        setCloudMsgTone('info');
+        setCloudMsg('⏳ 正在测试云端采集节点连通性与 6 国就绪状态…');
+        api('/api/cloud/test', 'POST', {}).then(function (r) {
+          cloudOpLockRef.current = false;
+          if (!cloudMountedRef.current) return;
+          const j = (r && r.json) || {};
+          setCloudTesting(false);
+          // 仅更新测试状态字段，不覆写用户正在编辑的未保存表单字段
+          if (j.config) mergeCloudTestStatusOnly(j.config);
+          if (r && r.ok && j.ok) {
+            setCloudTestInfo(j);
+            const sitesTxt = (Array.isArray(j.sites) && j.sites.length)
+              ? j.sites.map(function (s) { return String(s).toUpperCase(); }).join('/')
+              : '未上报';
+            const memTxt = fmtCloudMem(j.memory);
+            setCloudMsgTone('ok');
+            setCloudMsg('✅ 连接成功（' + (j.ms || 0) + 'ms）：' + (j.service || 'cloud-collector') + (j.version ? (' v' + j.version) : '')
+              + ' · 站点 [' + sitesTxt + ']' + (memTxt ? (' · ' + memTxt) : '') + ' · 活动任务 ' + (j.activeJobs || 0));
+          } else {
+            setCloudTestInfo(null);
+            setCloudMsgTone('err');
+            setCloudMsg('❌ 连接失败：' + (j.error || '请检查云端服务地址与访问密钥'));
+          }
+        }).catch(function (e) {
+          cloudOpLockRef.current = false;
+          if (!cloudMountedRef.current) return;
+          setCloudTesting(false);
+          setCloudTestInfo(null);
+          setCloudMsgTone('err');
+          setCloudMsg('❌ 测试异常：' + String((e && e.message) || e));
+        });
+      };
+
+      const loadSpStatus = function () {
+        setSpLoadErr('');
+        api('/api/spapi/status', 'GET', null).then(function (r) {
+          const j = (r && r.json) || {};
+          if (r && r.ok && j && j.ok !== false) {
+            setSpStatus(j);
+            setSpLoadErr('');
+          } else {
+            const errTxt = (j && j.error) || ('HTTP ' + ((r && r.status) || '异常'));
+            setSpLoadErr(errTxt);
+            setSpMsgTone('err');
+            setSpMsg('✗ 读取 SP-API 状态失败：' + errTxt);
+          }
+        }).catch(function (e) {
+          const errTxt = String((e && e.message) || e);
+          setSpLoadErr(errTxt);
+          setSpMsgTone('err');
+          setSpMsg('✗ 读取 SP-API 状态失败：' + errTxt);
+        });
+      };
+
+      const resetSpForm = function () {
+        setSpEditId('');
+        setSpLabel('');
+        setSpSellerId('');
+        setSpRegion('EU');
+        setSpSites(SP_DEFAULT_SITES.EU.slice());
+        setSpClientId('');
+        setSpClientSecret('');
+        setSpRefreshToken('');
+        setSpEnabled(true);
+      };
+
+      const onSpRegionChange = function (nextReg) {
+        const reg = String(nextReg || 'EU').toUpperCase();
+        setSpRegion(reg);
+        setSpSites((SP_DEFAULT_SITES[reg] || []).slice());
+      };
+
+      const toggleSpSite = function (siteCode) {
+        setSpSites(function (prev) {
+          const arr = Array.isArray(prev) ? prev.slice() : [];
+          const idx = arr.indexOf(siteCode);
+          if (idx >= 0) arr.splice(idx, 1);
+          else arr.push(siteCode);
+          return arr;
+        });
+      };
+
+      const changeSpProvider = function (mode) {
+        setSpBusy(true);
+        setSpMsgTone('info');
+        setSpMsg('⏳ 正在切换 BG 数据源模式…');
+        api('/api/spapi/provider', 'POST', { mode: mode }).then(function (r) {
+          const j = (r && r.json) || {};
+          setSpBusy(false);
+          if (r && r.ok && j.ok !== false) {
+            setSpStatus(j);
+            const effMode = j.providerMode || mode;
+            const modeText = effMode === 'spapi' ? '仅 SP-API' : (effMode === 'zying' ? '仅智赢' : '自动（优先 SP-API）');
+            if (j.envProviderMode && j.envProviderMode !== mode) {
+              setSpMsgTone('info');
+              setSpMsg('✓ 配置已保存，但当前受环境变量 ZYING_BG_PROVIDER=' + j.envProviderMode + ' 覆盖，实际生效模式仍为：' + modeText);
+            } else {
+              setSpMsgTone('ok');
+              setSpMsg('✓ 已切换 BG 数据源模式为：' + modeText);
+            }
+          } else {
+            setSpMsgTone('err');
+            setSpMsg('✗ 切换失败：' + (j.error || '未知错误'));
+          }
+        }).catch(function (e) {
+          setSpBusy(false);
+          setSpMsgTone('err');
+          setSpMsg('✗ 切换失败：' + String((e && e.message) || e));
+        });
+      };
+
+      const saveSpAccount = function () {
+        const sid = String(spSellerId || '').trim();
+        if (!sid) { setSpMsgTone('err'); setSpMsg('✗ 请填写 Seller ID'); return; }
+        if (!spSites || !spSites.length) { setSpMsgTone('err'); setSpMsg('✗ 请至少选择一个站点'); return; }
+        if (!spEditId) {
+          if (!String(spClientId || '').trim() || !String(spClientSecret || '').trim() || !String(spRefreshToken || '').trim()) {
+            setSpMsgTone('err');
+            setSpMsg('✗ 新增账号必须填写 LWA Client ID、Client Secret 与 Refresh Token');
+            return;
+          }
+        }
+        setSpBusy(true);
+        setSpMsgTone('info');
+        setSpMsg(spEditId ? '⏳ 正在更新 SP-API 账号…' : '⏳ 正在保存 SP-API 账号（AES-256-GCM 加密）…');
+        const payload = {
+          label: String(spLabel || '').trim(),
+          sellerId: sid,
+          region: spRegion,
+          sites: spSites,
+          enabled: !!spEnabled,
+        };
+        if (spEditId) payload.id = spEditId;
+        if (String(spClientId || '').trim()) payload.clientId = String(spClientId).trim();
+        if (String(spClientSecret || '').trim()) payload.clientSecret = String(spClientSecret).trim();
+        if (String(spRefreshToken || '').trim()) payload.refreshToken = String(spRefreshToken).trim();
+        api('/api/spapi/accounts', 'POST', payload).then(function (r) {
+          const j = (r && r.json) || {};
+          setSpBusy(false);
+          if (r && r.ok && j.ok !== false) {
+            if (j.status) setSpStatus(j.status);
+            else loadSpStatus();
+            setSpMsgTone('ok');
+            setSpMsg(j.updated ? '✓ SP-API 账号已更新（敏感凭证已加密保存）' : '✓ SP-API 账号已添加，可点击「🔍 测试连接」验证授权');
+            resetSpForm();
+          } else {
+            setSpMsgTone('err');
+            setSpMsg('✗ 保存失败：' + (j.error || '未知错误'));
+          }
+        }).catch(function (e) {
+          setSpBusy(false);
+          setSpMsgTone('err');
+          setSpMsg('✗ 保存失败：' + String((e && e.message) || e));
+        });
+      };
+
+      const startEditSpAccount = function (acct) {
+        if (!acct) return;
+        setSpEditId(acct.id);
+        setSpLabel(acct.label || '');
+        setSpSellerId(acct.sellerId || '');
+        setSpRegion(acct.region || 'EU');
+        setSpSites(Array.isArray(acct.sites) ? acct.sites.slice() : []);
+        setSpClientId('');
+        setSpClientSecret('');
+        setSpRefreshToken('');
+        setSpEnabled(acct.enabled !== false);
+        setSpDelConfirm('');
+        setSpMsgTone('info');
+        setSpMsg('✏️ 正在编辑「' + (acct.label || acct.sellerId) + '」：Client ID / Secret / Refresh Token 留空将保留原加密值。');
+      };
+
+      const testSpAccount = function (acct) {
+        if (!acct || !acct.id || spTestingId) return;
+        setSpTestingId(acct.id);
+        setSpMsgTone('info');
+        setSpMsg('⏳ 正在向 Amazon LWA 与 SP-API 测试「' + (acct.label || acct.sellerId) + '」连接…');
+        api('/api/spapi/accounts/test', 'POST', { id: acct.id }).then(function (r) {
+          const j = (r && r.json) || {};
+          setSpTestingId('');
+          if (j.status) setSpStatus(j.status);
+          else loadSpStatus();
+          if (r && r.ok && j.ok) {
+            const mps = Array.isArray(j.marketplaces) ? j.marketplaces : [];
+            const mpNames = mps.map(function (m) { return m.abbr || m.countryCode || m.id; }).filter(Boolean).join(', ');
+            setSpMsgTone('ok');
+            setSpMsg('✅ 连接成功（' + (j.ms || 0) + 'ms）：授权参与站点 ' + mps.length + ' 个' + (mpNames ? (' [' + mpNames + ']') : ''));
+          } else {
+            setSpMsgTone('err');
+            setSpMsg('❌ 测试失败：' + (j.error || '请检查 Client ID / Secret / Refresh Token 与地区是否匹配'));
+          }
+        }).catch(function (e) {
+          setSpTestingId('');
+          setSpMsgTone('err');
+          setSpMsg('❌ 测试异常：' + String((e && e.message) || e));
+        });
+      };
+
+      const removeSpAccount = function (acct) {
+        if (!acct || !acct.id) return;
+        if (spDelConfirm !== acct.id) {
+          setSpDelConfirm(acct.id);
+          setSpMsgTone('info');
+          setSpMsg('再点一次「确认删除」将永久移除 SP-API 账号「' + (acct.label || acct.sellerId) + '」');
+          return;
+        }
+        setSpBusy(true);
+        setSpDelConfirm('');
+        api('/api/spapi/accounts/remove', 'POST', { id: acct.id }).then(function (r) {
+          const j = (r && r.json) || {};
+          setSpBusy(false);
+          if (r && r.ok && j.ok !== false) {
+            if (j.status) setSpStatus(j.status);
+            else loadSpStatus();
+            if (spEditId === acct.id) resetSpForm();
+            setSpMsgTone('ok');
+            setSpMsg('✓ 已删除 SP-API 账号「' + (j.label || acct.label || acct.id) + '」');
+          } else {
+            setSpMsgTone('err');
+            setSpMsg('✗ 删除失败：' + (j.error || '未知错误'));
+          }
+        }).catch(function (e) {
+          setSpBusy(false);
+          setSpMsgTone('err');
+          setSpMsg('✗ 删除失败：' + String((e && e.message) || e));
+        });
+      };
+
       const loadStatus = function (verify) {
         setChecking(true);
         api('/api/sprite/status' + (verify ? '?verify=1' : ''), 'GET', null).then(function (r) {
@@ -5893,7 +6323,13 @@ comp ? h('div', { className: 'zyp-card' },
         });
       };
 
-      React.useEffect(function () { loadStatus(true); }, []);
+      React.useEffect(function () {
+        cloudMountedRef.current = true;
+        loadStatus(true);
+        loadSpStatus();
+        loadCloudConfig();
+        return function () { cloudMountedRef.current = false; };
+      }, []);
 
       const syncToken = function () {
         setBusy(true);
@@ -6005,7 +6441,323 @@ comp ? h('div', { className: 'zyp-card' },
           : (liveBad ? '❌ Token 已过期/失效'
             : (configured ? '⚠ 已配置（未验证）' : '⚠ 尚未配置 Token')));
 
+      const spMode = (spStatus && spStatus.providerMode) || 'auto';
+      const spEffective = (spStatus && spStatus.effectiveProvider) || 'zying';
+      const spAccounts = (spStatus && Array.isArray(spStatus.accounts)) ? spStatus.accounts : [];
+      const spVirtualCount = (spStatus && Number(spStatus.virtualAccountCount)) || 0;
+      const spSiteCount = (spStatus && Array.isArray(spStatus.sites)) ? spStatus.sites.length : 0;
+      const spBadge = spStatus == null
+        ? (spLoadErr ? { text: '❌ 状态读取失败', color: '#f85149' } : { text: '⏳ 读取中…', color: '#8a8a96' })
+        : (spMode === 'zying'
+          ? { text: '仅智赢模式', color: '#8ab4ff' }
+          : (spMode === 'spapi' && spVirtualCount === 0
+            ? { text: '⚠ 仅 SP-API 模式（尚未配置账号）', color: '#f85149' }
+            : (spEffective === 'spapi' && spVirtualCount > 0
+              ? { text: '✅ SP-API 已生效（' + spSiteCount + ' 个站点）', color: '#3fb950' }
+              : { text: '⚡ 自动模式（未配置 SP-API，回退智赢）', color: '#f0b253' })));
+      const regionSiteChoices = SP_REGION_SITES[spRegion] || SP_REGION_SITES.EU;
+
+      const spApiCard = h('div', { id: 'spapi-settings-card', className: 'zywb-card', style: { marginBottom: 14 } },
+        h('div', { className: 'zywb-h', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+          h('span', null, '🔌 Amazon SP-API 官方直连（替代智赢 BG 门控）'),
+          h('span', {
+            id: 'spapi-status-badge',
+            className: 'zywb-pill',
+            style: { borderColor: spBadge.color, color: spBadge.color, fontWeight: 600, fontSize: 12 }
+          }, spBadge.text)),
+        h('div', {
+          className: 'zywb-note',
+          style: {
+            marginTop: 8,
+            padding: '10px 12px',
+            borderRadius: 8,
+            border: '1px solid rgba(138, 180, 255, 0.32)',
+            background: 'rgba(138, 180, 255, 0.08)',
+            color: '#c9dcff',
+            lineHeight: 1.65,
+            fontSize: 12.5 }
+        },
+          h('div', { style: { fontWeight: 600, marginBottom: 4, color: '#e6f0ff' } }, '📖 3 步开通官方自授权（免费，彻底摆脱智赢 Token / wasm 依赖）：'),
+          h('div', null, '1. 登录 Amazon Seller Central → Apps & Services → Develop Apps → 免费注册 Private Developer 开发者身份；'),
+          h('div', null, '2. 创建 Private App（勾选 Listings / Product Pricing / Catalog 权限），保存后获取 LWA Client ID 与 Client Secret；'),
+          h('div', null, '3. 点击该应用右侧 Authorize 生成自授权 Refresh Token，填入下方并点「测试连接」。所有凭证均采用本机 AES-256-GCM 加密存储，不会上传任何第三方。')),
+        h('div', { style: { display: 'flex', gap: 10, marginTop: 12, alignItems: 'center', flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: 12.5, color: '#a8b0c0', fontWeight: 600 } }, 'BG 数据源模式：'),
+          h('select', {
+            id: 'spapi-provider-select',
+            className: 'zywb-input',
+            style: { width: 270 },
+            disabled: spBusy,
+            value: spMode,
+            onChange: function (e) { changeSpProvider(e.target.value); }
+          },
+            h('option', { value: 'auto' }, '自动（优先 SP-API，未配置回退智赢）'),
+            h('option', { value: 'spapi' }, '仅 SP-API'),
+            h('option', { value: 'zying' }, '仅智赢')),
+          h('button', {
+            className: 'zywb-btn',
+            disabled: spBusy,
+            onClick: loadSpStatus
+          }, '🔄 刷新状态'),
+          (spStatus && spStatus.envProviderMode)
+            ? h('span', { className: 'zywb-note', style: { color: '#f0b253', fontSize: 12 } }, '当前受环境变量 ZYING_BG_PROVIDER=' + spStatus.envProviderMode + ' 覆盖')
+            : null),
+        spMsg ? h('div', {
+          id: 'spapi-msg-box',
+          className: 'zywb-note',
+          style: {
+            marginTop: 10,
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: spMsgTone === 'ok' ? 'rgba(63,185,80,0.12)' : (spMsgTone === 'err' ? 'rgba(248,81,73,0.12)' : 'rgba(138,180,255,0.10)'),
+            border: '1px solid ' + (spMsgTone === 'ok' ? 'rgba(63,185,80,0.4)' : (spMsgTone === 'err' ? 'rgba(248,81,73,0.4)' : 'rgba(138,180,255,0.35)')),
+            color: spMsgTone === 'ok' ? '#7ee2a8' : (spMsgTone === 'err' ? '#ff9d9d' : '#a8c7ff'),
+            fontSize: 12.5 }
+        }, spMsg) : null,
+        h('div', { style: { marginTop: 14 } },
+          h('div', { style: { fontSize: 12.5, fontWeight: 600, color: '#cfd6e4', marginBottom: 8 } }, '已配置 SP-API 店铺（' + spAccounts.length + '）'),
+          spAccounts.length
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              spAccounts.map(function (a) {
+                const isTesting = spTestingId === a.id;
+                const anyTesting = !!spTestingId;
+                const isConfirmDel = spDelConfirm === a.id;
+                const testStateText = a.lastErr
+                  ? ('❌ ' + a.lastErr)
+                  : (a.lastOkAt ? ('✅ 通过 · ' + fmtTime(a.lastOkAt)) : '未测试');
+                const testStateColor = a.lastErr ? '#ff9d9d' : (a.lastOkAt ? '#7ee2a8' : '#8a8a96');
+                return h('div', {
+                  key: a.id,
+                  style: {
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    border: '1px solid ' + (a.enabled ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.06)'),
+                    background: a.enabled ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.015)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6 }
+                },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                    h('strong', { style: { fontSize: 13, color: '#fff' } }, a.label || a.sellerId),
+                    h('span', { className: 'zywb-pill', style: { fontSize: 11, borderColor: '#3a4a6a', color: '#a8c7ff' } }, a.region),
+                    h('span', { className: 'zywb-pill', style: { fontSize: 11, borderColor: a.enabled ? '#2ea043' : '#666', color: a.enabled ? '#7ee2a8' : '#999' } }, a.enabled ? '已启用' : '已停用'),
+                    h('span', { style: { fontSize: 12, color: '#9aa4b2', fontFamily: 'monospace' } }, 'Seller: ' + a.sellerId),
+                    h('span', { style: { fontSize: 12, color: '#9aa4b2', fontFamily: 'monospace' } }, 'Client: ' + (a.clientIdPreview || '-')),
+                    h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                      h('button', {
+                        className: 'zywb-btn',
+                        disabled: spBusy || anyTesting,
+                        onClick: function () { testSpAccount(a); }
+                      }, isTesting ? '⏳ 测试中…' : '🔍 测试连接'),
+                      h('button', {
+                        className: 'zywb-btn',
+                        disabled: spBusy || anyTesting,
+                        onClick: function () { startEditSpAccount(a); }
+                      }, '✏️ 编辑'),
+                      h('button', {
+                        className: 'zywb-btn',
+                        disabled: spBusy || anyTesting,
+                        style: isConfirmDel ? { borderColor: '#cf1322', color: '#ff7875' } : undefined,
+                        onClick: function () { removeSpAccount(a); }
+                      }, isConfirmDel ? '确认删除' : '🗑️ 删除'))),
+                  h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12, color: '#9aa4b2' } },
+                    h('span', null, '站点：' + ((a.sites || []).map(function (s) { return String(s).toUpperCase(); }).join(' / ') || '-')),
+                    h('span', { style: { color: testStateColor } }, '最近测试：' + testStateText)));
+              }))
+            : h('div', { className: 'zywb-note', style: { fontSize: 12.5 } }, '尚未配置 SP-API 店铺；在下方填写凭证保存后即可启用官方 BG 门控通道。')),
+        h('div', {
+          style: {
+            marginTop: 14,
+            paddingTop: 12,
+            borderTop: '1px dashed #32323c' }
+        },
+          h('div', { style: { fontSize: 12.5, fontWeight: 600, color: '#cfd6e4', marginBottom: 10 } }, spEditId ? '✏️ 编辑 SP-API 店铺' : '➕ 新增 SP-API 店铺'),
+          h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 140px', gap: 8, marginBottom: 8 } },
+            h('div', null,
+              h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, '店铺备注名'),
+              h('input', { className: 'zywb-input', style: { width: '100%' }, placeholder: '如 欧洲主店', value: spLabel, onChange: function (e) { setSpLabel(e.target.value); } })),
+            h('div', null,
+              h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, 'Seller ID（卖家编号）'),
+              h('input', { className: 'zywb-input', style: { width: '100%', fontFamily: 'monospace' }, placeholder: '如 A1BCDEF2345678', value: spSellerId, onChange: function (e) { setSpSellerId(e.target.value); } })),
+            h('div', null,
+              h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, '地区'),
+              h('select', { className: 'zywb-input', style: { width: '100%' }, value: spRegion, onChange: function (e) { onSpRegionChange(e.target.value); } },
+                h('option', { value: 'EU' }, 'EU 欧洲'),
+                h('option', { value: 'NA' }, 'NA 北美'),
+                h('option', { value: 'FE' }, 'FE 远东')))),
+          h('div', { style: { marginBottom: 10 } },
+            h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, '启用站点（仅限所选地区 ' + spRegion + '）：'),
+            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+              regionSiteChoices.map(function (sc) {
+                const checked = spSites.indexOf(sc) >= 0;
+                return h('label', {
+                  key: sc,
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    cursor: 'pointer',
+                    fontSize: 12,
+                    border: '1px solid ' + (checked ? '#2f6feb' : '#32323c'),
+                    background: checked ? 'rgba(47,111,235,0.18)' : 'transparent',
+                    color: checked ? '#dbeafe' : '#9aa4b2' }
+                },
+                  h('input', { type: 'checkbox', checked: checked, onChange: function () { toggleSpSite(sc); } }),
+                  h('span', null, sc.toUpperCase()));
+              }))),
+          h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 8 } },
+            h('div', null,
+              h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, 'LWA Client ID'),
+              h('input', { className: 'zywb-input', style: { width: '100%', fontFamily: 'monospace' }, placeholder: spEditId ? '留空表示保留原值' : 'amzn1.application-oa2-client.xxx', value: spClientId, onChange: function (e) { setSpClientId(e.target.value); } })),
+            h('div', null,
+              h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, 'LWA Client Secret'),
+              h('input', { className: 'zywb-input', type: 'password', style: { width: '100%', fontFamily: 'monospace' }, placeholder: spEditId ? '留空表示保留原值' : 'amzn1.oa2-cs.v1.xxx', value: spClientSecret, onChange: function (e) { setSpClientSecret(e.target.value); } }))),
+          h('div', { style: { marginBottom: 10 } },
+            h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, 'LWA Refresh Token'),
+            h('input', { className: 'zywb-input', type: 'password', style: { width: '100%', fontFamily: 'monospace' }, placeholder: spEditId ? '留空表示保留原值' : 'Atzr|IwEBIA...', value: spRefreshToken, onChange: function (e) { setSpRefreshToken(e.target.value); } })),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' } },
+            h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer', color: '#cfd6e4' } },
+              h('input', { type: 'checkbox', checked: spEnabled, onChange: function (e) { setSpEnabled(!!e.target.checked); } }),
+              h('span', null, '启用此店铺')),
+            h('button', {
+              id: 'btn-save-spapi-account',
+              className: 'zywb-btn primary',
+              disabled: spBusy,
+              style: { padding: '6px 16px', fontWeight: 600 },
+              onClick: saveSpAccount
+            }, spBusy ? '⏳ 保存中…' : (spEditId ? '💾 保存修改' : '💾 保存账号')),
+            spEditId ? h('button', {
+              className: 'zywb-btn',
+              disabled: spBusy,
+              onClick: resetSpForm
+            }, '取消编辑') : null)));
+
+      const cloudConfigured = !!(cloudCfg && cloudCfg.configured);
+      const cloudTestSitesTxt = (cloudTestInfo && Array.isArray(cloudTestInfo.sites) && cloudTestInfo.sites.length)
+        ? cloudTestInfo.sites.map(function (s) { return String(s).toUpperCase(); }).join('/')
+        : '';
+      const cloudTestMemTxt = cloudTestInfo ? fmtCloudMem(cloudTestInfo.memory) : '';
+      const cloudBadge = cloudCfg == null
+        ? (cloudLoadErr ? { text: '❌ 状态读取失败', color: '#f85149' } : { text: '⏳ 读取中…', color: '#8a8a96' })
+        : (!cloudConfigured
+          ? { text: '未配置', color: '#8a8a96' }
+          : (cloudCfg.lastTestOk === false
+            ? { text: '❌ 连接失败', color: '#f85149' }
+            : (cloudCfg.lastTestOk === true
+              ? { text: '✅ 测试成功' + (cloudTestSitesTxt ? (' · ' + cloudTestSitesTxt) : '') + (cloudTestMemTxt ? (' · ' + cloudTestMemTxt) : ''), color: '#3fb950' }
+              : (cloudCfg.enabled
+                ? { text: '✅ 已启用', color: '#3fb950' }
+                : { text: '⚠ 已配置（未启用）', color: '#f0b253' }))));
+
+      const cloudCollectorCard = h('div', { id: 'cloud-collector-settings-card', className: 'zywb-card', style: { marginBottom: 14 } },
+        h('div', { className: 'zywb-h', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+          h('span', null, '☁️ 云端采集节点（6 国分布式采集）'),
+          h('span', {
+            id: 'cloud-status-badge',
+            className: 'zywb-pill',
+            style: { borderColor: cloudBadge.color, color: cloudBadge.color, fontWeight: 600, fontSize: 12 }
+          }, cloudBadge.text)),
+        h('div', {
+          className: 'zywb-note',
+          style: {
+            marginTop: 8,
+            padding: '10px 12px',
+            borderRadius: 8,
+            border: '1px solid rgba(138, 180, 255, 0.30)',
+            background: 'rgba(138, 180, 255, 0.07)',
+            color: '#c9dcff',
+            lineHeight: 1.6,
+            fontSize: 12.5 }
+        }, '将多链接采集任务一键下发到远端 6 国云端采集服务（免占本机浏览器），后台自动按游标增量拉取商品与英/德/法/意/西/澳 6 国 siteStats 落库到本机商品库。🔒 访问密钥采用本机 AES-256-GCM 加密存储，不会明文回传前端。'),
+        cloudMsg ? h('div', {
+          id: 'cloud-msg-box',
+          className: 'zywb-note',
+          style: {
+            marginTop: 10,
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: cloudMsgTone === 'ok' ? 'rgba(63,185,80,0.12)' : (cloudMsgTone === 'err' ? 'rgba(248,81,73,0.12)' : 'rgba(138,180,255,0.10)'),
+            border: '1px solid ' + (cloudMsgTone === 'ok' ? 'rgba(63,185,80,0.4)' : (cloudMsgTone === 'err' ? 'rgba(248,81,73,0.4)' : 'rgba(138,180,255,0.35)')),
+            color: cloudMsgTone === 'ok' ? '#7ee2a8' : (cloudMsgTone === 'err' ? '#ff9d9d' : '#a8c7ff'),
+            fontSize: 12.5 }
+        }, cloudMsg) : null,
+        h('div', { style: { marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 } },
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer', color: '#cfd6e4', fontWeight: 600 } },
+            h('input', {
+              id: 'cloud-enabled-checkbox',
+              type: 'checkbox',
+              checked: cloudEnabled,
+              onChange: function (e) { setCloudEnabled(!!e.target.checked); }
+            }),
+            h('span', null, '启用云端采集节点')),
+          h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 } },
+            h('div', null,
+              h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, '云端服务地址'),
+              h('input', {
+                id: 'cloud-endpoint-input',
+                className: 'zywb-input',
+                style: { width: '100%', fontFamily: 'monospace' },
+                placeholder: '如 https://xxxx.instabox.tech',
+                value: cloudEndpoint,
+                onChange: function (e) { setCloudEndpoint(e.target.value); }
+              })),
+            h('div', null,
+              h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, '访问密钥（Bearer Token · AES-256-GCM 加密存储）'),
+              h('input', {
+                id: 'cloud-token-input',
+                className: 'zywb-input',
+                type: 'password',
+                style: { width: '100%', fontFamily: 'monospace' },
+                placeholder: (cloudCfg && cloudCfg.hasToken) ? ('留空表示保留原加密密钥（' + (cloudCfg.tokenPreview || '***') + '）') : '输入云端节点访问密钥',
+                value: cloudToken,
+                onChange: function (e) { setCloudToken(e.target.value); }
+              }))),
+          h('div', null,
+            h('div', { className: 'zywb-lbl', style: { marginBottom: 4 } }, '默认补齐站点（6 国 siteStats）：'),
+            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+              CLOUD_ALL_SITES.map(function (sc) {
+                const checked = cloudSites.indexOf(sc) >= 0;
+                return h('label', {
+                  key: sc,
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    cursor: 'pointer',
+                    fontSize: 12,
+                    border: '1px solid ' + (checked ? '#2f6feb' : '#32323c'),
+                    background: checked ? 'rgba(47,111,235,0.18)' : 'transparent',
+                    color: checked ? '#dbeafe' : '#9aa4b2' }
+                },
+                  h('input', { type: 'checkbox', checked: checked, onChange: function () { toggleCloudSite(sc); } }),
+                  h('span', null, sc.toUpperCase()));
+              }))),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+            h('button', {
+              id: 'btn-save-cloud-config',
+              className: 'zywb-btn primary',
+              disabled: cloudBusy || cloudTesting,
+              style: { padding: '6px 16px', fontWeight: 600 },
+              onClick: saveCloudConfig
+            }, cloudBusy ? '⏳ 保存中…' : '💾 保存配置'),
+            h('button', {
+              id: 'btn-test-cloud-node',
+              className: 'zywb-btn',
+              disabled: cloudBusy || cloudTesting || !cloudConfigured,
+              onClick: testCloudNode
+            }, cloudTesting ? '⏳ 测试中…' : '🔍 测试连接'),
+            (cloudCfg && cloudCfg.lastTestAt)
+              ? h('span', { className: 'zywb-note', style: { fontSize: 12, color: cloudCfg.lastTestOk ? '#7ee2a8' : '#ff9d9d' } },
+                '最近测试：' + fmtTime(cloudCfg.lastTestAt) + (cloudCfg.lastTestOk ? ' ✅' : (' ❌ ' + (cloudCfg.lastTestErr || ''))))
+              : null)));
+
       return h('div', { style: { maxWidth: 860 } },
+        spApiCard,
+        cloudCollectorCard,
         h('div', { className: 'zywb-card' },
           h('div', { className: 'zywb-h', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
             h('span', null, '🔑 卖家精灵 Token 设置（数据加速）'),

@@ -4,6 +4,7 @@
  * 用法: node zying-demo/server.js [port]   (默认 3088)
  */
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -212,8 +213,14 @@ const productInsight = require('./product-insight.js');
 // ★ 2026-12-06 旧桥接版 zying-api.js 已下线，智赢通道统一走 zy-standalone.js 直连
 const zyStandalone = require('./zy-standalone.js');
 const sellerSprite = require('./sellersprite-api.js');
+/* ★ 2026-12-13 统一卖家精灵总开关：默认 off（纯 HTTP/HTML 解析），显式非 off 且有 auth 才启用 */
+function isSpriteModeEnabled() {
+  return String(process.env.ZYING_SPRITE_MODE || 'off').toLowerCase() !== 'off' && !!sellerSprite.readAuth();
+}
 const headlessFinder = require('./headless-finder.js');
 const zyAccounts = require('./zy-accounts.js');
+let spApi = require('./sp-api.js');
+let cloudCollector = require('./cloud-collector.js');
 const ifastClient = require('./ifast-client.js');
 const zyFreight = require('./zy-freight.js');
 const variantColor = require('./variant-color.js');   // 变体颜色识别   // 智赢实时运价（逆向 RPC）   // ifast.top 直连（上架系统）   // 智赢账号密码统一保管（AES-256-GCM）   // 无头浏览器找品（只拿 ASIN，不依赖智赢插件）   // 智赢数据源直连通道（逆向 5.2.0 签名）
@@ -2275,8 +2282,10 @@ function beginCollectProgress(mode, label, extra = {}) {
   collectRunMeta = { mode: mode, label: label, startedMs: Date.now(), startedAtUtc: utcNow(), productsLen: (typeof products !== 'undefined' && products ? products.length : 0), runId: 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6) };
   collectReportWritten = false;
   setCollectProgress({ running: true, mode, label, startedAt: Date.now(), updatedAt: Date.now(), items: 0, added: 0, rounds: 0, round: 0, step: '启动', ...extra });
-  /* ★ 2026-11-19 采集开始 → 把有头浏览器窗口提到前台，全程可见 */
-  try { bringCollectBrowserFront().catch(() => {}); } catch (e) {}
+  /* ★ 2026-11-19 采集开始 → 把有头浏览器窗口提到前台，全程可见（云端采集免占本机浏览器，跳过） */
+  if (!(extra && extra.noBrowser)) {
+    try { bringCollectBrowserFront().catch(() => {}); } catch (e) {}
+  }
 }
 // 采集结束一定 flush —— 否则用户切到「商品管理」看到的是攒批前的旧数据
 function endCollectProgress() {
@@ -4393,7 +4402,7 @@ function updateRateState(rs, outcome) {
   rs.cleanStreak = 0;
   if (challenge || status === 503 || status === 429 || status === 202) {
     rs.maxConc = Math.max(2, (rs.maxConc || 6) - 2);
-    const isNode = o.via === 'node';
+    const isNode = o.via === 'node' || o.via === 'node-pool';
     rs.gapMs = Math.min(1800, (rs.gapMs || (isNode ? 300 : 250)) + (isNode ? 400 : 350));
     const rand = o.randMs != null ? Number(o.randMs) : Math.floor(Math.random() * (isNode ? 1000 : 800));
     rs.throttledUntil = nowMs + (isNode ? 1500 : 1200) + rand;
@@ -4523,6 +4532,9 @@ async function hcFindOrEnsureAmazonTab(st, host) {
 const hcTabPool = new Map();            // site -> { tabId, wsUrl, conn }
 const hcTabPoolConnecting = new Map();  // site -> Promise<entry|null>
 const hcProtectedTabIds = new Set();    // 正在被抓取池占用的 Chrome Tab ID
+const HC_CDP_EVAL_TIMEOUT_MS = 5000;    // ★ 2026-12-13 通道① Runtime.evaluate 硬超时上限，防止冻结标签页拖满 30s
+const HC_CDP_CIRCUIT_MS = 60 * 1000;    // ★ 2026-12-13 通道① 站点级短熔断时长（60s 内直奔通道②）
+const hcCdpCircuitUntil = new Map();    // site -> untilTs
 
 function hcReleaseSitePool(st, expectedEntry) {
   const cur = hcTabPool.get(st);
@@ -4574,12 +4586,13 @@ async function hcGetSiteTabConn(st, host) {
   }
 }
 
-async function hcFetchViaChromeTab(st, host, fullUrl) {
+async function hcFetchViaChromeTab(st, host, fullUrl, opts) {
   let relPath = fullUrl;
   try {
     const u = new URL(fullUrl);
     if (u.host.toLowerCase() === host.toLowerCase()) relPath = u.pathname + u.search;
   } catch (e) {}
+  const evalTimeoutMs = Math.max(50, Number((opts && opts.evalTimeoutMs) || HC_CDP_EVAL_TIMEOUT_MS) || 5000);
   const expr = `(async () => {
     const ctl = new AbortController();
     const tid = setTimeout(() => ctl.abort(), 14000);
@@ -4594,8 +4607,19 @@ async function hcFetchViaChromeTab(st, host, fullUrl) {
   for (let poolTry = 0; poolTry < 2; poolTry++) {
     const entry = await hcGetSiteTabConn(st, host).catch(() => null);
     if (!entry || !entry.conn) return null;
+    let evalTimer = null;
+    let timedOut = false;
     try {
-      const ev = await entry.conn.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+      const ev = await Promise.race([
+        entry.conn.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }),
+        new Promise((_, rej) => {
+          evalTimer = setTimeout(() => {
+            timedOut = true;
+            rej(new Error('cdp-eval-timeout'));
+          }, evalTimeoutMs);
+          if (evalTimer.unref) evalTimer.unref();
+        }),
+      ]);
       const val = ev && ev.result && ev.result.value;
       if (val && typeof val.status === 'number') {
         if (val.status > 0) {
@@ -4608,9 +4632,196 @@ async function hcFetchViaChromeTab(st, host, fullUrl) {
       hcReleaseSitePool(st, entry);
     } catch (e) {
       hcReleaseSitePool(st, entry);
+      if (timedOut) return null; // evaluate 硬超时立刻释放连接池并返回 null，不再二次空等
+    } finally {
+      if (evalTimer) { clearTimeout(evalTimer); evalTimer = null; }
     }
   }
   return null;
+}
+
+/* ★ 2026-12-13 零依赖显式 HTTP/HTTPS 共享连接池（复用 TCP+TLS 长连接，绕过失效系统代理） */
+const HC_MAX_BODY_BYTES = 10 * 1024 * 1024;
+const HC_MAX_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
+const CROSS_ORIGIN_STRIP_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization', 'host']);
+const hcHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30000, maxSockets: 16, maxFreeSockets: 8, scheduling: 'lifo' });
+const hcHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30000, maxSockets: 16, maxFreeSockets: 8, scheduling: 'lifo' });
+const spriteHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30000, maxSockets: 16, maxFreeSockets: 8, scheduling: 'lifo' });
+
+function isZlibSizeLimitError(e) {
+  return !!(e && (e.code === 'ERR_BUFFER_TOO_LARGE' || e.code === 'ERR_DECOMPRESS_TOO_LARGE' || /maxOutputLength|cannot create a Buffer larger/i.test(String(e.message || ''))));
+}
+
+function decodeHttpBody(buf, encoding, opts) {
+  if (!buf || !buf.length) return '';
+  const enc = String(encoding || '').trim().toLowerCase();
+  const o = opts || {};
+  const maxOut = Math.max(1, Number(o.maxDecompressedBytes || o.maxOutputLength) || HC_MAX_DECOMPRESSED_BYTES);
+  const zOpts = { maxOutputLength: maxOut };
+  try {
+    if (enc.includes('br')) return zlib.brotliDecompressSync(buf, zOpts).toString('utf8');
+    if (enc.includes('gzip') || enc.includes('x-gzip')) return zlib.gunzipSync(buf, zOpts).toString('utf8');
+    if (enc.includes('deflate')) {
+      try { return zlib.inflateSync(buf, zOpts).toString('utf8'); }
+      catch (eDef) {
+        if (isZlibSizeLimitError(eDef)) throw eDef;
+        return zlib.inflateRawSync(buf, zOpts).toString('utf8');
+      }
+    }
+  } catch (e) {
+    if (isZlibSizeLimitError(e)) {
+      const err = new Error('decompressed body too large');
+      err.code = 'ERR_DECOMPRESS_TOO_LARGE';
+      throw err;
+    }
+    return buf.toString('utf8');
+  }
+  return buf.toString('utf8');
+}
+
+function destroyHttpAgents() {
+  try { hcHttpsAgent.destroy(); } catch (_) {}
+  try { hcHttpAgent.destroy(); } catch (_) {}
+  try { spriteHttpsAgent.destroy(); } catch (_) {}
+  try { if (sellerSprite && typeof sellerSprite.destroyAgent === 'function') sellerSprite.destroyAgent(); } catch (_) {}
+  try { if (spApi && typeof spApi.destroyAgent === 'function') spApi.destroyAgent(); } catch (_) {}
+  try { if (cloudCollector && typeof cloudCollector.destroyAgent === 'function') cloudCollector.destroyAgent(); } catch (_) {}
+  try { if (typeof stopAllCloudPollers === 'function') stopAllCloudPollers(); } catch (_) {}
+}
+
+function hcNodeHttpGet(targetUrl, headers, timeoutMs = 15000, maxRedirects = 3, opts = null) {
+  const o = opts || {};
+  const deadline = Date.now() + Math.max(50, Number(timeoutMs) || 15000);
+  const maxBodyBytes = Math.max(1, Number(o.maxBodyBytes) || HC_MAX_BODY_BYTES);
+  const maxDecompressedBytes = Math.max(1, Number(o.maxDecompressedBytes || o.maxOutputLength) || HC_MAX_DECOMPRESSED_BYTES);
+  const rawStart = String(targetUrl || '');
+  let startHref = rawStart;
+  try { startHref = new URL(rawStart).href; } catch (_) {}
+  const visited = new Set([startHref]);
+
+  const step = (curUrl, curHeaders, redirectsLeft) => new Promise((resolve) => {
+    const remainMs = deadline - Date.now();
+    if (remainMs <= 0) return resolve({ status: 0, html: '', url: curUrl, error: 'timeout', via: 'node-pool' });
+    let u = null;
+    try { u = new URL(curUrl); } catch (e) { return resolve({ status: 0, html: '', url: curUrl, error: 'bad url', via: 'node-pool' }); }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return resolve({ status: 0, html: '', url: curUrl, error: 'unsupported protocol', via: 'node-pool' });
+    }
+    const isHttps = u.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const agent = isHttps ? hcHttpsAgent : hcHttpAgent;
+    const reqHeaders = Object.assign({}, curHeaders || {});
+    const hasAE = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'accept-encoding');
+    if (!hasAE) reqHeaders['accept-encoding'] = 'gzip, deflate, br';
+
+    let settled = false;
+    let activeRes = null;
+    let timer = null;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      resolve(val);
+    };
+
+    const req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (isHttps ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: reqHeaders,
+      agent,
+    }, (res) => {
+      activeRes = res;
+      let drainingRedirect = false;
+      res.on('error', (e) => {
+        try { res.destroy(); } catch (_) {}
+        if (drainingRedirect) return;
+        done({ status: 0, html: '', url: curUrl, error: String((e && e.message) || e), via: 'node-pool' });
+      });
+      if (settled) {
+        try { res.destroy(); } catch (_) {}
+        return;
+      }
+
+      const status = Number(res.statusCode || 0);
+      const loc = res.headers && res.headers.location;
+      if ([301, 302, 303, 307, 308].includes(status) && loc && redirectsLeft > 0) {
+        drainingRedirect = true;
+        res.resume();
+        const locStr = Array.isArray(loc) ? String(loc[0] || '').trim() : String(loc || '').trim();
+        let nu = null;
+        if (locStr) {
+          try { nu = new URL(locStr, curUrl); } catch (_) { nu = null; }
+        }
+        if (!nu) {
+          return done({ status, html: '', url: curUrl, error: 'invalid redirect location', via: 'node-pool' });
+        }
+        const nextUrl = nu.href;
+        if (visited.has(nextUrl)) {
+          return done({ status, html: '', url: curUrl, error: 'redirect loop', via: 'node-pool' });
+        }
+        visited.add(nextUrl);
+        if (timer) { clearTimeout(timer); timer = null; }
+        settled = true;
+        let nextHeaders = curHeaders;
+        if (nu.origin.toLowerCase() !== u.origin.toLowerCase() && curHeaders) {
+          nextHeaders = Object.assign({}, curHeaders);
+          for (const k of Object.keys(nextHeaders)) {
+            if (CROSS_ORIGIN_STRIP_HEADERS.has(k.toLowerCase())) delete nextHeaders[k];
+          }
+        }
+        return resolve(step(nextUrl, nextHeaders, redirectsLeft - 1));
+      }
+
+      const cl = Number(res.headers && res.headers['content-length']);
+      if (Number.isFinite(cl) && cl > maxBodyBytes) {
+        done({ status: 0, error: 'body too large', html: '', url: curUrl, via: 'node-pool' });
+        try { res.destroy(); } catch (_) {}
+        try { req.destroy(); } catch (_) {}
+        return;
+      }
+
+      const chunks = [];
+      let totalBytes = 0;
+      res.on('data', (c) => {
+        if (settled) return;
+        const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        totalBytes += b.length;
+        if (totalBytes > maxBodyBytes) {
+          done({ status: 0, error: 'body too large', html: '', url: curUrl, via: 'node-pool' });
+          try { res.destroy(); } catch (_) {}
+          try { req.destroy(); } catch (_) {}
+          return;
+        }
+        chunks.push(b);
+      });
+      res.on('end', () => {
+        if (settled) return;
+        const buf = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+        let html = '';
+        try {
+          html = decodeHttpBody(buf, res.headers && res.headers['content-encoding'], { maxDecompressedBytes });
+        } catch (eDec) {
+          return done({ status: 0, html: '', url: curUrl, error: String((eDec && eDec.message) || 'decompressed body too large'), via: 'node-pool' });
+        }
+        done({ status, html, url: curUrl, headers: res.headers, via: 'node-pool' });
+      });
+    });
+
+    timer = setTimeout(() => {
+      try { if (activeRes) activeRes.destroy(); } catch (_) {}
+      try { req.destroy(); } catch (_) {}
+      done({ status: 0, html: '', url: curUrl, error: 'timeout', via: 'node-pool' });
+    }, remainMs);
+    if (timer.unref) timer.unref();
+
+    req.on('error', (e) => done({ status: 0, html: '', url: curUrl, error: String((e && e.message) || e), via: 'node-pool' }));
+    req.end();
+  });
+
+  return step(startHref, headers, Math.max(0, Number(maxRedirects) || 0));
 }
 
 async function hcFetch(site, pathOrUrl, opts) {
@@ -4627,10 +4838,16 @@ async function hcFetch(site, pathOrUrl, opts) {
   } else if (rs.gapMs > 0) {
     await new Promise((res) => setTimeout(res, rs.gapMs));
   }
-  // ① 优先走 Chrome 页内同源 fetch()（真实 TLS/WAF 环境，0 渲染开销）；forceNodeFetch 时跳过直走 Node fetch 兜底
-  for (let cTry = 0; !forceNodeFetch && cTry < 2; cTry++) {
+  // ① 优先走 Chrome 页内同源 fetch()（真实 TLS/WAF 环境，0 渲染开销）；forceNodeFetch 或 60s 短熔断期内跳过直奔通道②
+  const cdpCircuitUntil = hcCdpCircuitUntil.get(st) || 0;
+  const cdpCircuitOpen = cdpCircuitUntil > Date.now();
+  if (!cdpCircuitOpen && cdpCircuitUntil > 0) hcCdpCircuitUntil.delete(st);
+  for (let cTry = 0; !forceNodeFetch && !cdpCircuitOpen && cTry < 2; cTry++) {
     const cr = await hcFetchViaChromeTab(st, host, url);
-    if (!cr) break; // CDP 未就绪则直接回落到 Node fetch
+    if (!cr) {
+      hcCdpCircuitUntil.set(st, Date.now() + HC_CDP_CIRCUIT_MS);
+      break; // CDP 不可用/evaluate 超时：60s 短熔断并立刻回落到 Node 连接池
+    }
     const html = cr.html || '';
     const challenge = /captcha|Robot Check|api-services-support|Sicherheitsüberprüfung|Bitte bestätigen|Inserisci i caratteri/i.test(html);
     hcLastFetch = {
@@ -4643,10 +4860,14 @@ async function hcFetch(site, pathOrUrl, opts) {
       /\/dp\/[A-Z0-9]{10}/.test(html)
     );
     if (healthy) {
+      hcCdpCircuitUntil.delete(st);
       updateRateState(rs, { healthy: true, status: cr.status, via: 'chrome-cdp' });
       return last;
     }
-    if (cr.status === 404) return last;
+    if (cr.status === 404) {
+      hcCdpCircuitUntil.delete(st);
+      return last;
+    }
     updateRateState(rs, { healthy: false, status: cr.status, challenge: challenge, via: 'chrome-cdp' });
     if (challenge || cr.status === 503 || cr.status === 429 || cr.status === 202) {
       if (cTry === 0) await new Promise((res) => setTimeout(res, 900 + Math.floor(Math.random() * 400)));
@@ -4654,33 +4875,36 @@ async function hcFetch(site, pathOrUrl, opts) {
       break;
     }
   }
-  // ② 回落通道：Node fetch + CDP Cookie
+  // ② 回落通道：Node 显式 keepAlive 连接池 + CDP Cookie
   for (let attempt = 0; attempt < 2; attempt++) {
     const forceRefresh = attempt > 0 || forceNodeFetch;
     const ck = await getAmazonCookieHeader(st, forceRefresh);
     if ((ck.count || 0) <= 2 && attempt === 0) {
       await ensureLocaleOnce(st);
     }
-    const r = await fetch(url, {
-      headers: {
-        'user-agent': HC_UA, cookie: ck.header,
-        'accept-language': HC_LANG[st] || 'en-US,en;q=0.9',
-        accept: 'text/html,application/xhtml+xml' },
-      signal: AbortSignal.timeout(15000) }).catch(() => ({ status: 0, text: async () => '' }));
-    const html = await r.text();
-    const challenge = /captcha|Robot Check|api-services-support|Sicherheitsüberprüfung|Bitte bestätigen|Inserisci i caratteri/i.test(String(html));
+    const r = await hcNodeHttpGet(url, {
+      'user-agent': HC_UA,
+      cookie: ck.header,
+      'accept-language': HC_LANG[st] || 'en-US,en;q=0.9',
+      accept: 'text/html,application/xhtml+xml',
+      'accept-encoding': 'gzip, deflate, br',
+    }, 15000, 3);
+    const status = Number((r && r.status) || 0);
+    const html = String((r && r.html) || '');
+    const finalUrl = (r && r.url) || url;
+    const challenge = /captcha|Robot Check|api-services-support|Sicherheitsüberprüfung|Bitte bestätigen|Inserisci i caratteri/i.test(html);
     hcLastFetch = {
-      at: now(), site: st, url: url, status: r.status, bytes: String(html || '').length,
-      cookies: ck.count || 0, challenge: challenge, attempt: attempt + 1 };
-    last = { status: r.status, html: html, url: url };
-    const healthy = r.status === 200 && !challenge && (ck.count || 0) > 0 && (/data-asin="/.test(String(html)) || /id=["']productTitle["']/i.test(String(html)) || /data-client-recs-list=/i.test(String(html)) || /\/dp\/[A-Z0-9]{10}/.test(String(html)));
+      at: now(), site: st, url: finalUrl, status: status, bytes: html.length,
+      cookies: ck.count || 0, challenge: challenge, attempt: attempt + 1, via: 'node-pool' };
+    last = { status: status, html: html, url: finalUrl, via: 'node-pool' };
+    const healthy = status === 200 && !challenge && (ck.count || 0) > 0 && (/data-asin="/.test(html) || /id=["']productTitle["']/i.test(html) || /data-client-recs-list=/i.test(html) || /\/dp\/[A-Z0-9]{10}/.test(html));
     if (healthy) {
-      updateRateState(rs, { healthy: true, status: r.status, via: 'node' });
+      updateRateState(rs, { healthy: true, status: status, via: 'node-pool' });
       return last;
     }
-    if (r.status === 404) return last;
-    updateRateState(rs, { healthy: false, status: r.status, challenge: challenge, via: 'node' });
-    if (challenge || r.status === 503 || r.status === 429 || r.status === 202) {
+    if (status === 404) return last;
+    updateRateState(rs, { healthy: false, status: status, challenge: challenge, via: 'node-pool' });
+    if (challenge || status === 503 || status === 429 || status === 202) {
       if (attempt === 1) {
         await ensureLocaleOnce(st);
       }
@@ -4719,10 +4943,12 @@ function pruneRuntimeCaches(clearAll) {
     hcDetail: trimMap(hcDetailCache, 30 * 60 * 1000, 1500),
     hcCard: trimMap(typeof hcCardCache !== 'undefined' ? hcCardCache : null, 20 * 60 * 1000, 2000),
     siteStats: trimMap(global.__zypSiteStats, 20 * 60 * 1000, 3000),
+    httpSites: trimMap(global.__zypHttpSites, 10 * 60 * 1000, 3000),
+    httpSitesInflight: trimMap(global.__zypHttpSitesInflight, 60 * 1000, 500),
     searchTerms: trimMap(global.__zySearchTermCache, 15 * 60 * 1000, 500),
     brandTm: trimMap(global.__zyBrandTmCache, 30 * 60 * 1000, 1000),
     bgCache: trimMap(global.__zyBgCache, 30 * 60 * 1000, 3000) };
-  stats.totalRemoved = stats.hcDetail + stats.hcCard + stats.siteStats + stats.searchTerms + stats.brandTm + stats.bgCache;
+  stats.totalRemoved = stats.hcDetail + stats.hcCard + stats.siteStats + stats.httpSites + stats.httpSitesInflight + stats.searchTerms + stats.brandTm + stats.bgCache;
   stats.rssMB = Math.round(process.memoryUsage().rss / 1048576);
   return stats;
 }
@@ -4929,14 +5155,29 @@ async function syncSellerSpriteTokenFromBrowser(opts) {
           if (webToken) {
             const Q = 'version=5.0.7&language=cn&extension=ecanjpklimgeijdcdpdfoooofephbbln&source=extension';
             const r2 = await new Promise((resolve) => {
-              const rq = require('https').request({ hostname: 'www.sellersprite.com', path: '/v2/extension/tk/signin?' + Q, method: 'GET', headers: {
+              let settled = false;
+              let activeRes = null;
+              let timer = null;
+              const done = (v) => { if (settled) return; settled = true; if (timer) { clearTimeout(timer); timer = null; } resolve(v); };
+              const rq = https.request({ hostname: 'www.sellersprite.com', path: '/v2/extension/tk/signin?' + Q, method: 'GET', headers: {
                 'Auth-Token': webToken, 'Auth-FP': webFp, 'Random-Token': require('crypto').randomUUID(),
-                'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
-                timeout: 20000, agent: new (require('https').Agent)({ keepAlive: false }) }, (res) => {
-                let d = ''; res.on('data', (c) => d += c); res.on('end', () => { let j = null; try { j = JSON.parse(d); } catch (e) {} resolve(j); });
+                'Accept': 'application/json', 'Accept-Encoding': 'gzip, deflate, br',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
+                agent: spriteHttpsAgent }, (res) => {
+                activeRes = res;
+                res.on('error', () => { try { res.destroy(); } catch (_) {} done(null); });
+                const chunks = [];
+                res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+                res.on('end', () => {
+                  let d = '';
+                  try { d = decodeHttpBody(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0), res.headers && res.headers['content-encoding']); } catch (_) { return done(null); }
+                  let j = null; try { j = JSON.parse(d); } catch (e) {}
+                  done(j);
+                });
               });
-              rq.on('timeout', () => { rq.destroy(); resolve(null); });
-              rq.on('error', () => resolve(null));
+              timer = setTimeout(() => { try { if (activeRes) activeRes.destroy(); } catch (_) {} try { rq.destroy(); } catch (_) {} done(null); }, 20000);
+              if (timer.unref) timer.unref();
+              rq.on('error', () => done(null));
               rq.end();
             });
             const u2 = r2 && r2.data;
@@ -5052,16 +5293,31 @@ function spriteExtJson(pathname, opts) {
     const body = o.body ? JSON.stringify(o.body) : null;
     const headers = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      'Accept': 'application/json', 'Content-Type': 'application/json',
+      'Accept': 'application/json', 'Content-Type': 'application/json', 'Accept-Encoding': 'gzip, deflate, br',
       'Auth-FP': spriteApiFp(), 'Random-Token': require('crypto').randomUUID(),
     };
     if (body) headers['Content-Length'] = Buffer.byteLength(body);
-    const req2 = require('https').request({ hostname: 'www.sellersprite.com', path: pathname, method: o.method || 'GET', headers, timeout: 20000, agent: new (require('https').Agent)({ keepAlive: false }) }, (r) => {
-      let d = ''; r.on('data', (c) => d += c);
-      r.on('end', () => { let j = null; try { j = JSON.parse(d); } catch (e) {} resolve({ status: r.statusCode, json: j, text: d }); });
+    let settled = false;
+    let activeRes = null;
+    let timer = null;
+    const done = (v) => { if (settled) return; settled = true; if (timer) { clearTimeout(timer); timer = null; } resolve(v); };
+    const req2 = https.request({ hostname: 'www.sellersprite.com', path: pathname, method: o.method || 'GET', headers, agent: spriteHttpsAgent }, (r) => {
+      activeRes = r;
+      r.on('error', (e) => { try { r.destroy(); } catch (_) {} done({ status: 0, error: String((e && e.message) || e) }); });
+      const chunks = [];
+      r.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      r.on('end', () => {
+        let d = '';
+        try { d = decodeHttpBody(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0), r.headers && r.headers['content-encoding']); } catch (eDec) {
+          return done({ status: 0, error: String((eDec && eDec.message) || 'decompressed body too large') });
+        }
+        let j = null; try { j = JSON.parse(d); } catch (e) {}
+        done({ status: r.statusCode, json: j, text: d });
+      });
     });
-    req2.on('timeout', () => { req2.destroy(); resolve({ status: 0, error: 'timeout' }); });
-    req2.on('error', (e) => resolve({ status: 0, error: String((e && e.message) || e) }));
+    timer = setTimeout(() => { try { if (activeRes) activeRes.destroy(); } catch (_) {} try { req2.destroy(); } catch (_) {} done({ status: 0, error: 'timeout' }); }, 20000);
+    if (timer.unref) timer.unref();
+    req2.on('error', (e) => done({ status: 0, error: String((e && e.message) || e) }));
     if (body) req2.write(body);
     req2.end();
   });
@@ -5451,25 +5707,29 @@ async function hcSaveAsins(asins, site, opts) {
     todoAsins.push(...asins);
   }
   const needTitle = [];
+  const useSprite = isSpriteModeEnabled();
   for (let i = 0; i < todoAsins.length; i += 20) {
     if (collectStopRequested()) break;
     const chunk = todoAsins.slice(i, i + 20);
     out.perf.chunks++;
-    /* ★ 2026-11-25: v1 兜底需要 Brand/类目/排名（v2 当前服务端 500） */
-    const __meta = {};
-    for (const a of chunk) {
-      const __i = byAsin.get(__key(a, site));
-      const __it = __i == null ? null : products[__i];
-      if (__it) __meta[String(a).toUpperCase()] = {
-        brand: __it.brand || null,
-        categories: [__it.bsrShopCat || __it.bsrCatName || __it.category].filter(Boolean),
-        firstCategory: __it.bsrShopCat || __it.bsrCatName || __it.category || null,
-        bsr: __it.bsrCat || __it.bsrShop || null };
+    /* ★ 2026-12-13 默认 ZYING_SPRITE_MODE=off 跳过 moreAboutAsinRaw（防隐式走卖家精灵），直走高可靠 /dp/ HTML 解析 */
+    let rawMap = {};
+    if (useSprite) {
+      const __meta = {};
+      for (const a of chunk) {
+        const __i = byAsin.get(__key(a, site));
+        const __it = __i == null ? null : products[__i];
+        if (__it) __meta[String(a).toUpperCase()] = {
+          brand: __it.brand || null,
+          categories: [__it.bsrShopCat || __it.bsrCatName || __it.category].filter(Boolean),
+          firstCategory: __it.bsrShopCat || __it.bsrCatName || __it.category || null,
+          bsr: __it.bsrCat || __it.bsrShop || null };
+      }
+      const tApi0 = Date.now();
+      const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, site, { gapMs: 150, retries: 2, timeoutMs: 10000, meta: __meta }).catch(() => ({ data: {}, failedAsins: chunk }));
+      out.perf.msApi += (Date.now() - tApi0);
+      rawMap = rawRes.data || {};
     }
-    const tApi0 = Date.now();
-    const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, site, { gapMs: 150, retries: 2, timeoutMs: 10000, meta: __meta }).catch(() => ({ data: {}, failedAsins: chunk }));
-    out.perf.msApi += (Date.now() - tApi0);
-    const rawMap = rawRes.data || {};
     /* ★ 2026-11-30 卖家精灵已返回品牌 + 价格/标题即视为有效（不再对本身无 BSR 的新品反复慢抓 /dp/ 详情页） */
     const _hasUsefulZy = (r) => !!(r && (r.Brand || r.brand) && (r.price != null || (Array.isArray(r.Offers) && r.Offers[0] && r.Offers[0].Listing != null) || r.Title || r.title));
     /* ★ 2026-11-29 采集优先完整与准确：对缺失/空壳 ASIN 走两轮高可靠 HTTP 详情补抓（非 404 自动二次重试） */
@@ -5622,10 +5882,13 @@ async function hcSaveAsins(asins, site, opts) {
  *     ③ 单品 BG 监测排除（全店 BG 检测，不可售直接排除不落盘）
  *     ④ 单品直接落盘（productsDb.upsertOne，O(1) 单行写盘，不再攒批落盘）
  */
-/* ★ 2026-12-08 修(P1-2): 细分 BG 跳过原因（missing_wasm / no_token / no_usable_store） */
+/* ★ 2026-12-08 修(P1-2): 细分 BG 跳过原因（no_spapi_account / missing_wasm / no_token / no_usable_store） */
 function classifyBgSkipReason(ctx) {
   const c = ctx || {};
   const errMsg = String(c.error || c.errMsg || '');
+  if (c.reason === 'no_spapi_account' || /no_spapi_account|未配置.*sp-?api/i.test(errMsg)) {
+    return 'no_spapi_account';
+  }
   if (/缺少签名模块|missing_wasm|zy-security\.wasm/i.test(errMsg) || c.wasmExists === false) {
     return 'missing_wasm';
   }
@@ -5659,7 +5922,18 @@ function buildBgSummary(opts) {
 }
 // ★ 2026-12-04 自动恢复智赢 BG 登录态（当账号为 0 或 401 时使用已保存密码自动重登）
 let _zyAutoReloginAt = 0;
-async function ensureZyBgAccounts(forceRelogin) {
+function isSpApiAid(aid) {
+  return typeof aid === 'string' && aid.startsWith('spapi:');
+}
+function normalizeBgAid(raw) {
+  if (raw == null || raw === '') return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (s.startsWith('spapi:')) return s;
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : s;
+}
+async function ensureZyBgAccountsLegacy(forceRelogin) {
   const wasmFile = zyStandalone && zyStandalone.WASM_FILE;
   const wasmExists = wasmFile ? fs.existsSync(wasmFile) : true;
   if (!wasmExists) {
@@ -5732,6 +6006,78 @@ async function ensureZyBgAccounts(forceRelogin) {
   ensureZyBgAccounts.lastSkipReason = reason;
   return usable;
 }
+/* ★ 2026-12-16 统一 BG Provider 调度层：优先走 Amazon SP-API 官方直连，按 providerMode (auto/spapi/zying) 路由 */
+function hasSpApiBg() {
+  return spApi.getProviderMode() !== 'zying' && spApi.virtualAccounts().length > 0;
+}
+async function ensureZyBgAccounts(forceRelogin) {
+  const mode = spApi.getProviderMode();
+  if (mode === 'spapi') {
+    const vAccs = spApi.virtualAccounts();
+    if (vAccs.length > 0) {
+      vAccs.skipReason = null;
+      ensureZyBgAccounts.lastSkipReason = null;
+      return vAccs;
+    }
+    const empty = [];
+    empty.skipReason = 'no_spapi_account';
+    ensureZyBgAccounts.lastSkipReason = 'no_spapi_account';
+    return empty;
+  }
+  if (mode === 'auto') {
+    const vAccs = spApi.virtualAccounts();
+    if (vAccs.length > 0) {
+      vAccs.skipReason = null;
+      ensureZyBgAccounts.lastSkipReason = null;
+      return vAccs;
+    }
+    return ensureZyBgAccountsLegacy(forceRelogin);
+  }
+  return ensureZyBgAccountsLegacy(forceRelogin);
+}
+async function bgCheckUnified(aid, asin, opts) {
+  const idStr = String(aid == null ? '' : aid);
+  if (isSpApiAid(idStr)) {
+    return spApi.bgCheck(idStr, asin, opts);
+  }
+  return zyStandalone.bgCheck(aid, asin);
+}
+async function bgProbeMultiUnified(asin, aids, opts) {
+  if (Array.isArray(aids) && aids.length) {
+    const spItems = [];
+    const zyItems = [];
+    aids.forEach((rawId, idx) => {
+      const idStr = String(rawId == null ? '' : rawId);
+      if (isSpApiAid(idStr)) spItems.push({ id: idStr, idx });
+      else zyItems.push({ id: rawId, idx });
+    });
+    if (spItems.length && !zyItems.length) {
+      return spApi.bgProbeMulti(asin, spItems.map((x) => x.id), opts);
+    }
+    if (zyItems.length && !spItems.length) {
+      return zyStandalone.bgProbeMulti(asin, zyItems.map((x) => x.id), opts);
+    }
+    const [spRes, zyRes] = await Promise.all([
+      spApi.bgProbeMulti(asin, spItems.map((x) => x.id), opts).catch(() => []),
+      zyStandalone.bgProbeMulti(asin, zyItems.map((x) => x.id), opts).catch(() => []),
+    ]);
+    const merged = new Array(aids.length);
+    spItems.forEach((x, i) => { if (spRes[i]) merged[x.idx] = spRes[i]; });
+    zyItems.forEach((x, i) => { if (zyRes[i]) merged[x.idx] = zyRes[i]; });
+    return merged.filter(Boolean);
+  }
+  const mode = spApi.getProviderMode();
+  if (mode === 'spapi') {
+    const vAccs = spApi.virtualAccounts();
+    if (!vAccs.length) throw new Error('未配置 SP-API 账号 (no_spapi_account)');
+    return spApi.bgProbeMulti(asin, vAccs.map((a) => a.id), opts);
+  }
+  if (mode === 'auto') {
+    const vAccs = spApi.virtualAccounts();
+    if (vAccs.length > 0) return spApi.bgProbeMulti(asin, vAccs.map((a) => a.id), opts);
+  }
+  return zyStandalone.bgProbeMulti(asin, aids, opts);
+}
 
 // 卖家精灵熔断状态（避免 Token 失效时连续发几万次无效请求，每 10 分钟允许探测恢复一次）
 let _spriteCircuitOpenUntil = 0;
@@ -5746,7 +6092,32 @@ async function hcStreamCollectAndPersist(asins, site, opts) {
   const wantBg = o.withBG !== false;
   const excludeUnsellable = o.bgExcludeUnsellable !== false; // 默认 BG 测出明确不可售则排除不入库
   const MULTI_SITES = ['de', 'fr', 'it', 'es', 'uk', 'au'];
-  const concurrency = Math.max(1, Math.min(8, Number(o.concurrency) || 5));
+  const concurrency = Math.max(1, Math.min(8, Math.floor(Number(o.concurrency) || 6)));
+  const isStopped = typeof o.isStopped === 'function' ? o.isStopped : collectStopRequested;
+  const isRefreshMode = o.source === 'sync-http' || o.refreshExisting === true;
+  const fetchDetailOne = typeof o.detailFetcher === 'function'
+    ? (a, s) => o.detailFetcher(a, s)
+    : (a, s) => fetchAndParseDetailHttp(a, s, (o.fetcher || o.fresh || isRefreshMode) ? { fetcher: o.fetcher, fresh: true } : undefined);
+  /* ★ 2026-12-13 默认 ZYING_SPRITE_MODE=off 走纯 HTTP /dp/ 全量滑动窗口并发池；设 ZYING_SPRITE_MODE=auto 恢复 20-ASIN 卖家精灵分片 */
+  const hasSpriteCfg = isSpriteModeEnabled();
+  /* ★ 2026-12-17 本地采集自动 6 国 HTTP 补全：纯 HTTP 模式下补齐其余站点的 siteStats（与云端 enrichSites 对齐）。
+   *   ZYING_ENRICH_SITES 默认 uk,de,fr,it,es,au；设 off 可关闭；ZYING_ENRICH_CONC 默认 4（单独限流，避免刷爆 Amazon） */
+  const __enrichRaw = (o.enrichSites === false || o.enrichSites === 'off')
+    ? 'off'
+    : (Array.isArray(o.enrichSites)
+      ? o.enrichSites.join(',')
+      : String(process.env.ZYING_ENRICH_SITES == null ? 'uk,de,fr,it,es,au' : process.env.ZYING_ENRICH_SITES).trim().toLowerCase());
+  const __enrichSites = (!__enrichRaw || __enrichRaw === 'off' || __enrichRaw === '0' || __enrichRaw === 'none')
+    ? []
+    : [...new Set(__enrichRaw.split(/[\s,]+/).map((x) => x.trim()).filter((x) => /^[a-z]{2}$/.test(x)))];
+  const __enrichConc = Math.max(1, Math.min(8, Number(process.env.ZYING_ENRICH_CONC) || 4));
+  let __enrichAct = 0;
+  const __enrichQ = [];
+  const withEnrichSlot = async (fn) => {
+    if (__enrichAct >= __enrichConc) await new Promise((res) => __enrichQ.push(res));
+    __enrichAct++;
+    try { return await fn(); } finally { __enrichAct--; const nx = __enrichQ.shift(); if (nx) nx(); }
+  };
   const tStart = Date.now();
   const out = {
     created: 0, updated: 0, unchanged: 0, failed: 0,
@@ -5758,7 +6129,11 @@ async function hcStreamCollectAndPersist(asins, site, opts) {
     discoveredBrandByAsin: {},
     items: [],
     perf: {
+      mode: hasSpriteCfg ? 'sprite-chunked' : 'http-sliding-window',
+      concurrency: concurrency,
+      detailSources: {},
       total: 0, spriteHit: 0, spriteMissed: 0, detailFallback: 0, detailHit: 0, detailErrors: 0, bgErrors: 0,
+      enrichSiteHit: 0, enrichSiteMiss: 0,
       msSprite: 0, msDetail: 0, msEnrich: 0, msBg: 0, msPersist: 0, msTotal: 0 } };
   const uniqList = [...new Set((asins || []).map((a) => String(a || '').trim().toUpperCase()).filter((a) => /^[A-Z0-9]{10}$/.test(a)))];
   out.perf.total = uniqList.length;
@@ -5785,325 +6160,464 @@ async function hcStreamCollectAndPersist(asins, site, opts) {
     }
   }
   const aidById = new Map(bgAccs.map((a) => [String(a.id), a]));
-  /* ★ 2026-12-08 A/B 开关: ZYING_SPRITE_MODE=off 强制走纯自采(页面/dp 详情), 便于对比两种数据源;
-     默认(未设/auto) = 卖家精灵优先 + 失败自动回退自采。 */
-  /* ★ 2026-12-12 主人要求：采集基础数据坚持 HTTP 解析（/dp/ 并发通道），卖家精灵默认不再前置批量查询；需要时设 ZYING_SPRITE_MODE=auto 恢复。 */
-  const __spriteMode = String(process.env.ZYING_SPRITE_MODE || 'off').toLowerCase();
-  const hasSpriteCfg = __spriteMode !== 'off' && !!sellerSprite.readAuth();
   let processed = 0;
 
-  // ★ 2026-12-04 按 20 ASIN 分片：每片先批量查卖家精灵(1次请求/站，减少 20x HTTP 往返)，再并发流式单品处理并立即落盘
-  const CHUNK_SIZE = 20;
-  for (let c0 = 0; c0 < uniqList.length; c0 += CHUNK_SIZE) {
-    if (collectStopRequested()) break;
-    const chunk = uniqList.slice(c0, c0 + CHUNK_SIZE);
+  // 单品流式处理：补齐 → 筛选 → BG → 立即单条落盘（滑动窗口与 20-ASIN 分片复用）
+  const processOneAsin = async (asin, chunkSpriteByAsin) => {
+    const key = __key(asin, st);
+    const existIdx = byAsin.get(key);
+    const isNew = existIdx == null;
+    const base = isNew
+      ? { asin: asin, site: st, source: o.source || 'http-stream', createdAt: now(), collectedAt: now(), lastSeenAt: now() }
+      : Object.assign({}, products[existIdx]);
 
-    // ── ①a 批量查询卖家精灵 6 站点（带 Token 失效熔断）──
-    let chunkSpriteByAsin = {};
-    if (hasSpriteCfg && Date.now() >= _spriteCircuitOpenUntil) {
-      const tSp0 = Date.now();
-      try {
-        const mr = await sellerSprite.fetchMultiSites(chunk, MULTI_SITES, { timeoutMs: 12000 });
-        out.perf.msSprite += (Date.now() - tSp0);
-        const perSiteVals = Object.values((mr && mr.perSite) || {});
-        const anySiteOk = perSiteVals.some((v) => v && v.ok);
-        const expiredErr = perSiteVals.map((v) => v && v.error).find((e) => e && /token\s*expired|invalid\s*token|unauthorized|sign\s*out/i.test(String(e)));
-        if (!anySiteOk && expiredErr) {
-          _spriteCircuitOpenUntil = Date.now() + 10 * 60 * 1000;
-          _spriteLastErr = String(expiredErr);
-          out.spriteExpired = true;
-          out.spriteError = _spriteLastErr;
-          console.warn('[hcStream] 卖家精灵 Token 失效，熔断 10 分钟改走 /dp/ 并发通道:', _spriteLastErr);
-        } else {
-          chunkSpriteByAsin = (mr && mr.byAsin) || {};
-        }
-      } catch (eSp) {
-        out.perf.msSprite += (Date.now() - tSp0);
-      }
-    } else if (hasSpriteCfg && Date.now() < _spriteCircuitOpenUntil) {
-      out.spriteExpired = true;
-      out.spriteError = _spriteLastErr || 'TOKEN expired';
+    const tEn0 = Date.now();
+    const card = hcCardCache.get(asin + '@' + st);
+    let cardUsed = false;
+    let priceFromCard = false;
+    if (card) {
+      if (card.mainImage && !base.mainImage) { base.mainImage = card.mainImage; base.image = base.image || card.mainImage; cardUsed = true; }
+      if (card.title && !dcText(base.title)) { base.title = dcText(card.title, 500); cardUsed = true; }
+      if (card.price != null && base.price == null) { base.price = card.price; base.currency = base.currency || card.currency; cardUsed = true; priceFromCard = true; }
+      if (card.rating != null && base.rating == null) { base.rating = card.rating; cardUsed = true; }
+      if (card.reviews != null && base.reviews == null) { base.reviews = card.reviews; cardUsed = true; }
     }
 
-    // ── ①b~④ 并发流式处理当前分片内的每个单品（补齐 → 筛选 → BG → 立即单条落盘）──
-    let cursor = 0;
-    const runWorker = async () => {
-      while (true) {
-        if (collectStopRequested()) return;
-        const idx = cursor++;
-        if (idx >= chunk.length) return;
-        const asin = chunk[idx];
-        const key = __key(asin, st);
-        const existIdx = byAsin.get(key);
-        const isNew = existIdx == null;
-        const base = isNew
-          ? { asin: asin, site: st, source: o.source || 'http-stream', createdAt: now(), collectedAt: now(), lastSeenAt: now() }
-          : Object.assign({}, products[existIdx]);
-
-        const tEn0 = Date.now();
-        const card = hcCardCache.get(asin + '@' + st);
-        if (card) {
-          if (card.mainImage && !base.mainImage) { base.mainImage = card.mainImage; base.image = base.image || card.mainImage; }
-          if (card.title && !dcText(base.title)) base.title = dcText(card.title, 500);
-          if (card.price != null && base.price == null) { base.price = card.price; base.currency = base.currency || card.currency; }
-          if (card.rating != null && base.rating == null) base.rating = card.rating;
-          if (card.reviews != null && base.reviews == null) base.reviews = card.reviews;
+    let gotSpriteMain = false;
+    const siteMap = (chunkSpriteByAsin && chunkSpriteByAsin[asin]) || null;
+    if (siteMap) {
+      const mainItem = siteMap[st] || null;
+      if (mainItem) {
+        if (mainItem.brand) base.brand = mainItem.brand;
+        if (mainItem.title && !dcText(base.title)) base.title = dcText(mainItem.title, 500);
+        if (mainItem.image && !base.mainImage) { base.mainImage = mainItem.image; base.image = base.image || mainItem.image; }
+        if (mainItem.price != null) { base.price = mainItem.price; base.currency = mainItem.currency || base.currency; }
+        if (mainItem.fulfill) base.fulfill = mainItem.fulfill;
+        if (mainItem.amazonSell) base.amazonSell = true;
+        if (mainItem.isFba != null) base.isFba = mainItem.isFba;
+        if (Array.isArray(mainItem.bsr) && mainItem.bsr.length) { base.bsr = mainItem.bsr; ensureRankParent(base); }
+        if (mainItem.rankParent != null) base.rankParent = mainItem.rankParent;
+        if (mainItem.rankChild != null) base.rankChild = mainItem.rankChild;
+        if (mainItem.catParent) base.cat1 = mainItem.catParent;
+        if (mainItem.catChild) base.cat2 = mainItem.catChild;
+        if (mainItem.rating != null) base.rating = mainItem.rating;
+        if (mainItem.reviews != null) base.reviews = mainItem.reviews;
+        if (mainItem.sellers != null) base.followCount = mainItem.sellers;
+        if (mainItem.monthlySales != null) base.monthlySales = mainItem.monthlySales;
+        if (mainItem.parent) base.parentAsin = mainItem.parent;
+        if (base.brand && (base.price != null || base.title)) {
+          gotSpriteMain = true;
+          out.perf.spriteHit++;
+          base.detailSource = 'sellersprite';
         }
+      }
+      const nextStats = Object.assign({}, base.siteStats || {});
+      for (const s2 of MULTI_SITES) {
+        const it2 = siteMap[s2];
+        if (!it2) continue;
+        nextStats[s2] = Object.assign({}, nextStats[s2] || {}, {
+          asin: asin, site: s2,
+          rankParent: it2.rankParent != null ? it2.rankParent : null,
+          rankChild: it2.rankChild != null ? it2.rankChild : null,
+          bsr: Array.isArray(it2.bsr) ? it2.bsr.slice(0, 5) : [],
+          fulfill: it2.fulfill || null,
+          amazonSell: !!it2.amazonSell,
+          brand: it2.brand || null,
+          price: it2.price != null ? it2.price : null,
+          currency: it2.currency || null,
+          rating: it2.rating != null ? it2.rating : null,
+          reviews: it2.reviews != null ? it2.reviews : null,
+          sellers: it2.sellers != null ? it2.sellers : null,
+          at: now(), src: 'sellersprite-multi' });
+      }
+      base.siteStats = nextStats;
+      base.siteScope = MULTI_SITES.slice();
+      base.siteScopeMode = 'sellersprite-multi';
+      base.siteScopeAt = now();
+    } else if (hasSpriteCfg) {
+      out.perf.spriteMissed++;
+    }
 
-        let gotSpriteMain = false;
-        const siteMap = chunkSpriteByAsin[asin] || null;
-        if (siteMap) {
-          const mainItem = siteMap[st] || null;
-          if (mainItem) {
-            if (mainItem.brand) base.brand = mainItem.brand;
-            if (mainItem.title && !dcText(base.title)) base.title = dcText(mainItem.title, 500);
-            if (mainItem.image && !base.mainImage) { base.mainImage = mainItem.image; base.image = base.image || mainItem.image; }
-            if (mainItem.price != null) { base.price = mainItem.price; base.currency = mainItem.currency || base.currency; }
-            if (mainItem.fulfill) base.fulfill = mainItem.fulfill;
-            if (mainItem.amazonSell) base.amazonSell = true;
-            if (mainItem.isFba != null) base.isFba = mainItem.isFba;
-            if (Array.isArray(mainItem.bsr) && mainItem.bsr.length) { base.bsr = mainItem.bsr; ensureRankParent(base); }
-            if (mainItem.rankParent != null) base.rankParent = mainItem.rankParent;
-            if (mainItem.rankChild != null) base.rankChild = mainItem.rankChild;
-            if (mainItem.catParent) base.cat1 = mainItem.catParent;
-            if (mainItem.catChild) base.cat2 = mainItem.catChild;
-            if (mainItem.rating != null) base.rating = mainItem.rating;
-            if (mainItem.reviews != null) base.reviews = mainItem.reviews;
-            if (mainItem.sellers != null) base.followCount = mainItem.sellers;
-            if (mainItem.monthlySales != null) base.monthlySales = mainItem.monthlySales;
-            if (mainItem.parent) base.parentAsin = mainItem.parent;
-            if (base.brand && (base.price != null || base.title)) {
-              gotSpriteMain = true;
-              out.perf.spriteHit++;
-              base.detailSource = 'sellersprite';
-            }
-          }
-          const nextStats = Object.assign({}, base.siteStats || {});
-          for (const s2 of MULTI_SITES) {
-            const it2 = siteMap[s2];
-            if (!it2) continue;
-            nextStats[s2] = Object.assign({}, nextStats[s2] || {}, {
-              asin: asin, site: s2,
-              rankParent: it2.rankParent != null ? it2.rankParent : null,
-              rankChild: it2.rankChild != null ? it2.rankChild : null,
-              bsr: Array.isArray(it2.bsr) ? it2.bsr.slice(0, 5) : [],
-              fulfill: it2.fulfill || null,
-              amazonSell: !!it2.amazonSell,
-              brand: it2.brand || null,
-              price: it2.price != null ? it2.price : null,
-              currency: it2.currency || null,
-              rating: it2.rating != null ? it2.rating : null,
-              reviews: it2.reviews != null ? it2.reviews : null,
-              sellers: it2.sellers != null ? it2.sellers : null,
-              at: now(), src: 'sellersprite-multi' });
-          }
-          base.siteStats = nextStats;
-          base.siteScope = MULTI_SITES.slice();
-          base.siteScopeMode = 'sellersprite-multi';
-          base.siteScopeAt = now();
-        } else {
-          out.perf.spriteMissed++;
+    // 默认纯 HTTP 模式直接抓 /dp/<ASIN> 详情页 HTML 解析；卖家精灵模式下作为未命中/缺核心字段兜底
+    const needDpMore = !!o.forceDetailIfMissingCore && (isRefreshMode || base.rankParent == null || base.price == null || !base.fulfill);
+    let dpFetched = null;
+    if ((!gotSpriteMain || needDpMore) && o.fetchDetail !== false) {
+      out.perf.detailFallback++;
+      const tDp0 = Date.now();
+      const dp = await fetchDetailOne(asin, st).catch(() => null);
+      dpFetched = dp;
+      out.perf.msDetail += (Date.now() - tDp0);
+      if (dp) {
+        out.perf.detailHit++;
+        if (dp.title && (isRefreshMode || !dcText(base.title))) base.title = dcText(dp.title, 500);
+        if (dp.mainImage && (isRefreshMode || !base.mainImage)) { base.mainImage = dp.mainImage; base.image = isRefreshMode ? dp.mainImage : (base.image || dp.mainImage); }
+        if (dp.brand && (isRefreshMode || !base.brand)) base.brand = dp.brand;
+        if (dp.currencyMismatch) {
+          /* ★ 异币种防护：严禁把 CNY 数值写入 EUR/GBP 价格，也不得以 null 覆盖库里原本正确的旧价 */
+          base.currencyMismatch = true;
+          base.rawCurrency = dp.rawCurrency || null;
+          base.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+        } else if (dp.price != null && (isRefreshMode || base.price == null || priceFromCard)) {
+          /* ★ 2026-12-17 详情页价格优先于列表卡片价：之前卡片价先占位后详情页不覆盖，导致入库价与 /dp/ 页面 BuyBox 不一致 */
+          base.price = dp.price;
+          base.currency = dp.currency || base.currency;
+          priceFromCard = false;
+          delete base.currencyMismatch;
+          delete base.rawCurrency;
+          delete base.rawPrice;
         }
-
-        // 卖家精灵未命中主站核心字段（或全量补采模式缺排名/价格/配送）时，并发兜底抓详情页 HTML 补齐
-        const needDpMore = !!o.forceDetailIfMissingCore && (base.rankParent == null || base.price == null || !base.fulfill);
-        if ((!gotSpriteMain || needDpMore) && o.fetchDetail !== false) {
-          out.perf.detailFallback++;
-          const tDp0 = Date.now();
-          const dp = await fetchAndParseDetailHttp(asin, st).catch(() => null);
-          out.perf.msDetail += (Date.now() - tDp0);
-          if (dp) {
-            out.perf.detailHit++;
-            if (dp.title && !dcText(base.title)) base.title = dcText(dp.title, 500);
-            if (dp.mainImage && !base.mainImage) { base.mainImage = dp.mainImage; base.image = base.image || dp.mainImage; }
-            if (dp.brand && !base.brand) base.brand = dp.brand;
-            if (dp.price != null && base.price == null) { base.price = dp.price; base.currency = base.currency || dp.currency; }
-            if (dp.rating != null && base.rating == null) base.rating = dp.rating;
-            if (dp.reviews != null && base.reviews == null) base.reviews = dp.reviews;
-            if (Array.isArray(dp.bsr) && dp.bsr.length && (!Array.isArray(base.bsr) || !base.bsr.length)) {
-              base.bsr = dp.bsr;
-              if (dp.rankParent != null && base.rankParent == null) base.rankParent = dp.rankParent;
-              if (dp.rankChild != null && base.rankChild == null) base.rankChild = dp.rankChild;
-              if (dp.cat1 && !base.cat1) base.cat1 = dp.cat1;
-              if (dp.cat2 && !base.cat2) base.cat2 = dp.cat2;
-            }
-            if (dp.fulfill && !base.fulfill) base.fulfill = dp.fulfill;
-            if (dp.amazonSell) base.amazonSell = true;
-            if (dp.mainSeller && !base.mainSeller) base.mainSeller = dp.mainSeller;
-            if (dp.sellerId && !base.sellerId) base.sellerId = dp.sellerId;
-            if (dp.weight != null && base.weight == null) { base.weight = dp.weight; base.weightUnit = base.weightUnit || 'g'; }
-            if (dp.dims && !base.dims) base.dims = dp.dims;
-            base.detailSource = 'amazon-detail-html';
-          } else {
-            out.perf.detailErrors++;
-          }
+        if (dp.rating != null && (isRefreshMode || base.rating == null)) {
+          base.rating = dp.rating;
+        } else if (isRefreshMode && dp.rating === null && (dp.reviews === 0 || dp.reviews == null)) {
+          base.rating = null;
         }
-
-        if (!base.url) base.url = 'https://www.amazon.' + siteToHostSuffix(st) + '/dp/' + asin;
-        base.collectedAt = base.collectedAt || now();
-        base.lastSeenAt = now();
-        if (typeof collectRunMeta !== 'undefined' && collectRunMeta && collectRunMeta.runId) base.lastRunId = collectRunMeta.runId;
-        const merged = applyRankFields(base);
-        merged.siteStats = Object.assign({}, merged.siteStats || {}, {
-          [st]: Object.assign({}, (merged.siteStats && merged.siteStats[st]) || {}, {
-            asin: asin, site: st,
-            rankParent: merged.rankParent != null ? merged.rankParent : (merged.rank != null ? merged.rank : null),
-            rankChild: merged.rankChild != null ? merged.rankChild : null,
-            fulfill: merged.fulfill || null,
-            amazonSell: merged.amazonSell === true,
-            price: merged.price != null ? merged.price : null,
-            currency: merged.currency || null,
-            at: now() }) });
-        out.perf.msEnrich += (Date.now() - tEn0);
-
-        const __bName = String(merged.brand || '').trim();
-        if (__bName && !/^(generic|unbranded|unknown)$/i.test(__bName)) {
-          const __bLow = __bName.toLowerCase();
-          if (!out.discoveredBrands.some((x) => x.toLowerCase() === __bLow)) out.discoveredBrands.push(__bName);
-          try { const __bAsin = String((base && base.asin) || asin || '').toUpperCase(); if (__bAsin) out.discoveredBrandByAsin[__bAsin] = __bName; } catch (eB) {}
+        if (dp.reviews != null && (isRefreshMode || base.reviews == null)) base.reviews = dp.reviews;
+        if (Array.isArray(dp.bsr) && dp.bsr.length && (isRefreshMode || !Array.isArray(base.bsr) || !base.bsr.length)) {
+          base.bsr = dp.bsr;
+          if (dp.rankParent != null && (isRefreshMode || base.rankParent == null)) base.rankParent = dp.rankParent;
+          if (dp.rankChild != null && (isRefreshMode || base.rankChild == null)) base.rankChild = dp.rankChild;
+          if (dp.cat1 && (isRefreshMode || !base.cat1)) base.cat1 = dp.cat1;
+          if (dp.cat2 && (isRefreshMode || !base.cat2)) base.cat2 = dp.cat2;
+        } else if (isRefreshMode) {
+          if (dp.rankParent != null) base.rankParent = dp.rankParent;
+          if (dp.rankChild != null) base.rankChild = dp.rankChild;
         }
-
-        // ── ② 单品筛选排除程序（带精确剔除原因统计）──
-        if (hasFilter) {
-          let pass = true;
-          try { pass = applyCollectFilter(merged, filter); } catch (eF) { pass = true; }
-          if (!pass) {
-            out.filteredOut++;
-            const reason = explainCollectFilterReject(merged, filter);
-            out.filterReasons[reason] = (out.filterReasons[reason] || 0) + 1;
-            processed++;
-            if (typeof o.onProgress === 'function') {
-              try { o.onProgress(processed, uniqList.length, out, asin, 'filtered'); } catch (eP) {}
-            }
-            continue;
-          }
-        }
-
-        // ── ③ 单品 BG 监测排除程序 ──
-        if (wantBg && bgAids.length) {
-          const tBg0 = Date.now();
-          try {
-            let results = await withBgSlot(16, () => zyStandalone.bgProbeMulti(asin, bgAids)).catch(() => []);
-            const errAids = (results || []).filter((r) => !r || r.status === 'ERROR').map((r) => r.aid).filter(Boolean);
-            if (errAids.length) {
-              await new Promise((r) => setTimeout(r, 250));
-              const retry = await withBgSlot(16, () => zyStandalone.bgProbeMulti(asin, errAids)).catch(() => []);
-              const rMap = new Map((retry || []).map((x) => [String(x.aid), x]));
-              results = (results || []).map((x) => rMap.get(String(x.aid)) || x);
-              if (results.every((r) => !r || r.status === 'ERROR')) out.perf.bgErrors++;
-            }
-            const at = now();
-            const by = Object.assign({}, merged.bgByAccount || {});
-            for (const r of (results || [])) {
-              if (!r) continue;
-              const acc = aidById.get(String(r.aid)) || {};
-              const ab = String(acc.abbr || r.abbr || r.aid || '').toUpperCase();
-              const stUp = String(r.status || '').toUpperCase();
-              // ★ 2026-12-05 P0 修复：不让瞬时 ERROR 覆盖已有的明确状态，且不将纯 ERROR 误判为 unsellable
-              if (ab && stUp && (stUp !== 'ERROR' || !by[ab] || String(by[ab].status || '').toUpperCase() === 'ERROR')) {
-                by[ab] = { status: r.status, at: at, aid: r.aid, name: acc.name || r.name || null };
-              }
-            }
-            // 从完整 by 重算 pick / hasDefinitive（可售店铺/站点由 sellState.computeSellState 统一计算）
-            let pick = null;
-            let hasDefinitive = false;
-            for (const [ab, recBg] of Object.entries(by)) {
-              if (!recBg || !recBg.status) continue;
-              const stUp = String(recBg.status).toUpperCase();
-              if (stUp === 'ERROR') continue;
-              hasDefinitive = true;
-              if (stUp === 'OK') {
-                if (!pick || pick.status !== 'OK') pick = { status: 'OK', abbr: ab, aid: recBg.aid || null, name: recBg.name || null };
-              } else if (!pick) {
-                pick = { status: recBg.status, abbr: ab, aid: recBg.aid || null, name: recBg.name || null };
-              }
-            }
-            merged.bgByAccount = by;
-            merged.bgCheckedAt = at;
-            if (pick) {
-              merged.bgStatus = pick.status;
-              merged.bgAbbr = pick.abbr || null;
-              merged.bgAccount = pick.name || null;
-              merged.bgAid = pick.aid || null;
-            }
-            Object.assign(merged, sellState.computeSellState(merged.bgByAccount, siteOfAbbrCode, hasDefinitive));
-            merged.postAt = at;
-            out.bgChecked++;
-            if (merged.sellState === 'sellable') out.bgSellable++;
-          } catch (eBg) {
-            out.perf.bgErrors++;
-          }
-          out.perf.msBg += (Date.now() - tBg0);
-
-          if ((excludeUnsellable && merged.sellState === 'unsellable') || (keepSellableOnly && merged.sellState !== 'sellable')) {
-            out.bgExcluded++;
-            processed++;
-            if (typeof o.onProgress === 'function') {
-              try { o.onProgress(processed, uniqList.length, out, asin, 'bg-excluded'); } catch (eP) {}
-            }
-            continue;
-          }
-        }
-
-        // ── ④ 单品直接入库落盘（写内存 + O(1) 单条直写 SQLite）──
-        const tPs0 = Date.now();
-        try {
-          const curIdx = byAsin.get(key);
-          const curIsNew = curIdx == null;
-          const oldRef = curIsNew ? null : products[curIdx];
-          const writeIdx = curIsNew ? products.length : curIdx;
-          products[writeIdx] = merged;
-          const aUp = String(merged.asin || '').toUpperCase();
-          if (curIsNew) {
-            byAsin.set(key, writeIdx);
-            if (aUp) {
-              const arr = productsByAsin.get(aUp) || [];
-              arr.push(merged);
-              productsByAsin.set(aUp, arr);
-            }
-            out.created++;
-            if (!out.createdAsins) out.createdAsins = [];
-            out.createdAsins.push(aUp + '@' + st);
-          } else {
-            // ★ 2026-12-05 P0 修复：更新已有商品时同步替换 productsByAsin 中的旧对象引用，防止下游脏读与更新丢失
-            if (aUp) {
-              const arr = productsByAsin.get(aUp) || [];
-              const pos = arr.findIndex((x) => x === oldRef || (x && String(x.site || '').toLowerCase() === String(merged.site || '').toLowerCase()));
-              if (pos >= 0) arr[pos] = merged;
-              else arr.push(merged);
-              productsByAsin.set(aUp, arr);
-            }
-            out.updated++;
-            if (!out.updatedAsins) out.updatedAsins = [];
-            out.updatedAsins.push(aUp + '@' + st);
-          }
-          productsDb.upsertOne(merged, writeIdx);
-          // 统计入库单品字段缺失率
-          if (!dcText(merged.title)) out.fieldMissing.title++;
-          if (!String(merged.brand || '').trim()) out.fieldMissing.brand++;
-          if (merged.price == null) out.fieldMissing.price++;
-          if (rankParentOf(merged) == null) out.fieldMissing.rankParent++;
-          if (!merged.fulfill) out.fieldMissing.fulfill++;
-          if (merged.rating == null) out.fieldMissing.rating++;
-          if (merged.reviews == null) out.fieldMissing.reviews++;
-          if (!merged.mainImage) out.fieldMissing.mainImage++;
-          const ssCnt = Object.keys(merged.siteStats || {}).length;
-          if (ssCnt < 2) out.fieldMissing.siteStats6++;
-          if (out.items.length < 500) out.items.push({ asin: asin, brand: merged.brand || null, price: merged.price == null ? null : merged.price });
-        } catch (ePs) {
+        if (dp.fulfill && (isRefreshMode || !base.fulfill)) base.fulfill = dp.fulfill;
+        if (dp.amazonSell) base.amazonSell = true;
+        else if (isRefreshMode && dp.fulfill) base.amazonSell = false;
+        if (dp.mainSeller && (isRefreshMode || !base.mainSeller)) base.mainSeller = dp.mainSeller;
+        if (dp.sellerId && (isRefreshMode || !base.sellerId)) base.sellerId = dp.sellerId;
+        if (dp.weight != null && (isRefreshMode || base.weight == null)) { base.weight = dp.weight; base.weightUnit = base.weightUnit || 'g'; }
+        if (dp.dims && (isRefreshMode || !base.dims)) base.dims = dp.dims;
+        if (isRefreshMode) base.collectedAt = now();
+        base.detailSource = 'amazon-detail-html';
+      } else {
+        out.perf.detailErrors++;
+        if (isRefreshMode && !gotSpriteMain) {
           out.failed++;
-          console.warn('[hcStream] 单品落盘失败:', asin, ePs && ePs.message);
+          processed++;
+          if (typeof o.onProgress === 'function') {
+            try { o.onProgress(processed, uniqList.length, out, asin, 'failed'); } catch (eP) {}
+          }
+          return;
         }
-        out.perf.msPersist += (Date.now() - tPs0);
+        if (!gotSpriteMain && cardUsed && !base.detailSource) base.detailSource = 'amazon-list-card';
+      }
+    } else if (!gotSpriteMain && cardUsed && !base.detailSource) {
+      base.detailSource = 'amazon-list-card';
+    }
 
+    if (!base.url) base.url = 'https://www.amazon.' + siteToHostSuffix(st) + '/dp/' + asin;
+    base.collectedAt = base.collectedAt || now();
+    base.lastSeenAt = now();
+    if (typeof collectRunMeta !== 'undefined' && collectRunMeta && collectRunMeta.runId) base.lastRunId = collectRunMeta.runId;
+    const merged = applyRankFields(base);
+    const curSiteStat = Object.assign({}, (merged.siteStats && merged.siteStats[st]) || {}, {
+      asin: asin, site: st,
+      rankParent: merged.rankParent != null ? merged.rankParent : (merged.rank != null ? merged.rank : null),
+      rankChild: merged.rankChild != null ? merged.rankChild : null,
+      fulfill: merged.fulfill || null,
+      amazonSell: merged.amazonSell === true,
+      price: merged.price != null ? merged.price : null,
+      currency: merged.currency || null,
+      at: now() });
+    if (dpFetched && dpFetched.currencyMismatch) {
+      curSiteStat.currencyMismatch = true;
+      curSiteStat.rawCurrency = dpFetched.rawCurrency || null;
+      curSiteStat.rawPrice = dpFetched.rawPrice != null ? dpFetched.rawPrice : null;
+    } else if (dpFetched && dpFetched.price != null) {
+      delete curSiteStat.currencyMismatch;
+      delete curSiteStat.rawCurrency;
+      delete curSiteStat.rawPrice;
+    }
+    if (!gotSpriteMain && merged.detailSource) curSiteStat.src = merged.detailSource;
+    merged.siteStats = Object.assign({}, merged.siteStats || {}, { [st]: curSiteStat });
+    out.perf.msEnrich += (Date.now() - tEn0);
+
+    const dsKey = merged.detailSource || 'none';
+    out.perf.detailSources[dsKey] = (out.perf.detailSources[dsKey] || 0) + 1;
+
+    const __bName = String(merged.brand || '').trim();
+    if (__bName && !/^(generic|unbranded|unknown)$/i.test(__bName)) {
+      const __bLow = __bName.toLowerCase();
+      if (!out.discoveredBrands.some((x) => x.toLowerCase() === __bLow)) out.discoveredBrands.push(__bName);
+      try { const __bAsin = String((base && base.asin) || asin || '').toUpperCase(); if (__bAsin) out.discoveredBrandByAsin[__bAsin] = __bName; } catch (eB) {}
+    }
+
+    // ── ② 单品筛选排除程序（带精确剔除原因统计）──
+    if (hasFilter) {
+      let pass = true;
+      try { pass = applyCollectFilter(merged, filter); } catch (eF) { pass = true; }
+      if (!pass) {
+        out.filteredOut++;
+        const reason = explainCollectFilterReject(merged, filter);
+        out.filterReasons[reason] = (out.filterReasons[reason] || 0) + 1;
         processed++;
         if (typeof o.onProgress === 'function') {
-          try { o.onProgress(processed, uniqList.length, out, asin, 'saved'); } catch (eP) {}
+          try { o.onProgress(processed, uniqList.length, out, asin, 'filtered'); } catch (eP) {}
+        }
+        return;
+      }
+    }
+
+    // ── ③ 单品 BG 监测排除程序 ──
+    if (wantBg && bgAids.length) {
+      const tBg0 = Date.now();
+      try {
+        let results = await withBgSlot(16, () => bgProbeMultiUnified(asin, bgAids)).catch(() => []);
+        const errAids = (results || []).filter((r) => !r || r.status === 'ERROR').map((r) => r.aid).filter(Boolean);
+        if (errAids.length) {
+          await new Promise((r) => setTimeout(r, 250));
+          const retry = await withBgSlot(16, () => bgProbeMultiUnified(asin, errAids)).catch(() => []);
+          const rMap = new Map((retry || []).map((x) => [String(x.aid), x]));
+          results = (results || []).map((x) => rMap.get(String(x.aid)) || x);
+          if (results.every((r) => !r || r.status === 'ERROR')) out.perf.bgErrors++;
+        }
+        const at = now();
+        const by = Object.assign({}, merged.bgByAccount || {});
+        for (const r of (results || [])) {
+          if (!r) continue;
+          const acc = aidById.get(String(r.aid)) || {};
+          const ab = String(acc.abbr || r.abbr || r.aid || '').toUpperCase();
+          const stUp = String(r.status || '').toUpperCase();
+          // ★ 2026-12-05 P0 修复：不让瞬时 ERROR 覆盖已有的明确状态，且不将纯 ERROR 误判为 unsellable
+          if (ab && stUp && (stUp !== 'ERROR' || !by[ab] || String(by[ab].status || '').toUpperCase() === 'ERROR')) {
+            by[ab] = { status: r.status, at: at, aid: r.aid, name: acc.name || r.name || null };
+          }
+        }
+        // 从完整 by 重算 pick / hasDefinitive（可售店铺/站点由 sellState.computeSellState 统一计算）
+        let pick = null;
+        let hasDefinitive = false;
+        for (const [ab, recBg] of Object.entries(by)) {
+          if (!recBg || !recBg.status) continue;
+          const stUp = String(recBg.status).toUpperCase();
+          if (stUp === 'ERROR') continue;
+          hasDefinitive = true;
+          if (stUp === 'OK') {
+            if (!pick || pick.status !== 'OK') pick = { status: 'OK', abbr: ab, aid: recBg.aid || null, name: recBg.name || null };
+          } else if (!pick) {
+            pick = { status: recBg.status, abbr: ab, aid: recBg.aid || null, name: recBg.name || null };
+          }
+        }
+        merged.bgByAccount = by;
+        merged.bgCheckedAt = at;
+        if (pick) {
+          merged.bgStatus = pick.status;
+          merged.bgAbbr = pick.abbr || null;
+          merged.bgAccount = pick.name || null;
+          merged.bgAid = pick.aid || null;
+        }
+        Object.assign(merged, sellState.computeSellState(merged.bgByAccount, siteOfAbbrCode, hasDefinitive));
+        merged.postAt = at;
+        out.bgChecked++;
+        if (merged.sellState === 'sellable') out.bgSellable++;
+      } catch (eBg) {
+        out.perf.bgErrors++;
+      }
+      out.perf.msBg += (Date.now() - tBg0);
+
+      if ((excludeUnsellable && merged.sellState === 'unsellable') || (keepSellableOnly && merged.sellState !== 'sellable')) {
+        out.bgExcluded++;
+        processed++;
+        if (typeof o.onProgress === 'function') {
+          try { o.onProgress(processed, uniqList.length, out, asin, 'bg-excluded'); } catch (eP) {}
+        }
+        return;
+      }
+    }
+
+    // ── ③.5 6 国 HTTP 补全（本地采集也补齐其余站点 siteStats，与云端 enrichSites 对齐）──
+    if (__enrichSites.length && !hasSpriteCfg) {
+      const __others = __enrichSites.filter((s2) => s2 !== st);
+      if (__others.length) {
+        const __te0 = Date.now();
+        await Promise.all(__others.map(async (s2) => {
+          const existing = (merged.siteStats && merged.siteStats[s2]) || null;
+          if (existing && existing.at) {
+            const tEx = Date.parse(existing.at);
+            if (isFinite(tEx) && Date.now() - tEx < 30 * 60 * 1000 && (existing.rankParent != null || existing.price != null || existing.fulfill)) return;
+          }
+          await withEnrichSlot(async () => {
+            let dp2 = null;
+            try { dp2 = await fetchAndParseDetailHttp(asin, s2, { fresh: true }); } catch (e2) { dp2 = null; }
+            if (!dp2) { out.perf.enrichSiteMiss++; return; }
+            const hasData = dp2.price != null || dp2.rankParent != null || dp2.fulfill || dp2.currencyMismatch;
+            if (!hasData) { out.perf.enrichSiteMiss++; return; }
+            const stat = {
+              asin: asin, site: s2,
+              rankParent: dp2.rankParent != null ? dp2.rankParent : null,
+              rankChild: dp2.rankChild != null ? dp2.rankChild : null,
+              fulfill: dp2.fulfill || null,
+              amazonSell: !!dp2.amazonSell,
+              brand: dp2.brand || null,
+              price: (!dp2.currencyMismatch && dp2.price != null) ? dp2.price : null,
+              currency: dp2.currency || null,
+              rating: dp2.rating != null ? dp2.rating : null,
+              reviews: dp2.reviews != null ? dp2.reviews : null,
+              sellerId: dp2.sellerId || null,
+              bsr: Array.isArray(dp2.bsr) ? dp2.bsr.slice(0, 5).map((b) => ({ rank: b.rank, cat: b.category || b.cat || null })) : [],
+              at: now(), src: 'http-multi',
+            };
+            if (dp2.currencyMismatch) {
+              stat.currencyMismatch = true;
+              stat.rawCurrency = dp2.rawCurrency || null;
+              stat.rawPrice = dp2.rawPrice != null ? dp2.rawPrice : null;
+            }
+            merged.siteStats = Object.assign({}, merged.siteStats || {}, { [s2]: Object.assign({}, (merged.siteStats || {})[s2] || {}, stat) });
+            out.perf.enrichSiteHit++;
+          });
+        }));
+        merged.siteScope = __enrichSites.slice();
+        merged.siteScopeMode = 'http-multi';
+        merged.siteScopeAt = now();
+        out.perf.msEnrich += (Date.now() - __te0);
+      }
+    }
+
+    // ── ④ 单品直接入库落盘（写内存 + O(1) 单条直写 SQLite）──
+    const tPs0 = Date.now();
+    try {
+      const curIdx = byAsin.get(key);
+      const curIsNew = curIdx == null;
+      const oldRef = curIsNew ? null : products[curIdx];
+      const writeIdx = curIsNew ? products.length : curIdx;
+      products[writeIdx] = merged;
+      const aUp = String(merged.asin || '').toUpperCase();
+      if (curIsNew) {
+        byAsin.set(key, writeIdx);
+        if (aUp) {
+          const arr = productsByAsin.get(aUp) || [];
+          arr.push(merged);
+          productsByAsin.set(aUp, arr);
+        }
+        out.created++;
+        if (!out.createdAsins) out.createdAsins = [];
+        out.createdAsins.push(aUp + '@' + st);
+      } else {
+        // ★ 2026-12-05 P0 修复：更新已有商品时同步替换 productsByAsin 中的旧对象引用，防止下游脏读与更新丢失
+        if (aUp) {
+          const arr = productsByAsin.get(aUp) || [];
+          const pos = arr.findIndex((x) => x === oldRef || (x && String(x.site || '').toLowerCase() === String(merged.site || '').toLowerCase()));
+          if (pos >= 0) arr[pos] = merged;
+          else arr.push(merged);
+          productsByAsin.set(aUp, arr);
+        }
+        out.updated++;
+        if (!out.updatedAsins) out.updatedAsins = [];
+        out.updatedAsins.push(aUp + '@' + st);
+      }
+      productsDb.upsertOne(merged, writeIdx);
+      // 统计入库单品字段缺失率
+      if (!dcText(merged.title)) out.fieldMissing.title++;
+      if (!String(merged.brand || '').trim()) out.fieldMissing.brand++;
+      if (merged.price == null) out.fieldMissing.price++;
+      if (rankParentOf(merged) == null) out.fieldMissing.rankParent++;
+      if (!merged.fulfill) out.fieldMissing.fulfill++;
+      if (merged.rating == null) out.fieldMissing.rating++;
+      if (merged.reviews == null) out.fieldMissing.reviews++;
+      if (!merged.mainImage) out.fieldMissing.mainImage++;
+      const ssCnt = Object.keys(merged.siteStats || {}).length;
+      if (ssCnt < 2) out.fieldMissing.siteStats6++;
+      if (out.items.length < 500) {
+        const itemOut = { asin: asin, brand: merged.brand || null, price: merged.price == null ? null : merged.price, detailSource: merged.detailSource || null };
+        if (merged.currencyMismatch) {
+          itemOut.currencyMismatch = true;
+          itemOut.rawCurrency = merged.rawCurrency || null;
+          itemOut.rawPrice = merged.rawPrice != null ? merged.rawPrice : null;
+        }
+        out.items.push(itemOut);
+      }
+    } catch (ePs) {
+      out.failed++;
+      console.warn('[hcStream] 单品落盘失败:', asin, ePs && ePs.message);
+    }
+    out.perf.msPersist += (Date.now() - tPs0);
+
+    processed++;
+    if (typeof o.onProgress === 'function') {
+      try { o.onProgress(processed, uniqList.length, out, asin, 'saved'); } catch (eP) {}
+    }
+  };
+
+  if (!hasSpriteCfg) {
+    // ★ 2026-12-13 纯 HTTP 模式：全量滑动窗口异步并发池（消除 20-ASIN 批间木桶效应，任意单品完成立刻补位下一条）
+    let cursor = 0;
+    const runSlidingWorker = async () => {
+      while (true) {
+        if (isStopped()) return;
+        const idx = cursor++;
+        if (idx >= uniqList.length) return;
+        const asin = uniqList[idx];
+        try {
+          await processOneAsin(asin, null);
+        } catch (eW) {
+          out.failed++;
+          processed++;
+          console.warn('[hcStream] 单品处理异常(sliding):', asin, eW && eW.message);
+          if (typeof o.onProgress === 'function') {
+            try { o.onProgress(processed, uniqList.length, out, asin, 'failed'); } catch (_) {}
+          }
         }
       }
     };
-    const wCount = Math.min(concurrency, chunk.length);
-    await Promise.all(Array.from({ length: wCount }, () => runWorker()));
+    const wCount = Math.min(concurrency, uniqList.length);
+    await Promise.all(Array.from({ length: wCount }, () => runSlidingWorker()));
+  } else {
+    // 卖家精灵启用时保留 20-ASIN 分片（适配卖家精灵 20 条/批接口）
+    const CHUNK_SIZE = 20;
+    for (let c0 = 0; c0 < uniqList.length; c0 += CHUNK_SIZE) {
+      if (isStopped()) break;
+      const chunk = uniqList.slice(c0, c0 + CHUNK_SIZE);
+
+      // ── ①a 批量查询卖家精灵 6 站点（带 Token 失效熔断）──
+      let chunkSpriteByAsin = {};
+      if (Date.now() >= _spriteCircuitOpenUntil) {
+        const tSp0 = Date.now();
+        try {
+          const mr = await sellerSprite.fetchMultiSites(chunk, MULTI_SITES, { timeoutMs: 12000 });
+          out.perf.msSprite += (Date.now() - tSp0);
+          const perSiteVals = Object.values((mr && mr.perSite) || {});
+          const anySiteOk = perSiteVals.some((v) => v && v.ok);
+          const expiredErr = perSiteVals.map((v) => v && v.error).find((e) => e && /token\s*expired|invalid\s*token|unauthorized|sign\s*out/i.test(String(e)));
+          if (!anySiteOk && expiredErr) {
+            _spriteCircuitOpenUntil = Date.now() + 10 * 60 * 1000;
+            _spriteLastErr = String(expiredErr);
+            out.spriteExpired = true;
+            out.spriteError = _spriteLastErr;
+            console.warn('[hcStream] 卖家精灵 Token 失效，熔断 10 分钟改走 /dp/ 并发通道:', _spriteLastErr);
+          } else {
+            chunkSpriteByAsin = (mr && mr.byAsin) || {};
+          }
+        } catch (eSp) {
+          out.perf.msSprite += (Date.now() - tSp0);
+        }
+      } else {
+        out.spriteExpired = true;
+        out.spriteError = _spriteLastErr || 'TOKEN expired';
+      }
+
+      let cursor = 0;
+      const runChunkWorker = async () => {
+        while (true) {
+          if (isStopped()) return;
+          const idx = cursor++;
+          if (idx >= chunk.length) return;
+          const asin = chunk[idx];
+          try {
+            await processOneAsin(asin, chunkSpriteByAsin);
+          } catch (eW) {
+            out.failed++;
+            processed++;
+            console.warn('[hcStream] 单品处理异常(chunk):', asin, eW && eW.message);
+            if (typeof o.onProgress === 'function') {
+              try { o.onProgress(processed, uniqList.length, out, asin, 'failed'); } catch (_) {}
+            }
+          }
+        }
+      };
+      const wCount = Math.min(concurrency, chunk.length);
+      await Promise.all(Array.from({ length: wCount }, () => runChunkWorker()));
+    }
   }
 
   out.perf.msTotal = Date.now() - tStart;
@@ -6118,7 +6632,7 @@ async function autoBgForAsins(asins, opts) {
   const list = limit > 0 ? (asins || []).slice(0, limit) : (asins || []).slice();
   if (!list.length) return { filled: 0, total: 0 };
   let accs = [];
-  try { accs = (await zyStandalone.accounts()).filter((a) => a.usable); } catch (e) { return { filled: 0, total: list.length, error: 'NO_ACCOUNTS' }; }
+  try { accs = (await ensureZyBgAccounts(false)).filter((a) => a && a.usable); } catch (e) { return { filled: 0, total: list.length, error: 'NO_ACCOUNTS' }; }
   const aids = accs.map((a) => a.id);
   if (!aids.length) return { filled: 0, total: list.length, error: 'NO_ACCOUNTS' };
   const conc = aids.length >= 3 ? 1 : Math.max(1, Math.min(2, Number(o.concurrency) || 2));
@@ -6131,12 +6645,12 @@ async function autoBgForAsins(asins, opts) {
       if (k >= list.length) return;
       const asin = list[k];
       try {
-        let results = await zyStandalone.bgProbeMulti(asin, aids);
+        let results = await bgProbeMultiUnified(asin, aids);
         const errAids = Array.isArray(results) ? results.filter((r) => r && r.status === 'ERROR' && r.aid).map((r) => String(r.aid)) : [];
         if (errAids.length) {
           await new Promise((r) => setTimeout(r, 350));
           try {
-            const retryRes = await zyStandalone.bgProbeMulti(asin, errAids);
+            const retryRes = await bgProbeMultiUnified(asin, errAids);
             if (Array.isArray(retryRes) && retryRes.length) {
               const retryMap = new Map(retryRes.map((r) => [String(r.abbr || r.aid || '').toUpperCase(), r]));
               results = results.map((r) => {
@@ -6208,11 +6722,11 @@ function postJobPublic() {
   try { return JSON.parse(JSON.stringify(postJob)); } catch (e) { return { running: false }; }
 }
 
-/** 店铺缩写 → 站点代码 (GB→uk, 其它转小写: DE→de / FR→fr ...) */
+/** 店铺缩写 → 站点代码 (GB→uk, 支持多店后缀 GB#2→uk, 其它转小写: DE→de / FR→fr ...) */
 function siteOfAbbrCode(abbr) {
-  const a = String(abbr || '').toUpperCase();
-  if (!a) return null;
-  return a === 'GB' ? 'uk' : a.toLowerCase();
+  const base = String(abbr || '').toUpperCase().split('#')[0];
+  if (!base) return null;
+  return base === 'GB' ? 'uk' : base.toLowerCase();
 }
 
 /** 把一次 智赢 Raw 记录 写成该站点的 siteStats, 并同步同站点商品记录的基础字段
@@ -6279,7 +6793,7 @@ async function runPostCollect(rawAsins, opts) {
   const label = o.label || '采集后处理';
   const asinList = [...new Set((rawAsins || []).map((a) => String(a || '').toUpperCase()).filter((a) => /^[A-Z0-9]{10}$/.test(a)))];
   if (!asinList.length) return null;
-  if (!zyStandalone.readToken()) return { skipped: true, reason: 'no-token' };
+  if (!zyStandalone.readToken() && !hasSpApiBg() && !isSpriteModeEnabled()) return { skipped: true, reason: 'no-token' };
 
   const t0 = Date.now();
   const job = postJob = {
@@ -6306,7 +6820,7 @@ async function runPostCollect(rawAsins, opts) {
 
   /* ───── ① BG 检测(全部可用店铺) ───── */
   let accs = [];
-  try { accs = (await zyStandalone.accounts()).filter((a) => a.usable); }
+  try { accs = (await ensureZyBgAccounts(false)).filter((a) => a && a.usable); }
   catch (e) { job.error = '取店铺列表失败: ' + String((e && e.message) || e).slice(0, 120); }
   const abbrs = [...new Set(accs.map((a) => String(a.abbr || '').toUpperCase()).filter(Boolean))];
   const aids = accs.map((a) => a.id);
@@ -6340,14 +6854,14 @@ async function runPostCollect(rawAsins, opts) {
         if (k >= targets.length) return;
         const asin = targets[k];
         try {
-          let results = await zyStandalone.bgProbeMulti(asin, aids);
+          let results = await bgProbeMultiUnified(asin, aids);
           /* ★ 2026-11-22 单店 ERROR 重试一次 —— 实测 5 个店铺里偶发 1 个 ERROR(限流/超时):
            *   分类是"按店铺分别判定"的, 漏掉一个店铺就会少判一个可售站点、少取一个站点的数据。 */
           try {
             const errAids = (results || []).filter((r) => r && String(r.status || '').toUpperCase() === 'ERROR' && r.aid != null).map((r) => r.aid);
             if (errAids.length && !job.stopped) {
               await new Promise((r) => setTimeout(r, 400));
-              const retry = await zyStandalone.bgProbeMulti(asin, errAids).catch(() => []);
+              const retry = await bgProbeMultiUnified(asin, errAids).catch(() => []);
               if (retry && retry.length) {
                 const m = new Map((results || []).map((r) => [String(r.abbr || '').toUpperCase(), r]));
                 for (const r of retry) {
@@ -6428,7 +6942,7 @@ async function runPostCollect(rawAsins, opts) {
    * ★ 2026-11-30 升级：即使 BG 跳过或无可用店铺，只要卖家精灵已登录，立刻按 20 ASIN/批 6 站点并发
    *   把 DE/FR/IT/ES/UK/AU 的大排名、配送方式、价格全部写入 it.siteStats，卡片 6 国数据秒级点亮！ */
   const MULTI_SITES_ALL = ['de', 'fr', 'it', 'es', 'uk', 'au'];
-  if (asinList.length && sellerSprite.readAuth()) {
+  if (asinList.length && isSpriteModeEnabled()) {
     job.siteTotal = asinList.length * MULTI_SITES_ALL.length;
     for (let ci = 0; ci < asinList.length; ci += 20) {
       if (job.stopped || collectStopRequested()) break;
@@ -6479,77 +6993,82 @@ async function runPostCollect(rawAsins, opts) {
       if (ci % 40 === 0) { try { save('products.json', products); } catch (e) {} }
     }
   } else if (tasks.length) {
-    const conc = Math.max(1, Math.min(6, Number(o.siteConcurrency) || 2));
+    /* ★ 2026-12-13 默认 ZYING_SPRITE_MODE=off 统一走 HTTP /dp/ 并发解析（不调会隐式走卖家精灵的 moreAboutAsinRaw） */
+    const conc = Math.max(1, Math.min(6, Number(o.siteConcurrency) || 5));
     const maxSites = Math.max(1, Math.min(8, Number(o.maxSitesPerItem) || 6));
+    const sitePairs = [];
+    const taskRemain = new Map();
+    const finalizeTaskScope = (t) => {
+      try {
+        const ownIdx = byAsin.get(t.asin);
+        if (ownIdx != null) {
+          const it = products[ownIdx];
+          const own = String(it.site || '').toLowerCase();
+          const scope = [];
+          if (own && own !== 'uk' && t.sites.indexOf(own) < 0) scope.push(own);
+          if (own === 'uk' && t.sites.indexOf('uk') < 0) scope.push('uk');
+          for (const s of t.sites) if (scope.indexOf(s) < 0 && s !== own) scope.push(s);
+          it.siteScope = scope.slice(0, 8);
+          it.siteScopeMode = 'post-collect';
+          it.siteScopeAt = now();
+          products[ownIdx] = it;
+        }
+      } catch (e) {}
+      job.done++;
+      if (job.done % 5 === 0) { try { save('products.json', products); } catch (e) {} }
+    };
+    for (const t of tasks) {
+      const useSites = t.sites.slice(0, maxSites);
+      if (!useSites.length) { finalizeTaskScope(t); continue; }
+      taskRemain.set(t.asin, useSites.length);
+      for (const st of useSites) sitePairs.push({ asin: t.asin, site: st, task: t });
+    }
+    job.siteTotal = sitePairs.length;
     let cur = 0;
+    const fetchSiteDetail = typeof o.detailFetcher === 'function' ? o.detailFetcher : fetchAndParseDetailHttp;
     const sw = async () => {
       while (true) {
         if (job.stopped || collectStopRequested()) return;
         const k = cur++;
-        if (k >= tasks.length) return;
-        const t = tasks[k];
-        const useSites = t.sites.slice(0, maxSites);
-        for (const st of useSites) {
-          if (job.stopped || collectStopRequested()) return;
-          try {
-            const raw = await zyStandalone.moreAboutAsinRaw([t.asin], st, { gapMs: 100, retries: 1, timeoutMs: 20000 }).catch(() => null);
-            const rec = (raw && raw.data && raw.data[t.asin]) || null;
-            job.siteReq++;
-            const __zyUseful = !!(rec && ((Array.isArray(rec.BSR) && rec.BSR.length) || rec.price != null || (Array.isArray(rec.Offers) && rec.Offers.length)));
-            if (__zyUseful) {
-              if (applySiteStatFromRaw(t.asin, st, rec)) job.siteHit++;
-            } else {
-              const dp = await fetchAndParseDetailHttp(t.asin, st).catch(() => null);
-              if (dp && (dp.rankParent != null || dp.price != null || dp.fulfill)) {
-                const matched = productsByAsin.get(String(t.asin || '').toUpperCase()) || [];
-                const stObj = {
-                  asin: t.asin, site: st,
-                  rankParent: dp.rankParent != null ? dp.rankParent : null,
-                  rankChild: dp.rankChild != null ? dp.rankChild : null,
-                  bsr: Array.isArray(dp.bsr) ? dp.bsr.slice(0, 5) : [],
-                  fulfill: dp.fulfill || null,
-                  amazonSell: !!dp.amazonSell,
-                  sellerId: dp.sellerId || null,
-                  brand: dp.brand || null,
-                  price: dp.price != null ? dp.price : null,
-                  currency: dp.currency || null,
-                  at: now(), src: 'post-collect-html' };
-                for (const it of matched) {
-                  const prevSt = (it.siteStats && it.siteStats[st]) || {};
-                  it.siteStats = Object.assign({}, it.siteStats || {}, { [st]: Object.assign({}, prevSt, stObj) });
-                }
-                job.siteHit++;
-              } else if (rec) {
-                if (applySiteStatFromRaw(t.asin, st, rec)) job.siteHit++;
-              }
-            }
-          } catch (e) { job.error = String((e && e.message) || e).slice(0, 140); }
-          job.siteDone++;
-          job.step = '可售站点数据 ' + job.siteDone + '/' + job.siteTotal + '（' + t.asin + ' @ ' + st.toUpperCase() + '）';
-          syncProg();
-          await new Promise((r) => setTimeout(r, 110));
-        }
-        /* 记录本商品的可见站点范围(含本站点), 供商品卡渲染「可售站点行」 */
+        if (k >= sitePairs.length) return;
+        const { asin, site: st, task: t } = sitePairs[k];
         try {
-          const ownIdx = byAsin.get(t.asin);
-          if (ownIdx != null) {
-            const it = products[ownIdx];
-            const own = String(it.site || '').toLowerCase();
-            const scope = [];
-            if (own && own !== 'uk' && t.sites.indexOf(own) < 0) scope.push(own);
-            if (own === 'uk' && t.sites.indexOf('uk') < 0) scope.push('uk');
-            for (const s of t.sites) if (scope.indexOf(s) < 0 && s !== own) scope.push(s);
-            it.siteScope = scope.slice(0, 8);
-            it.siteScopeMode = 'post-collect';
-            it.siteScopeAt = now();
-            products[ownIdx] = it;
+          job.siteReq++;
+          const dp = await fetchSiteDetail(asin, st).catch(() => null);
+          if (dp && (dp.rankParent != null || dp.price != null || dp.fulfill || dp.brand)) {
+            const matched = productsByAsin.get(String(asin || '').toUpperCase()) || [];
+            const stObj = {
+              asin: asin, site: st,
+              rankParent: dp.rankParent != null ? dp.rankParent : null,
+              rankChild: dp.rankChild != null ? dp.rankChild : null,
+              bsr: Array.isArray(dp.bsr) ? dp.bsr.slice(0, 5) : [],
+              fulfill: dp.fulfill || null,
+              amazonSell: !!dp.amazonSell,
+              sellerId: dp.sellerId || null,
+              brand: dp.brand || null,
+              price: dp.price != null ? dp.price : null,
+              currency: dp.currency || null,
+              rating: dp.rating != null ? dp.rating : null,
+              reviews: dp.reviews != null ? dp.reviews : null,
+              at: now(), src: 'post-collect-html' };
+            for (const it of matched) {
+              const prevSt = (it.siteStats && it.siteStats[st]) || {};
+              it.siteStats = Object.assign({}, it.siteStats || {}, { [st]: Object.assign({}, prevSt, stObj) });
+            }
+            job.siteHit++;
           }
-        } catch (e) {}
-        job.done++;
-        if (job.done % 5 === 0) { try { save('products.json', products); } catch (e) {} }
+        } catch (e) { job.error = String((e && e.message) || e).slice(0, 140); }
+        job.siteDone++;
+        job.step = '可售站点数据 ' + job.siteDone + '/' + job.siteTotal + '（' + asin + ' @ ' + st.toUpperCase() + '）';
+        syncProg();
+        const rem = (taskRemain.get(t.asin) || 1) - 1;
+        taskRemain.set(t.asin, rem);
+        if (rem <= 0) finalizeTaskScope(t);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(conc, Math.max(1, tasks.length)) }, sw));
+    if (sitePairs.length) {
+      await Promise.all(Array.from({ length: Math.min(conc, sitePairs.length) }, sw));
+    }
   }
 
   job.done = job.total;
@@ -6584,7 +7103,7 @@ async function runPostCollect(rawAsins, opts) {
 function enqueuePostCollect(rawAsins, opts) {
   const list = [...new Set((rawAsins || []).map((a) => String(a || '').toUpperCase()).filter((a) => /^[A-Z0-9]{10}$/.test(a)))];
   if (!list.length) return null;
-  if (!zyStandalone.readToken() && !sellerSprite.readAuth()) return { queued: false, reason: 'no-token' };
+  if (!zyStandalone.readToken() && !hasSpApiBg() && !isSpriteModeEnabled()) return { queued: false, reason: 'no-token' };
   const o = Object.assign({}, opts || {});
   const run = () => runPostCollect(list, o).catch((e) => {
     if (postJob) { postJob.running = false; postJob.error = String((e && e.message) || e).slice(0, 200); postJob.finishedAt = now(); }
@@ -6602,6 +7121,973 @@ function postAfterCollect(list, opts) {
   if (o.post === false || o.postPipeline === false) return null;
   const asins = (list || []).map((x) => String((x && x.asin) || x || '')).filter(Boolean);
   return enqueuePostCollect(asins, o);
+}
+
+/* ═══════════ 云端 6 国分布式采集调度器与增量落库 ═══════════ */
+const CLOUD_SITE_CURRENCY = Object.freeze(Object.assign(Object.create(null), {
+  uk: 'GBP', gb: 'GBP', de: 'EUR', fr: 'EUR', it: 'EUR', es: 'EUR', nl: 'EUR', be: 'EUR',
+  au: 'AUD', us: 'USD', ca: 'CAD', jp: 'JPY', se: 'SEK', pl: 'PLN', mx: 'MXN', br: 'BRL',
+  sg: 'SGD', ae: 'AED', sa: 'SAR', in: 'INR',
+}));
+const CLOUD_JOBS_MAX = 20;
+const activeCloudPollers = new Map(); // jobId -> { timer, polling, stopped, errStreak, collectedAsins: Set, manageProgress, pollIntervalMs }
+const cloudJobLocks = new Map();      // jobId -> 串行 Promise 链互斥锁（空闲自动清理）
+
+function withCloudJobLock(jobId, fn) {
+  const key = String(jobId || '').trim();
+  const prev = cloudJobLocks.get(key) || Promise.resolve();
+  const run = prev.then(() => fn(), () => fn());
+  const tail = run.then(
+    () => { if (cloudJobLocks.get(key) === tail) cloudJobLocks.delete(key); },
+    () => { if (cloudJobLocks.get(key) === tail) cloudJobLocks.delete(key); }
+  );
+  cloudJobLocks.set(key, tail);
+  return run;
+}
+
+function parseFinitePrice(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'string' && !v.trim()) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function cloudJobsFilePath() {
+  const baseDir = (cloudCollector && cloudCollector.dataDir) || DATA;
+  return path.join(baseDir, 'cloud-jobs.json');
+}
+
+function loadCloudJobs() {
+  const fp = cloudJobsFilePath();
+  try {
+    const raw = fs.readFileSync(fp, 'utf8');
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) return arr.slice(0, CLOUD_JOBS_MAX);
+  } catch (_) {}
+  return [];
+}
+
+function saveCloudJobs(list) {
+  const fp = cloudJobsFilePath();
+  const dir = path.dirname(fp);
+  const clipped = (Array.isArray(list) ? list : []).slice(0, CLOUD_JOBS_MAX);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = fp + '.write.' + process.pid + '.' + Date.now() + '.' + require('crypto').randomBytes(4).toString('hex');
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(clipped, null, 2), { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(tmp, 0o600); } catch (_) {}
+      fs.renameSync(tmp, fp);
+      try { fs.chmodSync(fp, 0o600); } catch (_) {}
+    } finally {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+    }
+  } catch (e) {
+    console.warn('[cloud-jobs] 落盘失败:', e && e.message);
+  }
+  return clipped;
+}
+
+function getCloudJobRecord(jobId) {
+  const id = String(jobId || '').trim();
+  if (!id) return null;
+  const list = loadCloudJobs();
+  return list.find((x) => x && x.jobId === id) || null;
+}
+
+function upsertCloudJobRecord(rec) {
+  if (!rec || !rec.jobId) return rec;
+  const list = loadCloudJobs();
+  const idx = list.findIndex((x) => x && x.jobId === rec.jobId);
+  if (idx >= 0) {
+    list[idx] = Object.assign({}, list[idx], rec);
+    const [hit] = list.splice(idx, 1);
+    list.unshift(hit);
+  } else {
+    list.unshift(Object.assign({}, rec));
+  }
+  saveCloudJobs(list);
+  return list[0];
+}
+
+function listCloudJobs(limit) {
+  const lim = Math.min(CLOUD_JOBS_MAX, Math.max(1, Number(limit) || CLOUD_JOBS_MAX));
+  return loadCloudJobs().slice(0, lim);
+}
+
+function stopCloudPoller(jobId) {
+  const id = String(jobId || '').trim();
+  const st = activeCloudPollers.get(id);
+  if (!st) return;
+  st.stopped = true;
+  if (st.timer) {
+    clearTimeout(st.timer);
+    st.timer = null;
+  }
+  activeCloudPollers.delete(id);
+}
+
+function stopAllCloudPollers() {
+  for (const id of [...activeCloudPollers.keys()]) {
+    stopCloudPoller(id);
+  }
+}
+
+function isCloudTerminalStatus(st) {
+  const s = String(st || '').trim().toLowerCase();
+  return s === 'done' || s === 'completed' || s === 'stopped' || s === 'cancelled' || s === 'error' || s === 'failed';
+}
+
+function isProtoKey(k) {
+  return k === '__proto__' || k === 'constructor' || k === 'prototype';
+}
+
+function normalizeCloudSiteCode(s, fallback) {
+  let k = String(s || '').trim().toLowerCase();
+  if (k === 'gb') k = 'uk';
+  if (/^[a-z]{2}$/.test(k)) return k;
+  return fallback || 'uk';
+}
+
+function mergeOneSiteStat(prevStat, rawStat, asin, siteCode) {
+  const sk = normalizeCloudSiteCode(siteCode, 'uk');
+  const expectedCur = Object.prototype.hasOwnProperty.call(CLOUD_SITE_CURRENCY, sk) ? CLOUD_SITE_CURRENCY[sk] : null;
+  const dst = Object.assign({}, prevStat || {});
+  const src = rawStat && typeof rawStat === 'object' ? rawStat : {};
+
+  const rawCur = src.currency ? String(src.currency).trim().toUpperCase() : null;
+  const curMismatch = src.currencyMismatch === true || !!(rawCur && expectedCur && rawCur !== expectedCur);
+  const parsedPrice = parseFinitePrice(src.price);
+  const parsedRawPrice = parseFinitePrice(src.rawPrice);
+  if (curMismatch) {
+    // 异币种严格守卫：绝不写入假价，也不以 null 覆盖已有正确旧价
+    dst.currencyMismatch = true;
+    dst.rawCurrency = src.rawCurrency ? String(src.rawCurrency).trim().toUpperCase() : (rawCur || null);
+    dst.rawPrice = parsedRawPrice != null ? parsedRawPrice : parsedPrice;
+    if (expectedCur && !dst.currency) dst.currency = expectedCur;
+    if (dst.price === undefined) dst.price = null;
+  } else if (parsedPrice != null) {
+    dst.price = parsedPrice;
+    dst.currency = rawCur || expectedCur || dst.currency || null;
+    delete dst.currencyMismatch;
+    delete dst.rawCurrency;
+    delete dst.rawPrice;
+  } else if (rawCur && !dst.currency) {
+    dst.currency = rawCur;
+  }
+
+  const copyNonEmpty = [
+    'rankParent', 'rankChild', 'rankParentCat', 'rankChildCat',
+    'fulfill', 'mainSeller', 'sellerId', 'rating', 'reviews',
+    'title', 'brand', 'mainImage', 'url', 'firstAvailable',
+  ];
+  for (const field of copyNonEmpty) {
+    const v = src[field];
+    if (v !== null && v !== undefined && v !== '') {
+      dst[field] = v;
+    }
+  }
+  if (src.amazonSell === true || src.amazonSell === false) dst.amazonSell = src.amazonSell;
+  if (typeof src.available === 'boolean') dst.available = src.available;
+  if (typeof src.inStock === 'boolean') dst.inStock = src.inStock;
+  if (Array.isArray(src.bsr) && src.bsr.length) dst.bsr = src.bsr;
+
+  dst.asin = asin;
+  dst.site = sk;
+  dst.src = src.src || 'cloud-chromium';
+  dst.at = src.at || now();
+  return dst;
+}
+
+/**
+ * 规范化云端采集返回的商品数组并写入本机 products + productsByAsin + SQLite products.db
+ * 遵守异币种不写假价、不覆盖旧价，以及 6 国 siteStats 逐站非空合并语义。
+ */
+function ingestCloudItems(items, opts) {
+  const o = opts || {};
+  const list = Array.isArray(items) ? items : [];
+  const defaultSite = normalizeCloudSiteCode(o.defaultSite, 'uk');
+  const srcName = String(o.source || 'cloud-chromium');
+  const out = { created: 0, updated: 0, skipped: 0, total: list.length, asins: [] };
+  if (!list.length) return out;
+
+  // 构建 ASIN@site -> index 查找表（O(1) 定位）
+  const idxMap = new Map();
+  for (let i = 0; i < products.length; i++) {
+    const it = products[i];
+    if (!it || !it.asin) continue;
+    const key = String(it.asin).toUpperCase() + '@' + normalizeCloudSiteCode(it.site, 'uk');
+    if (!idxMap.has(key)) idxMap.set(key, i);
+  }
+
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') { out.skipped++; continue; }
+    const asin = String(raw.asin || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{10}$/.test(asin)) { out.skipped++; continue; }
+    const st = normalizeCloudSiteCode(raw.site, defaultSite);
+    const key = asin + '@' + st;
+    const curIdx = idxMap.get(key);
+    const curIsNew = curIdx == null;
+    const oldRef = curIsNew ? null : products[curIdx];
+    const base = curIsNew ? { asin, site: st } : Object.assign({}, oldRef);
+
+    base.asin = asin;
+    base.site = st;
+    base.source = srcName;
+    base.detailSource = srcName;
+
+    if (raw.title && String(raw.title).trim()) base.title = dcText(raw.title, 500);
+    if (raw.brand && String(raw.brand).trim()) base.brand = String(raw.brand).trim();
+
+    // 异币种严格守卫：绝不写假价，绝不覆盖已有旧价（空串/NaN/Infinity 不转 0）
+    const expectedCur = Object.prototype.hasOwnProperty.call(CLOUD_SITE_CURRENCY, st) ? CLOUD_SITE_CURRENCY[st] : null;
+    const rawCur = raw.currency ? String(raw.currency).trim().toUpperCase() : null;
+    const curMismatch = raw.currencyMismatch === true || !!(rawCur && expectedCur && rawCur !== expectedCur);
+    const parsedPrice = parseFinitePrice(raw.price);
+    const parsedRawPrice = parseFinitePrice(raw.rawPrice);
+    if (curMismatch) {
+      base.currencyMismatch = true;
+      base.rawCurrency = raw.rawCurrency ? String(raw.rawCurrency).trim().toUpperCase() : (rawCur || null);
+      base.rawPrice = parsedRawPrice != null ? parsedRawPrice : parsedPrice;
+      if (expectedCur && !base.currency) base.currency = expectedCur;
+      if (base.price === undefined) base.price = null;
+    } else if (parsedPrice != null) {
+      base.price = parsedPrice;
+      base.currency = rawCur || expectedCur || base.currency || null;
+      delete base.currencyMismatch;
+      delete base.rawCurrency;
+      delete base.rawPrice;
+    } else if (rawCur && !base.currency) {
+      base.currency = rawCur;
+    }
+
+    // BSR 与父/子排名（配合 applyRankFields 唯一收口，新云端 >=2 条 bsr 优先覆盖旧单条 bsrShop）
+    if (Array.isArray(raw.bsr) && raw.bsr.length) {
+      base.bsr = raw.bsr;
+      if (raw.bsr.length >= 2) {
+        delete base.bsrShop;
+        delete base.bsrShopCat;
+        delete base.bsrCat;
+        delete base.bsrCatName;
+      }
+    }
+    const bsrLen = Array.isArray(base.bsr) ? base.bsr.length : 0;
+    if (raw.rankParent != null && Number.isFinite(Number(raw.rankParent)) && Number(raw.rankParent) > 0) {
+      base.rankParent = Math.round(Number(raw.rankParent));
+      if (bsrLen < 2) {
+        base.bsrShop = base.rankParent;
+        if (raw.rankParentCat) base.bsrShopCat = String(raw.rankParentCat).trim();
+        else if (Array.isArray(raw.bsr) && raw.bsr[0] && raw.bsr[0].category) base.bsrShopCat = String(raw.bsr[0].category).trim();
+      }
+    }
+    if (raw.rankChild != null && Number.isFinite(Number(raw.rankChild)) && Number(raw.rankChild) > 0) {
+      base.rankChild = Math.round(Number(raw.rankChild));
+      if (bsrLen < 2) {
+        base.bsrCat = base.rankChild;
+        if (raw.rankChildCat) base.bsrCatName = String(raw.rankChildCat).trim();
+      }
+    }
+    if (raw.cat1 && String(raw.cat1).trim()) base.cat1 = String(raw.cat1).trim();
+    if (raw.cat2 && String(raw.cat2).trim()) base.cat2 = String(raw.cat2).trim();
+    if (raw.fulfill && String(raw.fulfill).trim()) base.fulfill = String(raw.fulfill).trim();
+    if (raw.amazonSell === true || raw.amazonSell === false) base.amazonSell = raw.amazonSell;
+    if (raw.mainSeller && String(raw.mainSeller).trim()) base.mainSeller = String(raw.mainSeller).trim();
+    if (raw.sellerId && String(raw.sellerId).trim()) base.sellerId = String(raw.sellerId).trim();
+    if (raw.rating != null && Number.isFinite(Number(raw.rating))) base.rating = Number(raw.rating);
+    if (raw.reviews != null && Number.isFinite(Number(raw.reviews))) base.reviews = Math.max(0, Math.round(Number(raw.reviews)));
+    if (raw.mainImage && String(raw.mainImage).trim()) {
+      base.mainImage = String(raw.mainImage).trim();
+      base.image = base.mainImage;
+    }
+    if (Array.isArray(raw.bullets) && raw.bullets.length) {
+      const cleanBullets = raw.bullets.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10);
+      if (cleanBullets.length) {
+        base.bullets = cleanBullets;
+        base.bulletPoints = cleanBullets;
+      }
+    }
+    if (raw.firstAvailable && String(raw.firstAvailable).trim()) base.firstAvailable = String(raw.firstAvailable).trim();
+    if (raw.weight != null && Number.isFinite(Number(raw.weight))) { base.weight = Number(raw.weight); base.weightUnit = base.weightUnit || 'g'; }
+    if (raw.dims && typeof raw.dims === 'object') base.dims = raw.dims;
+    if (raw.url && /^https?:\/\//i.test(String(raw.url))) base.url = String(raw.url).trim();
+    if (!base.url) base.url = 'https://www.amazon.' + siteToHostSuffix(st) + '/dp/' + asin;
+
+    base.collectedAt = base.collectedAt || now();
+    base.lastSeenAt = now();
+    if (o.runId) base.lastRunId = String(o.runId);
+
+    const merged = applyRankFields(base);
+
+    // 合并主站与 6 国 siteStats（保留已有非空字段，新非空覆盖；amazonSell 仅在明确布尔值时写入）
+    const nextStats = Object.assign({}, merged.siteStats || {});
+    const mainStatRaw = {
+      rankParent: merged.rankParent != null ? merged.rankParent : null,
+      rankChild: merged.rankChild != null ? merged.rankChild : null,
+      rankParentCat: merged.rankParentCat || null,
+      rankChildCat: merged.rankChildCat || null,
+      bsr: Array.isArray(merged.bsr) && merged.bsr.length ? merged.bsr : null,
+      fulfill: merged.fulfill || null,
+      mainSeller: merged.mainSeller || null,
+      sellerId: merged.sellerId || null,
+      rating: merged.rating != null ? merged.rating : null,
+      reviews: merged.reviews != null ? merged.reviews : null,
+      price: !curMismatch && merged.price != null ? merged.price : null,
+      currency: merged.currency || expectedCur || null,
+      currencyMismatch: curMismatch,
+      rawCurrency: curMismatch ? merged.rawCurrency : null,
+      rawPrice: curMismatch ? merged.rawPrice : null,
+      src: srcName,
+      at: now(),
+    };
+    if (merged.amazonSell === true || merged.amazonSell === false) {
+      mainStatRaw.amazonSell = merged.amazonSell;
+    }
+    nextStats[st] = mergeOneSiteStat(nextStats[st], mainStatRaw, asin, st);
+
+    if (raw.siteStats && typeof raw.siteStats === 'object' && !Array.isArray(raw.siteStats)) {
+      for (const [siteKey, statVal] of Object.entries(raw.siteStats)) {
+        if (isProtoKey(siteKey) || !statVal || typeof statVal !== 'object') continue;
+        let sk = String(siteKey || '').trim().toLowerCase();
+        if (sk === 'gb') sk = 'uk';
+        if (!/^[a-z]{2}$/.test(sk)) continue;
+        nextStats[sk] = mergeOneSiteStat(nextStats[sk], statVal, asin, sk);
+      }
+    }
+    merged.siteStats = nextStats;
+
+    const writeIdx = curIsNew ? products.length : curIdx;
+    products[writeIdx] = merged;
+    if (curIsNew) {
+      idxMap.set(key, writeIdx);
+      const arr = productsByAsin.get(asin) || [];
+      arr.push(merged);
+      productsByAsin.set(asin, arr);
+      out.created++;
+    } else {
+      const arr = productsByAsin.get(asin) || [];
+      const pos = arr.findIndex((x) => x === oldRef || (x && normalizeCloudSiteCode(x.site, 'uk') === st));
+      if (pos >= 0) arr[pos] = merged;
+      else arr.push(merged);
+      productsByAsin.set(asin, arr);
+      out.updated++;
+    }
+    try {
+      productsDb.upsertOne(merged, writeIdx);
+    } catch (eDb) {
+      console.warn('[cloud-ingest] SQLite 单条落盘失败:', asin, eDb && eDb.message);
+    }
+    out.asins.push(asin);
+  }
+  return out;
+}
+
+function formatCloudProgressStep(rec, res) {
+  const phMap = {
+    queued: '云端排队中',
+    list: '云端翻页采集中',
+    detail: '云端解析商品详情',
+    enrich: '云端补齐 6 国数据',
+    done: '云端采集完成',
+    stopped: '云端任务已停止',
+    error: '云端任务异常',
+  };
+  const ph = String((res && res.phase) || rec.phase || rec.status || 'running').toLowerCase();
+  const baseLabel = phMap[ph] || ('云端执行中(' + ph + ')');
+  const pg = (res && res.progress) || rec.progress || {};
+  const parts = [baseLabel];
+  if (pg.pagesDone != null && pg.pagesTotal != null) parts.push('翻页 ' + pg.pagesDone + '/' + pg.pagesTotal);
+  if (pg.detailsDone != null && pg.detailsTotal != null) parts.push('详情 ' + pg.detailsDone + '/' + pg.detailsTotal);
+  if (pg.enrichDone != null && pg.enrichTotal != null) parts.push('6国 ' + pg.enrichDone + '/' + pg.enrichTotal);
+  parts.push('已入库 +' + (rec.created || 0) + '/~' + (rec.updated || 0));
+  return parts.join(' · ');
+}
+
+function finalizeCloudJob(rec, poller) {
+  if (!rec) return;
+  const collectedAsins = poller && poller.collectedAsins ? [...poller.collectedAsins] : [];
+  const manageProgress = !!(poller && poller.manageProgress);
+  stopCloudPoller(rec.jobId);
+  if (rec.finalized) {
+    if (manageProgress && collectProgress && collectProgress.jobId === rec.jobId) {
+      try { endCollectProgress(); } catch (_) {}
+    }
+    return;
+  }
+  rec.finalized = true;
+  if (!rec.finishedAt) rec.finishedAt = new Date().toISOString();
+  upsertCloudJobRecord(rec);
+
+  const elapsedSec = Math.max(1, Math.round((Date.now() - (Date.parse(rec.startedAt || '') || Date.now())) / 1000));
+  const errs = rec.lastError ? [{ stage: 'cloud-collect', err: String(rec.lastError).slice(0, 240) }] : [];
+  const taskStatus = rec.status === 'done' ? 'done' : (rec.status === 'stopped' ? 'stopped' : (rec.status === 'error' ? 'failed' : rec.status));
+
+  try {
+    collectReportWritten = true;
+    saveCollectReport({
+      mode: 'cloud-links',
+      taskId: rec.jobId,
+      name: '多链接采集 · 云端 6 国节点',
+      filters: '站点:' + String(rec.site || 'uk').toUpperCase() + (Array.isArray(rec.enrichSites) && rec.enrichSites.length ? (' · 补齐:' + rec.enrichSites.join(',').toUpperCase()) : ''),
+      fromUtc: (rec.startedAt ? new Date(rec.startedAt).toISOString().slice(0, 19).replace('T', ' ') : utcNow()),
+      toUtc: utcNow(),
+      summary: {
+        links: Array.isArray(rec.urls) ? rec.urls.length : 0,
+        productCount: rec.receivedCount || 0,
+        added: rec.created || 0,
+        updated: rec.updated || 0,
+        elapsedSec,
+      },
+      shops: [{
+        ok: rec.status !== 'error',
+        site: rec.site || 'uk',
+        name: '云端采集节点 (' + String(rec.site || 'uk').toUpperCase() + (Array.isArray(rec.enrichSites) && rec.enrichSites.length ? ('+' + rec.enrichSites.length + '国') : '') + ')',
+        collected: rec.receivedCount || 0,
+        added: rec.created || 0,
+        updated: rec.updated || 0,
+        err: rec.lastError || null,
+      }],
+      brands: [],
+      errors: errs,
+    });
+  } catch (eRep) {
+    console.warn('[cloud-job] 写采集报告失败:', eRep && eRep.message);
+  }
+
+  lastLinksResult = {
+    taskId: rec.jobId,
+    jobId: rec.jobId,
+    localJobId: rec.localJobId,
+    taskStatus,
+    executor: 'cloud',
+    source: 'cloud-chromium',
+    links: Array.isArray(rec.urls) ? rec.urls.length : 0,
+    site: rec.site || 'uk',
+    enrichSites: Array.isArray(rec.enrichSites) ? rec.enrichSites.slice() : [],
+    elapsedSec,
+    steps: {
+      sellers: { count: Array.isArray(rec.urls) ? rec.urls.length : 0 },
+      totalAdded: rec.created || 0,
+      totalUpdated: rec.updated || 0,
+      shops: [{
+        ok: rec.status !== 'error',
+        name: '☁️ 云端 6 国节点 (' + String(rec.site || 'uk').toUpperCase() + ')',
+        collected: rec.receivedCount || 0,
+        added: rec.created || 0,
+        updated: rec.updated || 0,
+        skipped: 0,
+        err: rec.lastError || null,
+      }],
+      errors: errs,
+      batches: [],
+    },
+    errors: errs,
+    productCount: rec.receivedCount || 0,
+    added: rec.created || 0,
+    updated: rec.updated || 0,
+    error: rec.lastError || null,
+    finishedAt: rec.finishedAt || new Date().toISOString(),
+  };
+
+  if (manageProgress && collectProgress && collectProgress.jobId === rec.jobId) {
+    try { endCollectProgress(); } catch (_) {}
+  }
+
+  if (rec.withBG && collectedAsins.length > 0 && (zyStandalone.readToken() || hasSpApiBg() || isSpriteModeEnabled())) {
+    try {
+      enqueuePostCollect(collectedAsins, { site: rec.site || 'uk', source: 'cloud-chromium' });
+    } catch (eBg) {
+      console.warn('[cloud-job] 触发本机 BG 失败:', eBg && eBg.message);
+    }
+  }
+}
+
+/**
+ * 按游标向云端拉取增量数据并自动落库到本机 products.db。
+ * 按 jobId 串行互斥（withCloudJobLock），保证游标单调递增且终态不被迟到响应回退；
+ * opts.drain=true 时自动连拉完当前所有 hasMore 批次（适合手动 /api/cloud/jobs/sync 恢复）。
+ */
+async function syncCloudJobCursor(jobId, opts) {
+  const o = opts || {};
+  const id = String(jobId == null ? '' : jobId).trim();
+  const validJobId = cloudCollector && typeof cloudCollector.isValidJobId === 'function'
+    ? cloudCollector.isValidJobId(id)
+    : (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && !id.includes('..'));
+  if (!validJobId) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: id ? '非法 jobId（仅允许字母/数字/._-，且禁止 . / ..）' : '缺少 jobId',
+    };
+  }
+  const limit = Math.min(500, Math.max(1, Math.floor(Number(o.limit) || 100)));
+  const drain = !!o.drain;
+  const maxBatches = drain ? Math.min(50, Math.max(1, Number(o.maxBatches) || 50)) : 1;
+
+  return withCloudJobLock(id, async () => {
+    let rec = getCloudJobRecord(id);
+    const nowIso = new Date().toISOString();
+    if (!rec) {
+      rec = {
+        jobId: id,
+        localJobId: 'cj_' + Date.now().toString(36) + '_' + require('crypto').randomBytes(3).toString('hex'),
+        status: 'running',
+        phase: 'running',
+        cursor: Math.max(0, Math.floor(Number(o.cursor) || 0)),
+        receivedCount: 0,
+        created: 0,
+        updated: 0,
+        site: normalizeCloudSiteCode(o.site, 'uk'),
+        urls: [],
+        asins: [],
+        enrichSites: [],
+        withBG: !!o.withBG,
+        progress: null,
+        lastError: null,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        finishedAt: null,
+        syncedAt: null,
+        finalized: false,
+      };
+    }
+
+    let batchItemsTotal = 0;
+    let batchCreated = 0;
+    let batchUpdated = 0;
+    const batchAsins = [];
+    let lastRes = null;
+
+    for (let loop = 0; loop < maxBatches; loop++) {
+      // 每次拉取前重读最新记录，若已停机终态且无待拉数据则短路保护
+      const preLatest = getCloudJobRecord(id);
+      if (preLatest) rec = Object.assign({}, rec, preLatest);
+      if ((rec.status === 'stopped' || rec.status === 'done') && rec.finalized && !o.forceAfterFinalized) {
+        return {
+          ok: true,
+          jobId: id,
+          status: rec.status,
+          phase: rec.phase,
+          cursor: rec.cursor || 0,
+          nextCursor: rec.cursor || 0,
+          hasMore: false,
+          batchItems: batchItemsTotal,
+          created: batchCreated,
+          updated: batchUpdated,
+          receivedCount: rec.receivedCount || 0,
+          totalCreated: rec.created || 0,
+          totalUpdated: rec.updated || 0,
+          progress: rec.progress,
+          error: rec.lastError,
+          asins: batchAsins,
+          job: rec,
+        };
+      }
+
+      const reqCursor = Math.max(0, Math.floor(Number(rec.cursor) || 0));
+      const res = await cloudCollector.pollJob(id, reqCursor, limit, o.reqOpts);
+      lastRes = res;
+
+      // 落盘前重读最新记录，确保游标只单调递增且终态不被迟到响应覆写
+      const latest = getCloudJobRecord(id);
+      if (latest) rec = Object.assign({}, rec, latest);
+
+      if (!res.ok) {
+        rec.lastError = res.error || '云端拉取失败';
+        rec.updatedAt = new Date().toISOString();
+        rec = upsertCloudJobRecord(rec);
+        return {
+          ok: false,
+          statusCode: res.statusCode || 502,
+          jobId: id,
+          status: rec.status,
+          phase: rec.phase,
+          cursor: rec.cursor || 0,
+          nextCursor: rec.cursor || 0,
+          hasMore: false,
+          batchItems: batchItemsTotal,
+          created: batchCreated,
+          updated: batchUpdated,
+          receivedCount: rec.receivedCount || 0,
+          totalCreated: rec.created || 0,
+          totalUpdated: rec.updated || 0,
+          progress: rec.progress,
+          error: rec.lastError,
+          asins: batchAsins,
+          job: rec,
+        };
+      }
+
+      const prevCursor = Math.max(0, Math.floor(Number(rec.cursor) || 0));
+      const resCursor = Number.isFinite(Number(res.cursor)) ? Math.max(0, Math.floor(Number(res.cursor))) : reqCursor;
+      const rawItems = Array.isArray(res.items) ? res.items : [];
+      // 跳过已被更早完成请求消费过的重叠前缀，杜绝重复计数
+      const overlap = Math.max(0, prevCursor - resCursor);
+      const freshItems = overlap > 0 ? rawItems.slice(overlap) : rawItems;
+
+      if (freshItems.length > 0) {
+        const ing = ingestCloudItems(freshItems, {
+          defaultSite: rec.site,
+          source: 'cloud-chromium',
+          runId: rec.localJobId,
+        });
+        batchItemsTotal += freshItems.length;
+        batchCreated += ing.created;
+        batchUpdated += ing.updated;
+        const activePoller = activeCloudPollers.get(id);
+        for (const a of ing.asins) {
+          batchAsins.push(a);
+          if (activePoller && activePoller.collectedAsins) activePoller.collectedAsins.add(a);
+        }
+        rec.receivedCount = (rec.receivedCount || 0) + freshItems.length;
+        rec.created = (rec.created || 0) + ing.created;
+        rec.updated = (rec.updated || 0) + ing.updated;
+      }
+
+      const rawNextCur = Number.isFinite(Number(res.nextCursor))
+        ? Math.floor(Number(res.nextCursor))
+        : (resCursor + rawItems.length);
+      const nextCur = Math.max(prevCursor, rawNextCur);
+      const advanced = nextCur > prevCursor;
+      rec.cursor = nextCur;
+
+      // 终态保护：已进入 done/stopped 的任务绝不被迟到响应覆写回 running/queued
+      const prevStatus = String(rec.status || '').toLowerCase();
+      const respStatus = String(res.status || '').toLowerCase();
+      if (prevStatus === 'done' || prevStatus === 'stopped') {
+        // 保持终态不倒退
+      } else if (respStatus) {
+        rec.status = res.status;
+      }
+      if (res.phase && !(prevStatus === 'done' || prevStatus === 'stopped')) {
+        rec.phase = res.phase;
+      }
+      if (res.progress && typeof res.progress === 'object') rec.progress = res.progress;
+      rec.lastError = res.error || null;
+      rec.updatedAt = res.updatedAt || new Date().toISOString();
+      rec.syncedAt = new Date().toISOString();
+      if (isCloudTerminalStatus(rec.status) && !res.hasMore) {
+        rec.finishedAt = rec.finishedAt || res.finishedAt || new Date().toISOString();
+      }
+      rec = upsertCloudJobRecord(rec);
+
+      if (collectProgress && collectProgress.jobId === id) {
+        const pg = rec.progress || {};
+        bumpCollectProgress({
+          step: formatCloudProgressStep(rec, res),
+          items: rec.receivedCount || 0,
+          added: rec.created || 0,
+          updated: rec.updated || 0,
+          page: pg.pagesDone != null ? pg.pagesDone : undefined,
+          pages: pg.pagesTotal != null ? pg.pagesTotal : undefined,
+          detailDone: pg.detailsDone != null ? pg.detailsDone : undefined,
+          detailTotal: pg.detailsTotal != null ? pg.detailsTotal : undefined,
+          cloudPhase: rec.phase || rec.status,
+          cloudProgress: rec.progress || null,
+        });
+      }
+
+      if (!res.hasMore || !advanced) break;
+    }
+
+    // 手动 sync 场景（无活跃 poller）到达终态且无剩余批次时，补调 finalizeCloudJob 收尾
+    if (!activeCloudPollers.has(id) && isCloudTerminalStatus(rec.status) && !(lastRes && lastRes.hasMore) && !rec.finalized) {
+      finalizeCloudJob(rec, {
+        collectedAsins: new Set(batchAsins),
+        manageProgress: !!(collectProgress && collectProgress.jobId === id),
+      });
+    }
+
+    return {
+      ok: true,
+      jobId: id,
+      status: rec.status,
+      phase: rec.phase,
+      cursor: rec.cursor || 0,
+      nextCursor: rec.cursor || 0,
+      hasMore: !!(lastRes && lastRes.hasMore),
+      batchItems: batchItemsTotal,
+      created: batchCreated,
+      updated: batchUpdated,
+      receivedCount: rec.receivedCount || 0,
+      totalCreated: rec.created || 0,
+      totalUpdated: rec.updated || 0,
+      progress: rec.progress,
+      error: rec.lastError,
+      asins: batchAsins,
+      job: rec,
+    };
+  });
+}
+
+function scheduleCloudJobPoll(jobId, opts) {
+  const o = opts || {};
+  const id = String(jobId || '').trim();
+  if (!id) return;
+  stopCloudPoller(id);
+
+  const pollIntervalMs = Math.max(20, Number(o.pollIntervalMs) || 2500);
+  const maxErrStreak = Math.max(1, Math.floor(Number(o.maxErrStreak) || 5));
+  const poller = {
+    timer: null,
+    polling: false,
+    stopped: false,
+    errStreak: 0,
+    collectedAsins: new Set(),
+    manageProgress: o.manageProgress !== false,
+    pollIntervalMs,
+    maxErrStreak,
+  };
+  activeCloudPollers.set(id, poller);
+
+  const failOutOfPoller = (errMsg) => {
+    const recErr = getCloudJobRecord(id);
+    if (recErr) {
+      recErr.status = 'error';
+      recErr.lastError = String(errMsg || '连续轮询失败').slice(0, 240);
+      recErr.finishedAt = new Date().toISOString();
+      upsertCloudJobRecord(recErr);
+      finalizeCloudJob(recErr, poller);
+    } else {
+      stopCloudPoller(id);
+      if (poller.manageProgress && collectProgress && collectProgress.jobId === id) {
+        try { endCollectProgress(); } catch (_) {}
+      }
+    }
+  };
+
+  const scheduleNextWithBackoff = () => {
+    if (poller.stopped) return;
+    const backoff = Math.min(30000, poller.pollIntervalMs * Math.pow(2, Math.max(0, poller.errStreak - 1)));
+    poller.timer = setTimeout(tick, backoff);
+    if (poller.timer.unref) poller.timer.unref();
+  };
+
+  const tick = async () => {
+    if (poller.stopped || poller.polling) return;
+    poller.polling = true;
+    try {
+      if (collectStopRequested()) {
+        try { await cloudCollector.stopJob(id); } catch (_) {}
+        await withCloudJobLock(id, async () => {
+          const recStop = getCloudJobRecord(id);
+          if (recStop) {
+            recStop.status = 'stopped';
+            recStop.finishedAt = new Date().toISOString();
+            upsertCloudJobRecord(recStop);
+            finalizeCloudJob(recStop, poller);
+          } else {
+            stopCloudPoller(id);
+            if (poller.manageProgress && collectProgress && collectProgress.jobId === id) {
+              try { endCollectProgress(); } catch (_) {}
+            }
+          }
+        });
+        return;
+      }
+
+      const sr = await syncCloudJobCursor(id, { limit: 100, drain: false });
+      if (poller.stopped) return;
+      if (Array.isArray(sr.asins)) {
+        for (const a of sr.asins) poller.collectedAsins.add(a);
+      }
+
+      if (!sr.ok) {
+        poller.errStreak++;
+        if (poller.errStreak >= poller.maxErrStreak) {
+          failOutOfPoller(sr.error || '连续轮询失败');
+          return;
+        }
+        scheduleNextWithBackoff();
+        return;
+      }
+
+      poller.errStreak = 0;
+      if (isCloudTerminalStatus(sr.status) && !sr.hasMore) {
+        finalizeCloudJob(sr.job || getCloudJobRecord(id), poller);
+        return;
+      }
+
+      const nextDelay = sr.hasMore ? Math.min(200, poller.pollIntervalMs) : poller.pollIntervalMs;
+      if (!poller.stopped) {
+        poller.timer = setTimeout(tick, nextDelay);
+        if (poller.timer.unref) poller.timer.unref();
+      }
+    } catch (eTick) {
+      console.warn('[cloud-poll] 轮询异常:', id, eTick && eTick.message);
+      poller.errStreak++;
+      if (poller.errStreak >= poller.maxErrStreak) {
+        failOutOfPoller(String((eTick && eTick.message) || eTick || '轮询异常'));
+        return;
+      }
+      scheduleNextWithBackoff();
+    } finally {
+      poller.polling = false;
+    }
+  };
+
+  const firstDelay = Math.min(300, pollIntervalMs);
+  poller.timer = setTimeout(tick, firstDelay);
+  if (poller.timer.unref) poller.timer.unref();
+}
+
+async function startCloudCollectJob(params, opts) {
+  const p = params || {};
+  const o = opts || {};
+  const cfg = cloudCollector.getConfig();
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: '云端采集节点尚未配置，请先在「设置 → 云端采集节点」填写服务地址与访问密钥',
+    };
+  }
+  if (!cfg.enabled) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: '云端采集节点未启用，请先在「设置 → 云端采集节点」开启「启用云端采集节点」开关',
+    };
+  }
+
+  const urls = [];
+  const addUrl = (v) => {
+    if (v == null) return;
+    if (Array.isArray(v)) { v.forEach(addUrl); return; }
+    String(v).split(/[\r\n,，\s]+/).forEach((x) => {
+      const t = x.trim();
+      if (/^https?:\/\//i.test(t)) urls.push(t);
+    });
+  };
+  addUrl(p.urls);
+  addUrl(p.links);
+  addUrl(p.url);
+  const uniqUrls = [...new Set(urls)];
+
+  const asins = [];
+  const addAsin = (v) => {
+    if (v == null) return;
+    if (Array.isArray(v)) { v.forEach(addAsin); return; }
+    String(v).split(/[\r\n,，\s]+/).forEach((x) => {
+      const t = x.trim().toUpperCase();
+      if (/^[A-Z0-9]{10}$/.test(t)) asins.push(t);
+    });
+  };
+  addAsin(p.asins);
+  const uniqAsins = [...new Set(asins)];
+
+  if (!uniqUrls.length && !uniqAsins.length) {
+    return { ok: false, statusCode: 400, error: '请至少提供一条采集链接（urls）或 ASIN（asins）' };
+  }
+
+  let site = p.site ? String(p.site).trim().toLowerCase() : '';
+  if (!site && uniqUrls.length) {
+    try {
+      const cls = siteLinks.classifySellerLink(uniqUrls[0]);
+      if (cls && cls.site) site = cls.site;
+      else site = siteOfAmazonUrl(uniqUrls[0]);
+    } catch (_) {}
+  }
+  site = normalizeCloudSiteCode(site, 'uk');
+
+  const enrichSites = p.enrichSites !== undefined
+    ? (cloudCollector.normalizeEnrichSites
+      ? cloudCollector.normalizeEnrichSites(p.enrichSites, false)
+      : (Array.isArray(p.enrichSites) ? p.enrichSites.slice() : []))
+    : (Array.isArray(cfg.defaultEnrichSites) ? cfg.defaultEnrichSites.slice() : ['uk', 'de', 'fr', 'it', 'es', 'au']);
+
+  const maxPages = Math.min(200, Math.max(1, Number(p.maxPages != null ? p.maxPages : (p.shopPages != null ? p.shopPages : 1)) || 1));
+  const maxItems = Math.max(0, Number(p.maxItems) || 0);
+  const fetchDetails = p.fetchDetails !== false;
+  const collectBrands = p.collectBrands === true || p.collectBrands === 1 || p.collectBrands === '1';
+  const brandPages = Math.min(50, Math.max(1, Number(p.brandPages) || 1));
+  const withBG = p.withBG === true || p.withBG === 1 || p.withBG === '1' || p.fullFlow === true || p.fullFlow === 1 || p.fullFlow === '1';
+
+  const sub = await cloudCollector.submitJob({
+    urls: uniqUrls,
+    asins: uniqAsins,
+    site,
+    maxPages,
+    maxItems,
+    fetchDetails,
+    collectBrands,
+    brandPages,
+    enrichSites,
+  });
+  if (!sub.ok || !sub.jobId) {
+    return {
+      ok: false,
+      statusCode: sub.statusCode && sub.statusCode >= 400 ? sub.statusCode : 502,
+      error: sub.error || '向云端提交采集任务失败',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const localJobId = 'cj_' + Date.now().toString(36) + '_' + require('crypto').randomBytes(3).toString('hex');
+  const rec = upsertCloudJobRecord({
+    jobId: sub.jobId,
+    localJobId,
+    status: sub.status || 'queued',
+    phase: sub.status || 'queued',
+    cursor: 0,
+    receivedCount: 0,
+    created: 0,
+    updated: 0,
+    site,
+    urls: uniqUrls,
+    asins: uniqAsins,
+    enrichSites,
+    withBG,
+    progress: null,
+    lastError: null,
+    startedAt: sub.createdAt || nowIso,
+    updatedAt: nowIso,
+    finishedAt: null,
+    syncedAt: null,
+  });
+
+  lastLinksResult = null;
+  if (o.progressAlreadyBegun && collectProgress && collectProgress.running) {
+    bumpCollectProgress({
+      executor: 'cloud',
+      jobId: sub.jobId,
+      taskId: sub.jobId,
+      site,
+      links: uniqUrls.length,
+      step: '☁️ 云端任务已提交 (' + sub.jobId + ')',
+    });
+  } else if (!(collectProgress && collectProgress.running)) {
+    beginCollectProgress('cloud-collect', '云端 6 国采集', {
+      executor: 'cloud',
+      jobId: sub.jobId,
+      taskId: sub.jobId,
+      site,
+      links: uniqUrls.length,
+      noBrowser: true,
+      step: '☁️ 云端任务已提交 (' + sub.jobId + ')',
+    });
+  }
+
+  scheduleCloudJobPoll(sub.jobId, {
+    pollIntervalMs: o.pollIntervalMs || 2500,
+    manageProgress: true,
+  });
+
+  return {
+    ok: true,
+    started: true,
+    executor: 'cloud',
+    jobId: sub.jobId,
+    localJobId,
+    taskId: sub.jobId,
+    status: rec.status,
+    site,
+    links: uniqUrls.length,
+    urlsCount: uniqUrls.length,
+    asinsCount: uniqAsins.length,
+    enrichSites,
+    createdAt: rec.startedAt,
+    job: rec,
+  };
 }
 
 
@@ -6659,12 +8145,16 @@ async function hcPrefilterAsins(asins, site, filter) {
     survivors.push(a);
   }
 
+  const useSpritePrefilter = isSpriteModeEnabled();
   for (let i = 0; i < survivors.length; i += 20) {
     const chunk = survivors.slice(i, i + 20);
-    const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, st, { gapMs: 150, retries: 2, timeoutMs: 10000 }).catch(() => ({ data: {} }));
-    const map = (rawRes && rawRes.data) || {};
+    let map = {};
+    if (useSpritePrefilter) {
+      const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, st, { gapMs: 150, retries: 2, timeoutMs: 10000 }).catch(() => ({ data: {} }));
+      map = (rawRes && rawRes.data) || {};
+    }
     const _hasUsefulRec = (r) => !!(r && (r.Brand || r.brand) && (r.price != null || (Array.isArray(r.Offers) && r.Offers[0] && r.Offers[0].Listing != null)) && ((Array.isArray(r.bsr) && r.bsr.length) || (Array.isArray(r.BSR) && r.BSR.length)));
-    const missing = chunk.filter((a) => !_hasUsefulRec(map[a]));
+    const missing = useSpritePrefilter ? chunk.filter((a) => !_hasUsefulRec(map[a])) : chunk;
     const dpMap = missing.length ? await hcFetchDetailsReliable(missing, st) : {};
     for (const a of chunk) {
       const rec = _hasUsefulRec(map[a]) ? map[a] : null;
@@ -8040,6 +9530,18 @@ async function bgAccounts(force) {
   return out;
 }
 async function bgRawRestriction(aid, asin) {
+  if (isSpApiAid(String(aid == null ? '' : aid))) {
+    const r = await spApi.bgCheck(String(aid), asin);
+    if (!r.ok && r.accountDisabled) throw new Error(String(r.error || r.message || 'SP-API 账号未授权'));
+    if (!r.ok) throw new Error(String(r.error || r.message || 'SP-API 检测失败'));
+    return {
+      result: [{ asin: String(asin).toUpperCase(), result: r.status }],
+      provider: 'spapi',
+      reasons: r.reasons || [],
+      approvalLinks: r.approvalLinks || [],
+      raw: r.raw || null,
+    };
+  }
   const r = await zyStandalone.callAuto(zyStandalone.AMZ, '/CmdHandler?cmd=amazon_hub_restriction.get', { aid: Number(aid), asin: String(asin).toUpperCase() });
   const j = r.json || {};
   if (j.code && j.code !== 200 && /禁用|未授权/i.test(String(j.message || ''))) throw new Error(String(j.message));
@@ -8071,6 +9573,10 @@ function bgParseStatus(resp, asin) {
   return 'ERROR';
 }
 async function bgCheckOne(aid, asin) {
+  if (isSpApiAid(String(aid == null ? '' : aid))) {
+    const r = await bgCheckUnified(aid, asin);
+    return r.ok ? r.status : 'ERROR';
+  }
   return bgParseStatus(await bgRawRestriction(aid, asin), asin);
 }
 
@@ -9002,81 +10508,89 @@ function parseDimMap(html) {
   if (end < 0) return null;
   try { return JSON.parse(html.slice(st, end + 1).replace(/&quot;/g, '"')); } catch (e) { return null; }
 }
-async function fetchVariantsHttp(asin, site) {
-  const key = String(site).toLowerCase() + ':' + String(asin).toUpperCase();
-  const hit = VAR_CACHE.get(key);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.val;
-  const host = 'www.amazon.' + siteToHostSuffix(site);
-  let ck = await getAmazonCookieHeader(site, false);
-  let cookieHeader = ck.header;
-  const lang = { de: 'de-DE,de;q=0.9,en;q=0.8', uk: 'en-GB,en;q=0.9', fr: 'fr-FR,fr;q=0.9', it: 'it-IT,it;q=0.9', es: 'es-ES,es;q=0.9', au: 'en-AU,en;q=0.9', us: 'en-US,en;q=0.9' }[String(site).toLowerCase()] || 'en-US,en;q=0.9';
-  const url = 'https://' + host + '/dp/' + String(asin).toUpperCase();
-  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0';
-  const doFetch = async (ckh) => {
-    const resp = await fetch(url, { headers: { 'user-agent': UA, cookie: ckh, 'accept-language': lang, accept: 'text/html,application/xhtml+xml' } });
-    const html = await resp.text();
-    return { resp, html, map: parseDimMap(html) };
-  };
-  let got = await doFetch(cookieHeader);
-  /* cookie 失效 / 被风控 / 页面不含变体 → 刷新一次 cookie 再试 */
-  if (!got.map && (got.resp.status !== 200 || /captcha|Robot Check|Enter the characters/i.test(got.html))) {
-    ck = await getAmazonCookieHeader(site, true);
-    cookieHeader = ck.header;
-    got = await doFetch(cookieHeader);
-  }
-  const r = got.resp;
-  const html = got.html;
-  const map = got.map;
+async function fetchVariantsHttp(asin, site, opts) {
   const stLow = String(site || 'de').toLowerCase();
   const asinU = String(asin || '').toUpperCase();
+  const key = stLow + ':' + asinU;
+  if (!(opts && opts.fresh)) {
+    const hit = VAR_CACHE.get(key);
+    if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.val;
+  }
+  /* ★ 统一复用 hcFetch 通道（CDP 页内 fetch + 60s 熔断 + Node Keep-Alive 池 + 站点风控限流），不再裸 fetch 也不再回落智赢接口 */
+  const r = await hcFetch(stLow, '/dp/' + asinU);
+  const status = Number((r && r.status) || 0);
+  const html = String((r && r.html) || '');
+  const pg = html ? amazonListParser.detectPagination(html) : { isChallenge: false };
+  if (status !== 200 || !html || pg.isChallenge) {
+    return {
+      ok: false,
+      asin: asinU,
+      site: stLow,
+      count: 0,
+      items: [],
+      error: pg.isChallenge ? '页面触发风控验证，未拿到变体数据' : ('HTTP ' + status + ' 未拿到变体页面数据'),
+      http: status,
+      size: html.length,
+      via: (r && r.via) || null,
+    };
+  }
+  const map = parseDimMap(html);
   let dp = null;
-  try { if (r.status === 200 && html) dp = amazonDetailParser.parseDetailHtml(html, asinU, stLow); } catch (e) {}
+  try { dp = amazonDetailParser.parseDetailHtml(html, asinU, stLow); } catch (e) {}
   if (!map) {
-    let rec0 = {};
-    if (!dp || dp.price == null) {
-      try { const m0 = await zyStandalone.moreAboutAsin([asinU], stLow); rec0 = (m0 && m0[asinU]) || {}; } catch (e) {}
+    const p0 = (dp && !dp.currencyMismatch && dp.price != null) ? dp.price : null;
+    const c0 = (dp && dp.currency) || siteCurrency(stLow);
+    const t0 = (dp && (dp.brand || dp.title)) || null;
+    if (p0 == null && (!dp || (!dp.title && !dp.brand && !dp.currencyMismatch))) {
+      return { ok: false, asin: asinU, site: stLow, count: 0, items: [], error: '页面里没有变体或价格数据（可能被风控）', http: status, size: html.length, via: (r && r.via) || null };
     }
-    const p0 = (rec0.price != null ? rec0.price : (dp && dp.price != null ? dp.price : null));
-    const c0 = rec0.currency || (dp && dp.currency) || siteCurrency(stLow);
-    const t0 = rec0.brand || (dp && (dp.brand || dp.title)) || null;
-    if (p0 == null && !dp) {
-      return { ok: false, error: '页面里没有变体或价格数据（可能被风控）', http: r.status, size: html.length, cookieCached: true };
+    const item0 = { asin: asinU, attrs: [], price: p0, currency: c0, title: t0 };
+    if (dp && dp.currencyMismatch) {
+      item0.currencyMismatch = true;
+      item0.rawCurrency = dp.rawCurrency || null;
+      item0.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
     }
-    const valSingle = { ok: true, asin: asinU, site: stLow, count: 1, items: [{ asin: asinU, attrs: [], price: p0, currency: c0, title: t0 }], http: r.status, cookieCount: ck.count, cookieAgeMin: Math.round((Date.now() - ck.at) / 60000), source: dp ? 'amazon-detail-html' : 'zy-standalone' };
+    const valSingle = { ok: true, asin: asinU, site: stLow, count: 1, items: [item0], http: status, via: (r && r.via) || null, source: 'amazon-detail-html' };
     VAR_CACHE.set(key, { at: Date.now(), val: valSingle });
     return valSingle;
   }
   const asins = Object.keys(map).map((a) => String(a).toUpperCase());
-  let recs = {};
-  try { recs = await zyStandalone.moreAboutAsin(asins, stLow); } catch (e) { recs = {}; }
   const items = asins.map((a) => {
-    const rec = recs[a] || {};
-    let pr = rec.price == null ? null : rec.price;
-    let cur = rec.currency || null;
-    let ttl = rec.brand || null;
+    const item = { asin: a, attrs: map[a] || [], price: null, currency: siteCurrency(stLow), title: null };
     if (a === asinU && dp) {
-      if (pr == null && dp.price != null) pr = dp.price;
-      if (!cur && dp.currency) cur = dp.currency;
-      if (!ttl && (dp.brand || dp.title)) ttl = dp.brand || dp.title;
+      if (!dp.currencyMismatch && dp.price != null) item.price = dp.price;
+      if (dp.currency) item.currency = dp.currency;
+      if (dp.brand || dp.title) item.title = dp.brand || dp.title;
+      if (dp.currencyMismatch) {
+        item.currencyMismatch = true;
+        item.rawCurrency = dp.rawCurrency || null;
+        item.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+      }
     }
-    return { asin: a, attrs: map[a] || [], price: pr, currency: cur || siteCurrency(stLow), title: ttl };
+    return item;
   });
-  const missingPrice = items.filter((it) => it.price == null && it.asin !== asinU).slice(0, 6);
+  const missingPrice = items.filter((it) => it.price == null && !it.currencyMismatch && it.asin !== asinU).slice(0, 8);
   if (missingPrice.length) {
     let curIdx = 0;
-    await Promise.all(Array.from({ length: Math.min(3, missingPrice.length) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(4, missingPrice.length) }, async () => {
       while (curIdx < missingPrice.length) {
         const it = missingPrice[curIdx++];
         const dpx = await fetchAndParseDetailHttp(it.asin, stLow).catch(() => null);
-        if (dpx && dpx.price != null) {
-          it.price = dpx.price;
+        if (dpx) {
+          if (dpx.currencyMismatch) {
+            it.currencyMismatch = true;
+            it.rawCurrency = dpx.rawCurrency || null;
+            it.rawPrice = dpx.rawPrice != null ? dpx.rawPrice : null;
+          } else if (dpx.price != null) {
+            it.price = dpx.price;
+          }
           if (dpx.currency) it.currency = dpx.currency;
           if (!it.title && (dpx.brand || dpx.title)) it.title = dpx.brand || dpx.title;
         }
       }
     }));
   }
-  const val = { ok: true, asin: asinU, site: stLow, count: items.length, items, http: r.status, cookieCount: ck.count, cookieAgeMin: Math.round((Date.now() - ck.at) / 60000) };
+  const val = { ok: true, asin: asinU, site: stLow, count: items.length, items, http: status, via: (r && r.via) || null, source: 'amazon-detail-html' };
   VAR_CACHE.set(key, { at: Date.now(), val });
   return val;
 }
@@ -15179,6 +16693,17 @@ const opHandler = (req, res) => {
      ② body 改 Buffer 累积后一次拼接, 避免多字节 UTF-8 在 chunk 边界被拆断;
      ③ 上限对 NaN 兜底(环境变量写错不会把上限变成 0), 超限 413 + 断开。 */
   const reqOrigin = String((req.headers && req.headers.origin) || '');
+  const isSpApiRoute = p === '/api/spapi' || p.startsWith('/api/spapi/');
+  const isCloudRoute = p === '/api/cloud' || p.startsWith('/api/cloud/');
+  const SPAPI_ORIGIN_RE = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|(?:dsh-app|app):\/\/[a-z0-9.-]+)$/i;
+  if ((isSpApiRoute || isCloudRoute) && reqOrigin && !SPAPI_ORIGIN_RE.test(reqOrigin)) {
+    try {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Connection': 'close' });
+      res.end(JSON.stringify({ ok: false, error: (isCloudRoute ? '云端采集路由拒绝该来源: ' : 'SP-API 路由拒绝该来源: ') + String(reqOrigin).slice(0, 120) }));
+    } catch (e) {}
+    try { req.resume(); } catch (e) {}
+    return;
+  }
   const ORIGIN_RE = new RegExp(
     '^(?:' +
       'https?://(?:127\\.0\\.0\\.1|localhost|\\[::1\\])(?::\\d+)?' +
@@ -15267,7 +16792,7 @@ const opHandler = (req, res) => {
 
     /* ★ 2026-12-07: 共享端口/口令已移除, 这里改成「系统级操作只允许本机」。
      *   仍放在 send 定义之后, 否则 Cannot access 'send' before initialization */
-    if (!isLocalAddr(req) && (/^\/api\/(browser\/|collect\/)/.test(p) || /^\/api\/claims\/(settings|rebuild)/.test(p))) {
+    if (!isLocalAddr(req) && (/^\/api\/(browser\/|collect\/|spapi\/|cloud(?:\/|$))/.test(p) || /^\/api\/claims\/(settings|rebuild)/.test(p))) {
       return send(403, { error: '该操作仅允许在 ERP 所在的那台机器上执行' });
     }
 
@@ -15367,7 +16892,7 @@ const opHandler = (req, res) => {
         const ra = String((req.socket && req.socket.remoteAddress) || '');
         if (!/^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(ra)) return send(403, { ok: false, error: '仅允许本机关闭' });
         send(200, { ok: true, pid: process.pid, shuttingDown: true });
-        setTimeout(() => { try { server.close(() => process.exit(0)); } catch (e) {} setTimeout(() => process.exit(0), 400).unref(); }, 60).unref();
+        setTimeout(() => { try { destroyHttpAgents(); if (spApi && typeof spApi.destroyAgent === 'function') spApi.destroyAgent(); if (cloudCollector && typeof cloudCollector.destroyAgent === 'function') cloudCollector.destroyAgent(); stopAllCloudPollers(); } catch (_) {} try { server.close(() => process.exit(0)); } catch (e) {} setTimeout(() => process.exit(0), 400).unref(); }, 60).unref();
         return;
       }
 
@@ -15831,9 +17356,12 @@ const opHandler = (req, res) => {
         }
         // 无采集在运行 → 清空上次停止标志, 正常开始新采集
         resetCollectStop();
+        const __isCloudCollectReq = (p === '/api/collect/shop-links' || p === '/api/collect/links')
+          && (String(j.executor || '').trim().toLowerCase() === 'cloud' || j.useCloud === true || j.useCloud === 1 || j.useCloud === '1');
         /* ★ 2026-10-21 用户反复踩「没开采集浏览器 → CDP 连不上 → 链接 N 条 / 卖家 0 个 / 任务暂停」:
-         *   开始采集前先确保 CDP 在, 不在就自动拉起采集浏览器, 不再需要用户先手动打开。 */
-        {
+         *   开始采集前先确保 CDP 在, 不在就自动拉起采集浏览器, 不再需要用户先手动打开。
+         *   云端执行时免占本机浏览器，跳过 ensureCollectBrowser。 */
+        if (!__isCloudCollectReq) {
           const ensured = await ensureCollectBrowser(p);
           if (!ensured.ok) {
             return send(503, {
@@ -15860,10 +17388,15 @@ const opHandler = (req, res) => {
           '/api/collect/shop-links': ['shoplinks', '多链接采集'],
           '/api/collect/links': ['shoplinks', '多链接采集'] };
         const [mode, label] = MAP[p] || ['collect', '采集'];
-        beginCollectProgress(mode, label);
+        beginCollectProgress(mode, label, __isCloudCollectReq ? { noBrowser: true, executor: 'cloud' } : {});
       }
       if (p === '/api/collect/stop' && req.method === 'POST') {
         collectStop = true;
+        if (activeCloudPollers.size > 0) {
+          for (const jid of [...activeCloudPollers.keys()]) {
+            try { cloudCollector.stopJob(jid).catch(() => {}); } catch (_) {}
+          }
+        }
         return send(200, { ok: true, stopped: true, msg: '已请求停止采集, 当前步骤完成后将停止' });
       }
       if (p === '/api/collect/status' && req.method === 'GET') {
@@ -15923,7 +17456,7 @@ const opHandler = (req, res) => {
         try {
           const asin = String(j.asin || '').trim().toUpperCase();
           if (!/^[A-Z0-9]{10}$/.test(asin)) return send(400, { ok: false, error: '需要合法 asin' });
-          const out = await fetchVariantsHttp(asin, String(j.site || 'de').toLowerCase());
+          const out = await fetchVariantsHttp(asin, String(j.site || 'de').toLowerCase(), { fresh: !!j.fresh });
           return send(200, out);
         } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 240) }); }
       }
@@ -17058,18 +18591,20 @@ const opHandler = (req, res) => {
               total: pairs.length, updated: 0, created: 0, failed: 0,
               spriteHit: 0, detailHit: 0, bgChecked: 0, bgSellable: 0,
               bgSkippedNoAccount: false, spriteExpired: false, spriteError: null,
+              via: null,
+              perf: { mode: null, concurrency: 0, total: pairs.length, spriteHit: 0, detailFallback: 0, detailHit: 0, detailErrors: 0, detailSources: {}, msDetail: 0, msTotal: 0 },
               fieldMissing: {} };
             for (const [st, arr] of bySiteMap.entries()) {
               if (collectStopRequested()) break;
               const r = await hcStreamCollectAndPersist(arr, st, {
                 source: 'backfill-all',
                 filter: {},
-                withBG: true,
+                withBG: j.withBG !== false,
                 bgExcludeUnsellable: false,
                 keepSellableOnly: false,
                 fetchDetail: true,
                 forceDetailIfMissingCore: true,
-                concurrency: Math.min(5, Math.max(1, arr.length)),
+                concurrency: Math.min(8, Math.max(1, Number(j.concurrency) || Math.min(6, arr.length))),
                 onProgress: (done, tot, stNow, curAsin) => {
                   bumpCollectProgress({
                     step: '全量补采[' + st.toUpperCase() + '] ' + (totalDone + done) + '/' + pairs.length + ' · ' + curAsin,
@@ -17084,10 +18619,24 @@ const opHandler = (req, res) => {
               agg.detailHit += (r.perf && r.perf.detailHit) || 0;
               agg.bgChecked += (r.bgChecked || 0);
               agg.bgSellable += (r.bgSellable || 0);
+              if (r.perf) {
+                agg.perf.mode = r.perf.mode || agg.perf.mode;
+                agg.perf.concurrency = Math.max(agg.perf.concurrency, Number(r.perf.concurrency) || 0);
+                agg.perf.spriteHit += Number(r.perf.spriteHit) || 0;
+                agg.perf.detailFallback += Number(r.perf.detailFallback) || 0;
+                agg.perf.detailHit += Number(r.perf.detailHit) || 0;
+                agg.perf.detailErrors += Number(r.perf.detailErrors) || 0;
+                agg.perf.msDetail += Number(r.perf.msDetail) || 0;
+                for (const [dk, dv] of Object.entries(r.perf.detailSources || {})) {
+                  agg.perf.detailSources[dk] = (agg.perf.detailSources[dk] || 0) + (Number(dv) || 0);
+                }
+              }
               if (r.bgSkippedNoAccount) agg.bgSkippedNoAccount = true;
               if (r.spriteExpired) { agg.spriteExpired = true; agg.spriteError = r.spriteError || agg.spriteError; }
               for (const [k, v] of Object.entries(r.fieldMissing || {})) agg.fieldMissing[k] = (agg.fieldMissing[k] || 0) + (Number(v) || 0);
             }
+            agg.perf.msTotal = Date.now() - t0;
+            agg.via = (hcLastFetch && hcLastFetch.via) || null;
             const elapsedSec = Math.round((Date.now() - t0) / 1000);
             endCollectProgress();
             const finalRes = Object.assign({ ok: true, elapsedSec }, agg);
@@ -17271,14 +18820,15 @@ const opHandler = (req, res) => {
         try {
           const asin = String(url.searchParams.get('asin') || '').trim().toUpperCase();
           if (!/^[A-Z0-9]{10}$/.test(asin)) return send(200, { ok: false, error: 'ASIN 不合法' });
-          const sites = String(url.searchParams.get('sites') || '')
+          const sites = [...new Set(String(url.searchParams.get('sites') || '')
             .split(',').map((x) => x.trim().toLowerCase())
-            .filter((x) => /^[a-z]{2}$/.test(x)).slice(0, 12);
+            .filter((x) => /^[a-z]{2}$/.test(x)))].slice(0, 12);
           if (!sites.length) return send(200, { ok: false, error: '缺少 sites' });
-          /* ★ 2026-12-12 面板基础数据全部改为「HTTP 实时解析 Amazon 页面」（与官方页面一致），
-           *   多站点并发抓取（默认 5 并发，环境变量 ZYING_HTTP_CONC 可调）+ 60 秒短缓存。
-           *   串行时 6 站点约 12~18s；并发 + 缓存后首次约 2~4s，60s 内重复打开几乎瞬时。 */
-          if (String(url.searchParams.get('src') || 'http') !== 'sprite') {
+          /* ★ 2026-12-13 面板基础数据统一默认走「HTTP 实时解析 Amazon /dp/ HTML」并发池：
+           *   仅当显式 ?src=sprite 且 isSpriteModeEnabled() 同时成立时才走卖家精灵分支；
+           *   保留 hcache 短缓存 + stale-while-revalidate（兼容面板传 fresh=1），显式 nocache=1 / 超 TTL / 失败超 45s 强制实时重抓；绝不回落本地商品库。 */
+          const wantSpriteSites = url.searchParams.get('src') === 'sprite' && isSpriteModeEnabled();
+          if (!wantSpriteSites) {
             /* ★ 2026-12-12 HTTP 抓取依赖采集浏览器里的 Amazon 登录 Cookie：
              *   浏览器没开 → 抓回来是验证页 → 面板全是空/旧值。这里先确保采集浏览器在线。 */
             try {
@@ -17286,11 +18836,13 @@ const opHandler = (req, res) => {
               try { __cdpOk = await browserSvc.probe(CDP_PORT_USER); } catch (e) { __cdpOk = false; }
               if (!__cdpOk) await ensureCollectBrowser('asin-sites-http');
             } catch (e) {}
-            const CONC_H = Math.max(1, Math.min(8, Number(process.env.ZYING_HTTP_CONC) || 6));
+            const CONC_H = Math.max(1, Math.min(8, Math.floor(Number(process.env.ZYING_HTTP_CONC) || 6)));
             const HTTP_TTL_MS = Math.max(30000, Number(process.env.ZYING_HTTP_TTL_MS) || 10 * 60 * 1000); // 10 分钟陈旧缓存 + 后台刷新
+            const noCache = url.searchParams.get('nocache') === '1';
+            const withBg = url.searchParams.get('withBg') === '1';
             const mkRow = (dp, ts) => {
               const row = {
-                price: dp.price != null ? dp.price : null,
+                price: (!dp.currencyMismatch && dp.price != null) ? dp.price : null,
                 currency: dp.currency || null,
                 rankParent: dp.rankParent != null ? dp.rankParent : null,
                 rankChild: dp.rankChild != null ? dp.rankChild : null,
@@ -17305,12 +18857,73 @@ const opHandler = (req, res) => {
                 source: 'http',
                 ms: ts ? (Date.now() - ts) : null,
               };
+              if (dp.currencyMismatch) {
+                row.currencyMismatch = true;
+                row.rawCurrency = dp.rawCurrency || null;
+                row.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+              }
               if (row.rankParent == null) row.noRank = !row.unavailable;
               return row;
             };
             const t0h = Date.now();
             global.__zypHttpSites = global.__zypHttpSites || new Map();
+            global.__zypHttpSitesInflight = global.__zypHttpSitesInflight || new Map();
             const hcache = global.__zypHttpSites;
+            const inflight = global.__zypHttpSitesInflight;
+            const raceWithBudget = (p, ms) => new Promise((resolve) => {
+              let settled = false;
+              const tid = setTimeout(() => { if (!settled) { settled = true; resolve(null); } }, ms);
+              if (tid.unref) tid.unref();
+              Promise.resolve(p).then(
+                (v) => { if (!settled) { settled = true; clearTimeout(tid); resolve(v); } },
+                () => { if (!settled) { settled = true; clearTimeout(tid); resolve(null); } }
+              );
+            });
+            const fetchSiteSingleFlight = (st, key, sfOpts) => {
+              const existing = inflight.get(key);
+              if (existing && existing.promise) return existing.promise;
+              const retryOnFail = !sfOpts || sfOpts.retry !== false;
+              const firstTimeoutMs = (sfOpts && sfOpts.firstTimeoutMs) || 20000;
+              const retryTimeoutMs = (sfOpts && sfOpts.retryTimeoutMs) || 12000;
+              const entry = { at: Date.now(), promise: null };
+              entry.promise = (async () => {
+                const ts = Date.now();
+                let dp = null;
+                try {
+                  dp = await raceWithBudget(fetchAndParseDetailHttp(asin, st, { fresh: true }), firstTimeoutMs);
+                } catch (e) { dp = null; }
+                /* ★ 失败重试一次（亚马逊偶发验证页/超时，重试通常能过；单次 20s + 重试 12s 保证冷连接能跑完且有硬上限） */
+                if (!dp && retryOnFail) {
+                  await new Promise((r) => setTimeout(r, 700));
+                  try {
+                    dp = await raceWithBudget(fetchAndParseDetailHttp(asin, st, { fresh: true }), retryTimeoutMs);
+                  } catch (e) { dp = null; }
+                }
+                let row;
+                if (dp) {
+                  row = mkRow(dp, retryOnFail ? ts : null);
+                  hcache.set(key, { at: Date.now(), v: row, fail: false });
+                  if (hcache.size > 3000) {
+                    let dropN = hcache.size - 2200;
+                    for (const dk of hcache.keys()) { if (dropN-- <= 0) break; hcache.delete(dk); }
+                  }
+                } else {
+                  row = { error: 'HTTP 解析失败（验证页/无 Cookie）', source: 'http', ms: Date.now() - ts };
+                  if (retryOnFail) {
+                    hcache.set(key, { at: Date.now(), v: row, fail: true });
+                    if (hcache.size > 3000) {
+                      let dropN = hcache.size - 2200;
+                      for (const dk of hcache.keys()) { if (dropN-- <= 0) break; hcache.delete(dk); }
+                    }
+                  }
+                }
+                return row;
+              })().finally(() => {
+                if (inflight.get(key) === entry) inflight.delete(key);
+              });
+              inflight.set(key, entry);
+              return entry.promise;
+            };
             const itemsH = {};
             const queue = sites.slice();
             const nowH = Date.now();
@@ -17318,7 +18931,7 @@ const opHandler = (req, res) => {
               while (queue.length) {
                 const st = queue.shift();
                 const key = asin + '|' + st;
-                const hit = hcache.get(key);
+                const hit = noCache ? null : hcache.get(key);
                 if (hit) {
                   const age = nowH - hit.at;
                   /* ★ 失败结果只缓存 45 秒，避免一次验证页/超时把该站点「锁死」10 分钟 */
@@ -17326,46 +18939,77 @@ const opHandler = (req, res) => {
                   if (age < ttl) {
                     itemsH[st] = Object.assign({}, hit.v, { cached: true, ageMs: age });
                     if (!hit.fail && age > 60000) {
-                      (async () => {
-                        try {
-                          const dp2 = await Promise.race([
-                            fetchAndParseDetailHttp(asin, st, { fresh: true }),
-                            new Promise((r) => setTimeout(() => r(null), 10000)),
-                          ]);
-                          if (dp2) hcache.set(key, { at: Date.now(), v: mkRow(dp2, null) });
-                        } catch (e) {}
-                      })();
+                      fetchSiteSingleFlight(st, key, { retry: false, firstTimeoutMs: 20000 }).catch(() => {});
                     }
                     continue;
                   }
                 }
-                const ts = Date.now();
-                let dp = null;
                 try {
-                  dp = await Promise.race([
-                    fetchAndParseDetailHttp(asin, st, { fresh: true }),
-                    new Promise((r) => setTimeout(() => r(null), 8000)),
-                  ]);
-                } catch (e) { dp = null; }
-                /* ★ 失败重试一次（亚马逊偶发验证页/超时，重试通常能过） */
-                if (!dp) {
-                  await new Promise((r) => setTimeout(r, 700));
-                  try {
-                    dp = await Promise.race([
-                      fetchAndParseDetailHttp(asin, st, { fresh: true }),
-                      new Promise((r) => setTimeout(() => r(null), 9000)),
-                    ]);
-                  } catch (e) { dp = null; }
+                  itemsH[st] = await fetchSiteSingleFlight(st, key, { retry: true, firstTimeoutMs: 20000, retryTimeoutMs: 12000 });
+                } catch (eSite) {
+                  itemsH[st] = { error: 'HTTP 解析失败（验证页/无 Cookie）', source: 'http', ms: Date.now() - t0h };
                 }
-                let row;
-                if (dp) row = mkRow(dp, ts);
-                else row = { error: 'HTTP 解析失败（验证页/无 Cookie）', source: 'http', ms: Date.now() - ts };
-                hcache.set(key, { at: Date.now(), v: row, fail: !dp });
-                itemsH[st] = row;
               }
             };
-            await Promise.all(Array.from({ length: Math.max(1, Math.min(CONC_H, sites.length)) }, worker));
-            return send(200, { ok: true, asin, source: 'http', concurrency: CONC_H, ms: Date.now() - t0h, items: itemsH });
+            const bgPromiseH = withBg ? raceWithBudget((async () => {
+              try {
+                const accs = await ensureZyBgAccounts(false).catch(() => []);
+                const seenAb = new Set();
+                const uniqShops = [];
+                for (const a0 of (accs || [])) {
+                  if (!a0 || !a0.usable) continue;
+                  const ab = String(a0.abbr || '').toUpperCase();
+                  if (!ab || seenAb.has(ab)) continue;
+                  seenAb.add(ab);
+                  uniqShops.push({ id: a0.id, abbr: ab, name: a0.name || null });
+                }
+                const bgCache = global.__zyBgCache || (global.__zyBgCache = new Map());
+                const shopByAid = new Map(uniqShops.map((s0) => [String(s0.id), s0]));
+                const resMap = {};
+                const usableAids = [];
+                const bgNow = Date.now();
+                for (const s0 of uniqShops) {
+                  if (!noCache) {
+                    const h = bgCache.get(asin + '|' + s0.abbr);
+                    if (h && (bgNow - h.at) < 30 * 60 * 1000 && h.v && h.v.status && h.v.status !== 'ERROR') {
+                      resMap[s0.abbr] = h.v;
+                      continue;
+                    }
+                  }
+                  usableAids.push(s0.id);
+                }
+                if (usableAids.length) {
+                  const probeRes = await bgProbeMultiUnified(asin, usableAids).catch(() => []);
+                  const at = now();
+                  for (const r of (Array.isArray(probeRes) ? probeRes : [])) {
+                    if (!r || !r.status || r.status === 'ERROR') continue;
+                    const s0 = shopByAid.get(String(r.aid)) || {};
+                    const ab = String(r.abbr || s0.abbr || '').toUpperCase();
+                    if (!ab) continue;
+                    const val = { status: r.status, abbr: ab, name: r.name || s0.name || null, aid: r.aid || s0.id || null, at };
+                    resMap[ab] = val;
+                    bgCache.set(asin + '|' + ab, { at: Date.now(), v: val });
+                  }
+                }
+                return resMap;
+              } catch (eBg) { return {}; }
+            })(), 8000).then((v) => v || {}) : Promise.resolve({});
+            const [, bgSitesH] = await Promise.all([
+              Promise.all(Array.from({ length: Math.max(1, Math.min(CONC_H, sites.length)) }, worker)),
+              bgPromiseH,
+            ]);
+            const bgLocalH = {};
+            try {
+              const __recsH = (typeof products !== 'undefined' ? products : []).filter((x) => String(x.asin || '').toUpperCase() === asin);
+              for (const __r of __recsH) {
+                const __stK = String(__r.site || '').toLowerCase();
+                if (__r.bgByAccount && typeof __r.bgByAccount === 'object') bgLocalH[__stK] = __r.bgByAccount;
+                if (__r.bgStatus && !(bgLocalH[__stK] || {})[String(__r.bgAbbr || '').toUpperCase()]) {
+                  bgLocalH[__stK] = Object.assign({}, bgLocalH[__stK] || {}, __r.bgAbbr ? { [String(__r.bgAbbr).toUpperCase()]: { status: __r.bgStatus, at: __r.bgCheckedAt || null } } : {});
+                }
+              }
+            } catch (eBgL) {}
+            return send(200, { ok: true, asin, source: 'http', concurrency: CONC_H, via: (hcLastFetch && hcLastFetch.via) || null, ms: Date.now() - t0h, items: itemsH, bgSites: bgSitesH || {}, bg: bgLocalH });
           }
           const nowMs = Date.now();
           const TTL = 30 * 60 * 1000;
@@ -17543,7 +19187,7 @@ const opHandler = (req, res) => {
                 __bg[String(__r.site || '').toLowerCase()] = Object.assign({}, __bg[String(__r.site || '').toLowerCase()] || {}, __r.bgAbbr ? { [String(__r.bgAbbr).toUpperCase()]: { status: __r.bgStatus, at: __r.bgCheckedAt || null } } : {});
               }
             }
-            const __accs = await zyStandalone.accounts().catch(() => []);
+            const __accs = await ensureZyBgAccounts(false).catch(() => []);
             __shops = (__accs || []).filter((a) => a.usable).map((a) => ({ id: a.id, abbr: String(a.abbr || '').toUpperCase(), name: a.name || null }));
           } catch (e) {}
           /* ★ 2026-11-29 手动「补全数据」带 withBg=1 时，同步补查该 ASIN 缺失/失败的 5 国 BG */
@@ -17562,7 +19206,7 @@ const opHandler = (req, res) => {
                 }
               }
               try {
-                const r = await withBgSlot(16, () => zyStandalone.bgCheck(s0.id, asin));
+                const r = await withBgSlot(16, () => bgCheckUnified(s0.id, asin));
                 if (r && r.ok && r.status && r.status !== 'ERROR') {
                   const val = { status: r.status, abbr: ab, name: s0.name || null, aid: s0.id, at: now() };
                   __bgSites[ab] = val;
@@ -17625,8 +19269,8 @@ const opHandler = (req, res) => {
           }
           let use = limit ? asins.slice(0, limit) : asins;
           if (!use.length) return send(200, { ok: true, total: 0, note: '当前过滤条件下没有商品' });
-          const accs = (await zyStandalone.accounts().catch(() => [])).filter((a) => a.usable);
-          const scanAccs = wantAbbrs.length ? accs.filter((a) => wantAbbrs.includes(String(a.abbr || '').toUpperCase())) : accs;
+          const accs = (await ensureZyBgAccounts(false).catch(() => [])).filter((a) => a && a.usable);
+          const scanAccs = wantAbbrs.length ? accs.filter((a) => wantAbbrs.includes(String(a.abbr || '').toUpperCase().split('#')[0]) || wantAbbrs.includes(String(a.abbr || '').toUpperCase())) : accs;
           if (j.dryRun === true) {
             return send(200, { ok: true, dryRun: true, total: use.length,
               asins: use.slice(0, 20), sites: sites,
@@ -17648,7 +19292,7 @@ const opHandler = (req, res) => {
                 /* BG（所选店铺） */
                 if (aids.length) {
                   try {
-                    const results = await zyStandalone.bgProbeMulti(asin, aids).catch(() => []);
+                    const results = await bgProbeMultiUnified(asin, aids).catch(() => []);
                     const at = now();
                     let best = null; const items = {};
                     for (const r of (results || [])) {
@@ -17684,67 +19328,129 @@ const opHandler = (req, res) => {
                     }
                   } catch (e) { job.failed++; }
                 }
-                /* 多站点数据（智赢数据源优先，缺失或缺价格时自动用 HTTP 详情页解析兜底） */
-                for (const st of __rawSites) {
-                  try {
-                    const raw = await zyStandalone.moreAboutAsinRaw([asin], st, { gapMs: 120, retries: 1, timeoutMs: 20000 }).catch(() => null);
-                    const rec = (raw && raw.data && raw.data[asin]) || null;
-                    job.siteReq++;
-                    let stat = null;
-                    if (rec) {
-                      const __offers = Array.isArray(rec.Offers) ? rec.Offers.filter((o) => o && (o.SellerId || o.SellerName)) : [];
-                      const __bb = __offers.find((o) => o.IsBuyBoxWinner === true) || __offers[0] || null;
-                      const __bs = (Array.isArray(rec.BSR) ? rec.BSR : []).filter((b) => b && b.Rank != null && Number(b.Rank) > 0);
-                      const __ranks = __bs.map((b) => Number(b.Rank)).sort((a, b) => b - a);
-                      const __cc = rec.SellerCountry ? String(rec.SellerCountry).trim().toUpperCase() : '';
-                      let __china = null;
-                      try { __china = __cc ? linksCollector.isChinaRegionCode(__cc) : null; } catch (e) {}
-                      stat = {
-                        asin: asin, site: st,
-                        rankParent: __ranks[0] == null ? null : __ranks[0], rankChild: __ranks.length > 1 ? __ranks[1] : null,
-                        fulfill: __bb ? (__bb.IsFba === true ? 'FBA' : 'FBM') : null,
-                        amazonSell: rec.ShipByAmazon === true || __offers.some((o) => String(o.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0),
-                        sellers: __offers.length || null, sellerId: rec.SellerId || (__bb && __bb.SellerId) || null,
-                        chinaSeller: __china, brand: rec.Brand || null,
-                        price: __bb && __bb.Listing != null ? Number(__bb.Listing) : null, currency: __bb && __bb.Currency ? String(__bb.Currency) : null,
-                        at: now() };
-                    }
-                    if (!stat || stat.price == null || (!stat.fulfill && stat.rankParent == null)) {
-                      const dp = await fetchAndParseDetailHttp(asin, st).catch(() => null);
-                      if (dp && (dp.price != null || dp.rankParent != null || dp.fulfill)) {
-                        stat = Object.assign({ asin: asin, site: st, at: now(), src: 'http-fallback' }, stat || {});
-                        if (dp.price != null && stat.price == null) { stat.price = dp.price; stat.currency = stat.currency || dp.currency; }
-                        if (dp.rankParent != null && stat.rankParent == null) stat.rankParent = dp.rankParent;
-                        if (dp.rankChild != null && stat.rankChild == null) stat.rankChild = dp.rankChild;
-                        if (dp.fulfill && !stat.fulfill) stat.fulfill = dp.fulfill;
-                        if (dp.amazonSell && !stat.amazonSell) stat.amazonSell = true;
-                        if (dp.brand && !stat.brand) stat.brand = dp.brand;
-                        if (dp.sellerId && !stat.sellerId) stat.sellerId = dp.sellerId;
+                /* 多站点基础数据：默认走 6 并发 HTTP/HTML 池直接解析；仅显式开启 ZYING_SPRITE_MODE 时走智赢+兜底 */
+                if (__rawSites.length) {
+                  const __useSpriteEf = isSpriteModeEnabled();
+                  const __efConc = Math.max(1, Math.min(6, Number(j.concurrency) || 6, __rawSites.length));
+                  const __efProcessSite = async (st) => {
+                    if (job.stopped) return;
+                    try {
+                      job.siteReq++;
+                      let rec = null;
+                      let stat = null;
+                      if (!__useSpriteEf) {
+                        const dp = await fetchAndParseDetailHttp(asin, st).catch(() => null);
+                        if (dp && (dp.price != null || dp.rankParent != null || dp.fulfill || dp.brand || dp.title || dp.currencyMismatch)) {
+                          stat = {
+                            asin: asin, site: st,
+                            rankParent: dp.rankParent != null ? dp.rankParent : null,
+                            rankChild: dp.rankChild != null ? dp.rankChild : null,
+                            fulfill: dp.fulfill || null,
+                            amazonSell: !!dp.amazonSell,
+                            sellers: null,
+                            sellerId: dp.sellerId || null,
+                            chinaSeller: null,
+                            brand: dp.brand || null,
+                            price: (!dp.currencyMismatch && dp.price != null) ? dp.price : null,
+                            currency: dp.currency || null,
+                            bsr: Array.isArray(dp.bsr) ? dp.bsr.slice(0, 5).map((b) => ({ rank: b.rank, cat: b.category || b.cat || null })) : [],
+                            at: now(),
+                            src: 'http-enrich-filtered',
+                          };
+                          if (dp.currencyMismatch) {
+                            stat.currencyMismatch = true;
+                            stat.rawCurrency = dp.rawCurrency || null;
+                            stat.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+                          }
+                        }
+                      } else {
+                        const raw = await zyStandalone.moreAboutAsinRaw([asin], st, { gapMs: 120, retries: 1, timeoutMs: 20000 }).catch(() => null);
+                        rec = (raw && raw.data && raw.data[asin]) || null;
+                        if (rec) {
+                          const __offers = Array.isArray(rec.Offers) ? rec.Offers.filter((o) => o && (o.SellerId || o.SellerName)) : [];
+                          const __bb = __offers.find((o) => o.IsBuyBoxWinner === true) || __offers[0] || null;
+                          const __bs = (Array.isArray(rec.BSR) ? rec.BSR : []).filter((b) => b && b.Rank != null && Number(b.Rank) > 0);
+                          const __ranks = __bs.map((b) => Number(b.Rank)).sort((a, b) => b - a);
+                          const __cc = rec.SellerCountry ? String(rec.SellerCountry).trim().toUpperCase() : '';
+                          let __china = null;
+                          try { __china = __cc ? linksCollector.isChinaRegionCode(__cc) : null; } catch (e) {}
+                          stat = {
+                            asin: asin, site: st,
+                            rankParent: __ranks[0] == null ? null : __ranks[0], rankChild: __ranks.length > 1 ? __ranks[1] : null,
+                            fulfill: __bb ? (__bb.IsFba === true ? 'FBA' : 'FBM') : null,
+                            amazonSell: rec.ShipByAmazon === true || __offers.some((o) => String(o.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0),
+                            sellers: __offers.length || null, sellerId: rec.SellerId || (__bb && __bb.SellerId) || null,
+                            chinaSeller: __china, brand: rec.Brand || null,
+                            price: __bb && __bb.Listing != null ? Number(__bb.Listing) : null, currency: __bb && __bb.Currency ? String(__bb.Currency) : null,
+                            at: now() };
+                        }
+                        if (!stat || stat.price == null || (!stat.fulfill && stat.rankParent == null)) {
+                          const dp = await fetchAndParseDetailHttp(asin, st).catch(() => null);
+                          if (dp && (dp.price != null || dp.rankParent != null || dp.fulfill || dp.currencyMismatch)) {
+                            stat = Object.assign({ asin: asin, site: st, at: now(), src: 'http-fallback' }, stat || {});
+                            if (dp.currencyMismatch) {
+                              stat.currencyMismatch = true;
+                              stat.rawCurrency = dp.rawCurrency || null;
+                              stat.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+                            } else if (dp.price != null && stat.price == null) {
+                              stat.price = dp.price; stat.currency = stat.currency || dp.currency;
+                            }
+                            if (dp.rankParent != null && stat.rankParent == null) stat.rankParent = dp.rankParent;
+                            if (dp.rankChild != null && stat.rankChild == null) stat.rankChild = dp.rankChild;
+                            if (dp.fulfill && !stat.fulfill) stat.fulfill = dp.fulfill;
+                            if (dp.amazonSell && !stat.amazonSell) stat.amazonSell = true;
+                            if (dp.brand && !stat.brand) stat.brand = dp.brand;
+                            if (dp.sellerId && !stat.sellerId) stat.sellerId = dp.sellerId;
+                          }
+                        }
                       }
+                      if (!stat) return;
+                      job.siteHit++;
+                      /* ① 写回同站点记录（异币种时不写假价、不以 null 覆盖库里旧价） */
+                      const same = byKey.get(asin + '|' + st);
+                      if (same) {
+                        try { if (rec) mergeZyApiRecord(same, rec); applyRankFields(same); } catch (e) {}
+                        if (stat.rankParent != null) { same.rank = stat.rankParent; }
+                        if (stat.rankChild != null) same.rankChild = stat.rankChild;
+                        if (stat.fulfill) same.fulfill = stat.fulfill;
+                        if (stat.sellers != null) { same.sellerCount = stat.sellers; same.followCount = stat.sellers; }
+                        if (stat.chinaSeller != null) same.chinaSeller = stat.chinaSeller;
+                        if (stat.currencyMismatch) {
+                          same.currencyMismatch = true;
+                          same.rawCurrency = stat.rawCurrency || null;
+                          same.rawPrice = stat.rawPrice != null ? stat.rawPrice : null;
+                        } else if (stat.price != null) {
+                          same.price = stat.price; same.currency = stat.currency || same.currency;
+                          delete same.currencyMismatch; delete same.rawCurrency; delete same.rawPrice;
+                        }
+                        if (stat.brand && !same.brand) same.brand = stat.brand;
+                        same.amazonSell = stat.amazonSell === true;
+                      }
+                      /* ② 各站点记录都存一份 siteStats 快照 */
+                      for (const it of products) {
+                        if (String(it.asin || '').toUpperCase() !== asin) continue;
+                        it.siteStats = Object.assign({}, it.siteStats || {}, { [st]: stat });
+                        if (String(it.site || '').toLowerCase() === st) job.rankFilled++;
+                      }
+                    } catch (e) { job.failed++; }
+                  };
+                  if (!__useSpriteEf) {
+                    let __efIdx = 0;
+                    const __efWorker = async () => {
+                      while (__efIdx < __rawSites.length) {
+                        if (job.stopped) return;
+                        const st = __rawSites[__efIdx++];
+                        await __efProcessSite(st);
+                      }
+                    };
+                    await Promise.all(Array.from({ length: __efConc }, __efWorker));
+                  } else {
+                    for (const st of __rawSites) {
+                      if (job.stopped) break;
+                      await __efProcessSite(st);
+                      await new Promise((r) => setTimeout(r, 120));
                     }
-                    if (!stat) continue;
-                    job.siteHit++;
-                    /* ① 写回同站点记录（让列表/详情字段立刻生效） */
-                    const same = byKey.get(asin + '|' + st);
-                    if (same) {
-                      try { if (rec) mergeZyApiRecord(same, rec); applyRankFields(same); } catch (e) {}
-                      if (stat.rankParent != null) { same.rank = stat.rankParent; }
-                      if (stat.rankChild != null) same.rankChild = stat.rankChild;
-                      if (stat.fulfill) same.fulfill = stat.fulfill;
-                      if (stat.sellers != null) { same.sellerCount = stat.sellers; same.followCount = stat.sellers; }
-                      if (stat.chinaSeller != null) same.chinaSeller = stat.chinaSeller;
-                      if (stat.price != null) { same.price = stat.price; same.currency = stat.currency || same.currency; }
-                      if (stat.brand && !same.brand) same.brand = stat.brand;
-                      same.amazonSell = stat.amazonSell === true;
-                    }
-                    /* ② 各站点记录都存一份 siteStats 快照 */
-                    for (const it of products) {
-                      if (String(it.asin || '').toUpperCase() !== asin) continue;
-                      it.siteStats = Object.assign({}, it.siteStats || {}, { [st]: stat });
-                      if (String(it.site || '').toLowerCase() === st) job.rankFilled++;
-                    }
-                  } catch (e) { job.failed++; }
-                  await new Promise((r) => setTimeout(r, 120));
+                  }
                 }
                 job.done++;
                 /* ★ 2026-11-23 记录本次选择的站点范围，供商品卡渲染（某站点没数据也显示行） */
@@ -17796,14 +19502,14 @@ const opHandler = (req, res) => {
           /* ★ 2026-11-21 bgOnly：只测 BG，与浏览器插件 ZY_BG_MULTI 完全同链路 */
           const __bgOnly = j.bgOnly === true;
           const sites = __bgOnly ? [] : (Array.isArray(j.sites) ? j.sites : ['de', 'fr', 'it', 'es', 'uk', 'au']).map((x) => String(x || '').toLowerCase()).filter((x) => /^[a-z]{2}$/.test(x)).slice(0, 10);
-          const accs = (await zyStandalone.accounts().catch(() => [])).filter((a) => a.usable);
+          const accs = (await ensureZyBgAccounts(false).catch(() => [])).filter((a) => a && a.usable);
           const aids = accs.map((a) => a.id);
           const RANK = { OK: 0, APPROVAL_REQUIRED: 1, NOT_ELIGIBLE: 2, ASIN_NOT_FOUND: 3, ERROR: 4 };
           /* ① BG：全部店铺 */
           const bg = {};
           let best = null;
           try {
-            const results = await zyStandalone.bgProbeMulti(asin, aids).catch(() => []);
+            const results = await bgProbeMultiUnified(asin, aids).catch(() => []);
             const at = now();
             for (const r of (results || [])) {
               const ab = String(r.abbr || '').toUpperCase(); if (!ab) continue;
@@ -17824,55 +19530,93 @@ const opHandler = (req, res) => {
               try { sellState.applySellState(it, siteOfAbbrCode); } catch (e) {}
             }
           } catch (e) {}
-          /* ② 各站点 raw（缺失或缺价格时自动用 HTTP 详情页解析兜底） */
+          /* ② 各站点基础数据并发执行：默认直接走 HTTP/HTML 解析，仅显式开启 ZYING_SPRITE_MODE 时先调智赢再兜底 */
           const items = {};
-          for (const st of sites) {
+          const __useSpritePe = isSpriteModeEnabled();
+          await Promise.all(sites.map(async (st) => {
             try {
-              const raw = await zyStandalone.moreAboutAsinRaw([asin], st, { gapMs: 120, retries: 1, timeoutMs: 20000 }).catch(() => null);
-              const rec = (raw && raw.data && raw.data[asin]) || null;
+              let rec = null;
               let v = null;
-              if (rec) {
-                const of = Array.isArray(rec.Offers) ? rec.Offers.filter((o) => o && (o.SellerId || o.SellerName)) : [];
-                const bb = of.find((o) => o.IsBuyBoxWinner === true) || of[0] || null;
-                const bsrArr = (Array.isArray(rec.BSR) ? rec.BSR : []).filter((b) => b && b.Rank != null && Number(b.Rank) > 0);
-                const ranks = bsrArr.map((b) => Number(b.Rank)).sort((a, b) => b - a);
-                const cc = rec.SellerCountry ? String(rec.SellerCountry).trim().toUpperCase() : '';
-                let china = null; try { china = cc ? linksCollector.isChinaRegionCode(cc) : null; } catch (e) {}
-                v = {
-                  rankParent: ranks.length ? ranks[0] : null, rankChild: ranks.length > 1 ? ranks[1] : null,
-                  fulfill: bb ? (bb.IsFba === true ? 'FBA' : 'FBM') : null,
-                  amazonSell: rec.ShipByAmazon === true || of.some((o) => String(o.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0),
-                  sellers: of.length || null, sellerId: rec.SellerId || (bb && bb.SellerId) || null, chinaSeller: china,
-                  brand: rec.Brand || null,
-                  price: bb && bb.Listing != null ? Number(bb.Listing) : null, currency: bb && bb.Currency ? String(bb.Currency) : null,
-                  bsr: bsrArr.slice(0, 5).map((b) => ({ rank: Number(b.Rank), cat: b.Title || null })),
-                  links: {
-                    brand: rec.Brand ? ('https://www.amazon.' + siteToHostSuffix(st) + '/s?k=' + encodeURIComponent(String(rec.Brand))) : null,
-                    seller: (rec.SellerId || (bb && bb.SellerId)) ? ('https://www.amazon.' + siteToHostSuffix(st) + '/sp?seller=' + encodeURIComponent(String(rec.SellerId || bb.SellerId))) : null },
-                  at: now() };
-              }
-              if (!v || v.price == null || (!v.fulfill && v.rankParent == null)) {
-                const dp = await fetchAndParseDetailHttp(asin, st).catch(() => null);
-                if (dp && (dp.price != null || dp.rankParent != null || dp.fulfill)) {
-                  v = Object.assign({
-                    rankParent: null, rankChild: null, fulfill: null, amazonSell: false,
-                    sellers: null, sellerId: null, chinaSeller: null, brand: null,
-                    price: null, currency: null, bsr: [],
+              if (!__useSpritePe) {
+                const dp = await fetchAndParseDetailHttp(asin, st, { fresh: true }).catch(() => null);
+                if (dp && (dp.price != null || dp.rankParent != null || dp.fulfill || dp.brand || dp.title || dp.currencyMismatch)) {
+                  v = {
+                    rankParent: dp.rankParent != null ? dp.rankParent : null,
+                    rankChild: dp.rankChild != null ? dp.rankChild : null,
+                    fulfill: dp.fulfill || null,
+                    amazonSell: !!dp.amazonSell,
+                    sellers: null,
+                    sellerId: dp.sellerId || null,
+                    chinaSeller: null,
+                    brand: dp.brand || null,
+                    price: (!dp.currencyMismatch && dp.price != null) ? dp.price : null,
+                    currency: dp.currency || null,
+                    bsr: Array.isArray(dp.bsr) ? dp.bsr.slice(0, 5).map((b) => ({ rank: b.rank, cat: b.category || b.cat || null })) : [],
                     links: {
                       brand: dp.brand ? ('https://www.amazon.' + siteToHostSuffix(st) + '/s?k=' + encodeURIComponent(String(dp.brand))) : null,
-                      seller: dp.sellerId ? ('https://www.amazon.' + siteToHostSuffix(st) + '/sp?seller=' + encodeURIComponent(String(dp.sellerId))) : null },
-                    at: now(), src: 'http-fallback' }, v || {});
-                  if (dp.price != null && v.price == null) { v.price = dp.price; v.currency = v.currency || dp.currency; }
-                  if (dp.rankParent != null && v.rankParent == null) v.rankParent = dp.rankParent;
-                  if (dp.rankChild != null && v.rankChild == null) v.rankChild = dp.rankChild;
-                  if (dp.fulfill && !v.fulfill) v.fulfill = dp.fulfill;
-                  if (dp.amazonSell && !v.amazonSell) v.amazonSell = true;
-                  if (dp.brand && !v.brand) v.brand = dp.brand;
-                  if (dp.sellerId && !v.sellerId) v.sellerId = dp.sellerId;
-                  if (Array.isArray(dp.bsr) && dp.bsr.length && (!Array.isArray(v.bsr) || !v.bsr.length)) v.bsr = dp.bsr.slice(0, 5);
+                      seller: dp.sellerId ? ('https://www.amazon.' + siteToHostSuffix(st) + '/sp?seller=' + encodeURIComponent(String(dp.sellerId))) : null,
+                    },
+                    at: now(),
+                    src: 'http-enrich',
+                  };
+                  if (dp.currencyMismatch) {
+                    v.currencyMismatch = true;
+                    v.rawCurrency = dp.rawCurrency || null;
+                    v.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+                  }
+                }
+              } else {
+                const raw = await zyStandalone.moreAboutAsinRaw([asin], st, { gapMs: 120, retries: 1, timeoutMs: 20000 }).catch(() => null);
+                rec = (raw && raw.data && raw.data[asin]) || null;
+                if (rec) {
+                  const of = Array.isArray(rec.Offers) ? rec.Offers.filter((o) => o && (o.SellerId || o.SellerName)) : [];
+                  const bb = of.find((o) => o.IsBuyBoxWinner === true) || of[0] || null;
+                  const bsrArr = (Array.isArray(rec.BSR) ? rec.BSR : []).filter((b) => b && b.Rank != null && Number(b.Rank) > 0);
+                  const ranks = bsrArr.map((b) => Number(b.Rank)).sort((a, b) => b - a);
+                  const cc = rec.SellerCountry ? String(rec.SellerCountry).trim().toUpperCase() : '';
+                  let china = null; try { china = cc ? linksCollector.isChinaRegionCode(cc) : null; } catch (e) {}
+                  v = {
+                    rankParent: ranks.length ? ranks[0] : null, rankChild: ranks.length > 1 ? ranks[1] : null,
+                    fulfill: bb ? (bb.IsFba === true ? 'FBA' : 'FBM') : null,
+                    amazonSell: rec.ShipByAmazon === true || of.some((o) => String(o.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0),
+                    sellers: of.length || null, sellerId: rec.SellerId || (bb && bb.SellerId) || null, chinaSeller: china,
+                    brand: rec.Brand || null,
+                    price: bb && bb.Listing != null ? Number(bb.Listing) : null, currency: bb && bb.Currency ? String(bb.Currency) : null,
+                    bsr: bsrArr.slice(0, 5).map((b) => ({ rank: Number(b.Rank), cat: b.Title || null })),
+                    links: {
+                      brand: rec.Brand ? ('https://www.amazon.' + siteToHostSuffix(st) + '/s?k=' + encodeURIComponent(String(rec.Brand))) : null,
+                      seller: (rec.SellerId || (bb && bb.SellerId)) ? ('https://www.amazon.' + siteToHostSuffix(st) + '/sp?seller=' + encodeURIComponent(String(rec.SellerId || bb.SellerId))) : null },
+                    at: now() };
+                }
+                if (!v || v.price == null || (!v.fulfill && v.rankParent == null)) {
+                  const dp = await fetchAndParseDetailHttp(asin, st, { fresh: true }).catch(() => null);
+                  if (dp && (dp.price != null || dp.rankParent != null || dp.fulfill || dp.currencyMismatch)) {
+                    v = Object.assign({
+                      rankParent: null, rankChild: null, fulfill: null, amazonSell: false,
+                      sellers: null, sellerId: null, chinaSeller: null, brand: null,
+                      price: null, currency: null, bsr: [],
+                      links: {
+                        brand: dp.brand ? ('https://www.amazon.' + siteToHostSuffix(st) + '/s?k=' + encodeURIComponent(String(dp.brand))) : null,
+                        seller: dp.sellerId ? ('https://www.amazon.' + siteToHostSuffix(st) + '/sp?seller=' + encodeURIComponent(String(dp.sellerId))) : null },
+                      at: now(), src: 'http-fallback' }, v || {});
+                    if (dp.currencyMismatch) {
+                      v.currencyMismatch = true;
+                      v.rawCurrency = dp.rawCurrency || null;
+                      v.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+                    } else if (dp.price != null && v.price == null) {
+                      v.price = dp.price; v.currency = v.currency || dp.currency;
+                    }
+                    if (dp.rankParent != null && v.rankParent == null) v.rankParent = dp.rankParent;
+                    if (dp.rankChild != null && v.rankChild == null) v.rankChild = dp.rankChild;
+                    if (dp.fulfill && !v.fulfill) v.fulfill = dp.fulfill;
+                    if (dp.amazonSell && !v.amazonSell) v.amazonSell = true;
+                    if (dp.brand && !v.brand) v.brand = dp.brand;
+                    if (dp.sellerId && !v.sellerId) v.sellerId = dp.sellerId;
+                    if (Array.isArray(dp.bsr) && dp.bsr.length && (!Array.isArray(v.bsr) || !v.bsr.length)) v.bsr = dp.bsr.slice(0, 5);
+                  }
                 }
               }
-              if (!v) { items[st] = { error: '无数据' }; continue; }
+              if (!v) { items[st] = { error: '无数据' }; return; }
               items[st] = v;
               for (const it of products) {
                 if (String(it.asin || '').toUpperCase() !== asin) continue;
@@ -17884,12 +19628,20 @@ const opHandler = (req, res) => {
                   if (v.fulfill) it.fulfill = v.fulfill;
                   if (v.sellers != null) { it.sellerCount = v.sellers; it.followCount = v.sellers; }
                   if (v.chinaSeller != null) it.chinaSeller = v.chinaSeller;
-                  if (v.price != null) { it.price = v.price; it.currency = v.currency || it.currency; }
+                  if (v.currencyMismatch) {
+                    it.currencyMismatch = true;
+                    it.rawCurrency = v.rawCurrency || null;
+                    it.rawPrice = v.rawPrice != null ? v.rawPrice : null;
+                  } else if (v.price != null) {
+                    it.price = v.price; it.currency = v.currency || it.currency;
+                    delete it.currencyMismatch; delete it.rawCurrency; delete it.rawPrice;
+                  }
+                  if (v.brand && !it.brand) it.brand = v.brand;
                   it.amazonSell = v.amazonSell === true;
                 }
               }
             } catch (e) { items[st] = { error: String((e && e.message) || e).slice(0, 80) }; }
-          }
+          }));
           try { save('products.json', products); } catch (e) {}
           return send(200, { ok: true, asin: asin, bg: bg, items: items });
         } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
@@ -17905,7 +19657,7 @@ const opHandler = (req, res) => {
           const stat = { total: 0, rankUpdated: 0, bgUpdated: 0, followUpdated: 0, amzUpdated: 0, noShopMarked: 0 };
           /* ★ 2026-11-21 当前账号里没有的站点（如 AU）→ 打 bgNoShop 标记：状态保留但标注“历史快照/无该站店铺” */
           let __accAbbr = null;
-          try { const __accs = (await zyStandalone.accounts()).filter((a) => a.usable); __accAbbr = new Set(__accs.map((a) => String(a.abbr || '').toUpperCase())); } catch (e) { __accAbbr = null; }
+          try { const __accs = (await ensureZyBgAccounts(false)).filter((a) => a && a.usable); __accAbbr = new Set(__accs.map((a) => String(a.abbr || '').toUpperCase().split('#')[0])); } catch (e) { __accAbbr = null; }
           const RANK = { OK: 0, APPROVAL_REQUIRED: 1, NOT_ELIGIBLE: 2, ASIN_NOT_FOUND: 3, ERROR: 4 };
           for (const it of products) {
             if (!it || typeof it !== 'object') continue;
@@ -17965,8 +19717,8 @@ const opHandler = (req, res) => {
           const asin = String(j.asin || '').trim().toUpperCase();
           if (!/^[A-Z0-9]{10}$/.test(asin)) return send(400, { ok: false, error: 'ASIN 不合法' });
           const wantAbbrs = (Array.isArray(j.abbrs) ? j.abbrs : []).map((x) => String(x || '').toUpperCase()).filter(Boolean);
-          const accs = (await zyStandalone.accounts().catch(() => [])).filter((a) => a.usable);
-          const use = wantAbbrs.length ? accs.filter((a) => wantAbbrs.includes(String(a.abbr || '').toUpperCase())) : accs;
+          const accs = (await ensureZyBgAccounts(false).catch(() => [])).filter((a) => a && a.usable);
+          const use = wantAbbrs.length ? accs.filter((a) => wantAbbrs.includes(String(a.abbr || '').toUpperCase().split('#')[0]) || wantAbbrs.includes(String(a.abbr || '').toUpperCase())) : accs;
           if (!use.length) {
             const cand = productsByAsin.get(asin) || [];
             const merged = {};
@@ -17978,9 +19730,9 @@ const opHandler = (req, res) => {
               }
             }
             if (Object.keys(merged).length) return send(200, { ok: true, asin: asin, cached: true, items: merged });
-            return send(200, { ok: false, error: '没有可用店铺（检查智赢账号）' });
+            return send(200, { ok: false, error: '没有可用店铺（请检查 SP-API 或智赢账号配置）' });
           }
-          const results = await zyStandalone.bgProbeMulti(asin, use.map((a) => a.id)).catch(() => []);
+          const results = await bgProbeMultiUnified(asin, use.map((a) => a.id)).catch(() => []);
           const RANK = { OK: 0, APPROVAL_REQUIRED: 1, NOT_ELIGIBLE: 2, ASIN_NOT_FOUND: 3, ERROR: 4 };
           const at = now();
           const items = {};
@@ -17991,15 +19743,28 @@ const opHandler = (req, res) => {
             items[ab] = { status: r.status, at: at, aid: r.aid || null, name: r.name || null };
             if (!best || (RANK[r.status] == null ? 9 : RANK[r.status]) < (RANK[best.status] == null ? 9 : RANK[best.status])) best = r;
           }
-          /* 写回商品库（同 ASIN 多站点记录都写 BG，站点取记录自己的 site 对应店铺） */
+          /* 写回商品库（同 ASIN 多站点记录都写 BG，按 siteOfAbbrCode 归并同站多店如 GB/GB#2 并优先 OK） */
           try {
             for (const it of products) {
               if (String(it.asin || '').toUpperCase() !== asin) continue;
-              const siteAbbr = String(it.site || '').toUpperCase() === 'UK' ? 'GB' : String(it.site || '').toUpperCase();
-              const hit = items[siteAbbr];
-              if (!hit) continue;
-              it.bgByAccount = Object.assign({}, it.bgByAccount || {}, { [siteAbbr]: hit });
-              it.bgStatus = hit.status; it.bgAbbr = siteAbbr; it.bgCheckedAt = at; it.bgAccount = hit.name || null; it.bgAid = hit.aid || null;
+              const itSite = String(it.site || '').toLowerCase();
+              const matchedEntries = Object.entries(items).filter(([ab]) => siteOfAbbrCode(ab) === itSite);
+              if (!matchedEntries.length) continue;
+              const patch = {};
+              for (const [ab, rec] of matchedEntries) patch[ab] = rec;
+              it.bgByAccount = Object.assign({}, it.bgByAccount || {}, patch);
+              matchedEntries.sort((a, b) => {
+                const ra = POST_STATUS_RANK[a[1].status] == null ? 9 : POST_STATUS_RANK[a[1].status];
+                const rb = POST_STATUS_RANK[b[1].status] == null ? 9 : POST_STATUS_RANK[b[1].status];
+                return ra - rb;
+              });
+              const [pickAbbr, pickRec] = matchedEntries[0];
+              it.bgStatus = pickRec.status;
+              it.bgAbbr = pickAbbr;
+              it.bgCheckedAt = at;
+              it.bgAccount = pickRec.name || null;
+              it.bgAid = pickRec.aid || null;
+              try { sellState.applySellState(it, siteOfAbbrCode); } catch (_) {}
             }
             save('products.json', products);
           } catch (e) {}
@@ -18734,21 +20499,60 @@ const opHandler = (req, res) => {
         return send(200, { saved: n, state: j.saved !== false });
       }
 
-      // 批量同步 (模拟重新采集刷新: 更新采集时间/价格/月销)
+      // 批量同步（纯 HTTP/HTML 并发抓取最新 /dp/ 页面刷新价格/排名/配送/评分/评论/品牌并入库）
       if (p === '/api/products/sync' && req.method === 'POST') {
-        const asins = j.asins || products.map((x) => x.asin);
-        let n = 0;
-        products.forEach((x) => {
-          if (asins.includes(x.asin)) {
-            x.collectedAt = now();
-            x.price = Math.round((x.price * (0.95 + Math.random() * 0.1)) * 100) / 100;
-            x.monthlySales = Math.round(x.monthlySales * (0.9 + Math.random() * 0.2));
-            x.followCount = Math.max(0, x.followCount + (Math.random() < 0.4 ? 1 : 0));
-            n++;
+        try {
+          const reqAsins = Array.isArray(j.asins)
+            ? [...new Set(j.asins.map((x) => String(x || '').trim().toUpperCase()).filter((x) => /^[A-Z0-9]{10}$/.test(x)))]
+            : null;
+          const bySite = new Map();
+          const addToSite = (stRaw, asin) => {
+            const st = String(stRaw || j.site || 'de').trim().toLowerCase() || 'de';
+            if (!bySite.has(st)) bySite.set(st, new Set());
+            bySite.get(st).add(asin);
+          };
+          if (reqAsins) {
+            const seenInDb = new Set();
+            for (const x of products) {
+              const a = String((x && x.asin) || '').toUpperCase();
+              if (!a || !reqAsins.includes(a)) continue;
+              addToSite(x.site, a);
+              seenInDb.add(a);
+            }
+            for (const a of reqAsins) {
+              if (!seenInDb.has(a)) addToSite(j.site || 'de', a);
+            }
+          } else {
+            for (const x of products) {
+              const a = String((x && x.asin) || '').toUpperCase();
+              if (/^[A-Z0-9]{10}$/.test(a)) addToSite(x.site, a);
+            }
           }
-        });
-        save('products.json', products);
-        return send(200, { synced: n });
+          let updated = 0;
+          let created = 0;
+          let failed = 0;
+          let total = 0;
+          const items = [];
+          for (const [st, set] of bySite.entries()) {
+            const arr = [...set];
+            if (!arr.length) continue;
+            total += arr.length;
+            const r = await hcStreamCollectAndPersist(arr, st, {
+              source: 'sync-http',
+              withBG: false,
+              concurrency: 6,
+              forceDetailIfMissingCore: true,
+              isStopped: () => false,
+            });
+            updated += (r.updated || 0) + (r.created || 0);
+            created += (r.created || 0);
+            failed += (r.failed || 0);
+            if (Array.isArray(r.items) && r.items.length) items.push(...r.items);
+          }
+          return send(200, { ok: true, synced: updated, updated, created, failed, total, items });
+        } catch (e) {
+          return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 200) });
+        }
       }
 
       // 店铺 → 详情页插件面板采集 (核心: FBM/商标/排名 来自插件内部信息)
@@ -19012,11 +20816,20 @@ const opHandler = (req, res) => {
       if (p === '/api/bg/probe' && req.method === 'POST') {
         try {
           const accs = await bgAccounts();
-          const aid = j.aid != null ? Number(j.aid) : (accs.find((a) => a.usable) || accs[0] || {}).id;
+          const aid = j.aid != null ? normalizeBgAid(j.aid) : (accs.find((a) => a.usable) || accs[0] || {}).id;
           const asin = String(j.asin || '').trim().toUpperCase();
           if (!aid || !/^[A-Z0-9]{10}$/.test(asin)) return send(400, { ok: false, error: '需要合法 aid 与 asin', accounts: accs });
-          const acc = accs.find((a) => a.id === aid) || null;
+          const acc = accs.find((a) => String(a.id) === String(aid)) || null;
           try {
+            if (isSpApiAid(String(aid))) {
+              const r = await bgCheckUnified(aid, asin);
+              if (!r.ok) {
+                return send(200, { ok: false, aid, asin, abbr: acc && acc.abbr, account: acc && acc.name, provider: 'spapi',
+                  accountDisabled: !!r.accountDisabled, error: r.error || r.message || 'SP-API 检测失败', accounts: accs });
+              }
+              return send(200, { ok: true, aid, asin, abbr: acc && acc.abbr, account: acc && acc.name, provider: 'spapi',
+                status: r.status, reasons: r.reasons || [], approvalLinks: r.approvalLinks || [], raw: r.raw });
+            }
             const raw = await bgRawRestriction(aid, asin);
             return send(200, { ok: true, aid, asin, abbr: acc && acc.abbr, account: acc && acc.name, status: bgParseStatus(raw, asin), raw: raw });
           } catch (e) {
@@ -19025,7 +20838,7 @@ const opHandler = (req, res) => {
               accountDisabled: /已被禁用|未授权|请先登录/i.test(msg), error: msg, accounts: accs });
           }
         } catch (e) {
-          return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 300), pluginHint: '需要采集浏览器 9222 + 智赢选品插件已登录' });
+          return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 300), pluginHint: '请配置 Amazon SP-API 账号或检查智赢登录态' });
         }
       }
 
@@ -19172,6 +20985,225 @@ const opHandler = (req, res) => {
       if (p === '/api/zy/logins/remove' && req.method === 'POST') {
         try { const r = zyAccounts.remove(String(j.id || '')); return send(200, { ok: true, result: r, list: zyAccounts.list() }); }
         catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+
+      /* ═══════════ Amazon SP-API 官方直连（BG 门控 / 目录 / 竞品定价）═══════════
+       * 安全护栏：仅本机访问（前面 isLocalAddr 已拦截）；写/删/测/查接口均校验 POST + application/json；
+       * 严禁接收外部 lwaUrl / regionEndpoints（防 SSRF）；凭证永不回传明文。 */
+      if (p === '/api/spapi/status' && req.method === 'GET') {
+        try { return send(200, spApi.getStatus()); }
+        catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/provider') {
+        if (!requireJsonPost('/api/spapi/provider')) return;
+        try {
+          const mode = j.mode != null ? j.mode : j.providerMode;
+          spApi.setProviderMode(mode);
+          _bgAccCache = { at: 0, list: null };
+          return send(200, spApi.getStatus());
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/accounts' && req.method === 'GET') {
+        try { return send(200, Object.assign({ ok: true }, spApi.listAccounts())); }
+        catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/accounts' && req.method === 'POST') {
+        if (!requireJsonPost('/api/spapi/accounts')) return;
+        try {
+          const r = spApi.upsertAccount({
+            id: j.id,
+            label: j.label,
+            sellerId: j.sellerId,
+            region: j.region,
+            sites: j.sites,
+            enabled: j.enabled,
+            clientId: j.clientId,
+            clientSecret: j.clientSecret,
+            refreshToken: j.refreshToken,
+          });
+          _bgAccCache = { at: 0, list: null };
+          return send(200, Object.assign({}, r, { status: spApi.getStatus() }));
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/accounts/remove') {
+        if (!requireJsonPost('/api/spapi/accounts/remove')) return;
+        try {
+          const r = spApi.removeAccount(String(j.id || ''));
+          _bgAccCache = { at: 0, list: null };
+          return send(200, Object.assign({}, r, { status: spApi.getStatus() }));
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/accounts/test') {
+        if (!requireJsonPost('/api/spapi/accounts/test')) return;
+        try {
+          const id = String(j.id || j.accountId || '').trim();
+          if (!id) return send(400, { ok: false, error: '缺少账号 id' });
+          const r = await spApi.testConnection(id);
+          return send(200, Object.assign({}, r, { status: spApi.getStatus() }));
+        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/restrictions') {
+        if (!requireJsonPost('/api/spapi/restrictions')) return;
+        try {
+          const asin = String(j.asin || '').trim().toUpperCase();
+          if (!/^[A-Z0-9]{10}$/.test(asin)) return send(400, { ok: false, error: 'asin 不合法' });
+          const accountId = j.accountId ? String(j.accountId).trim() : null;
+          const conditionType = j.conditionType ? String(j.conditionType).trim() : 'new_new';
+          const rawSites = Array.isArray(j.sites) ? j.sites : (j.site ? [j.site] : []);
+          const wantSites = [...new Set(rawSites.map((s) => {
+            const mp = spApi.getMarketplace(s);
+            return mp ? mp.site : String(s || '').trim().toLowerCase();
+          }).filter(Boolean))];
+          let vAccs = spApi.virtualAccounts();
+          if (accountId) vAccs = vAccs.filter((v) => v.accountId === accountId);
+          if (wantSites.length) vAccs = vAccs.filter((v) => wantSites.includes(v.site));
+          if (!vAccs.length && accountId && wantSites.length) {
+            const directRes = [];
+            for (const st of wantSites) {
+              const mp = spApi.getMarketplace(st);
+              const r = await spApi.getListingsRestrictions(accountId, asin, st, { conditionType });
+              directRes.push({
+                aid: 'spapi:' + accountId + ':' + (mp ? mp.site : st),
+                abbr: mp ? mp.abbr : String(st).toUpperCase(),
+                name: null,
+                status: r.ok ? r.status : 'ERROR',
+                error: r.ok ? null : (r.error || '检测失败'),
+                accountDisabled: !!r.accountDisabled,
+                usable: true,
+                ms: r.ms,
+                provider: 'spapi',
+                reasons: r.reasons || [],
+                approvalLinks: r.approvalLinks || [],
+              });
+            }
+            return send(200, { ok: true, asin, results: directRes });
+          }
+          if (!vAccs.length) return send(400, { ok: false, error: '没有匹配的已启用 SP-API 站点账号' });
+          const results = await spApi.bgProbeMulti(asin, vAccs.map((v) => v.id), { conditionType });
+          return send(200, { ok: true, asin, results });
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/catalog') {
+        if (!requireJsonPost('/api/spapi/catalog')) return;
+        try {
+          const r = await spApi.getCatalogItem(j.accountId || null, j.asin, j.site);
+          return send(200, r);
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/spapi/pricing') {
+        if (!requireJsonPost('/api/spapi/pricing')) return;
+        try {
+          const r = await spApi.getCompetitivePricing(j.accountId || null, j.asins, j.site);
+          return send(200, r);
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+
+      /* ═══════════ 云端 6 国分布式采集节点（配置 / 连通性测试 / 任务下发 / 游标续拉）═══════════
+       * 安全护栏：严格 Origin 白名单（仅空 / 本机 / dsh-app / app）+ 仅本机访问 + 写操作强制 POST JSON；
+       * Token 本机 AES-256-GCM 加密存储，永不回传明文。 */
+      if (p === '/api/cloud/config' && req.method === 'GET') {
+        try {
+          const cfg = cloudCollector.getConfig();
+          const recentJobs = listCloudJobs(5);
+          return send(200, Object.assign({ ok: true }, cfg, {
+            recentJobs,
+            activeCount: activeCloudPollers.size,
+          }));
+        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/cloud/config') {
+        if (!requireJsonPost('/api/cloud/config')) return;
+        try {
+          const cfg = cloudCollector.saveConfig({
+            enabled: j.enabled,
+            endpoint: j.endpoint,
+            token: j.token,
+            defaultEnrichSites: j.defaultEnrichSites,
+          });
+          return send(200, Object.assign({ ok: true, config: cfg }, cfg));
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/cloud/test') {
+        if (!requireJsonPost('/api/cloud/test')) return;
+        try {
+          const r = await cloudCollector.testConnection();
+          return send(200, Object.assign({}, r, { config: cloudCollector.getConfig() }));
+        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200), config: cloudCollector.getConfig() }); }
+      }
+      if (p === '/api/cloud/jobs' && req.method === 'GET') {
+        try {
+          const limit = Number(url.searchParams.get('limit')) || CLOUD_JOBS_MAX;
+          return send(200, {
+            ok: true,
+            jobs: listCloudJobs(limit),
+            activeJobIds: [...activeCloudPollers.keys()],
+          });
+        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200), jobs: [] }); }
+      }
+      if (p === '/api/cloud/jobs') {
+        if (!requireJsonPost('/api/cloud/jobs')) return;
+        try {
+          const r = await startCloudCollectJob(j, {});
+          if (!r.ok) return send(r.statusCode || 400, r);
+          return send(200, r);
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/cloud/jobs/sync') {
+        if (!requireJsonPost('/api/cloud/jobs/sync')) return;
+        try {
+          const jid = String(j.jobId == null ? '' : j.jobId).trim();
+          const validJid = cloudCollector && typeof cloudCollector.isValidJobId === 'function'
+            ? cloudCollector.isValidJobId(jid)
+            : (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(jid) && !jid.includes('..'));
+          if (!validJid) return send(400, { ok: false, error: jid ? '非法 jobId（仅允许字母/数字/._-，且禁止 . / ..）' : '缺少 jobId' });
+          const r = await syncCloudJobCursor(jid, {
+            limit: j.limit,
+            drain: j.drain !== false,
+            site: j.site,
+          });
+          if (!r.ok) return send(r.statusCode || 502, r);
+          if (!isCloudTerminalStatus(r.status) && j.resumePoll !== false && !activeCloudPollers.has(jid)) {
+            scheduleCloudJobPoll(jid, { manageProgress: false });
+          }
+          return send(200, r);
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      }
+      if (p === '/api/cloud/jobs/stop') {
+        if (!requireJsonPost('/api/cloud/jobs/stop')) return;
+        try {
+          const jid = String(j.jobId == null ? '' : j.jobId).trim();
+          const validJid = cloudCollector && typeof cloudCollector.isValidJobId === 'function'
+            ? cloudCollector.isValidJobId(jid)
+            : (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(jid) && !jid.includes('..'));
+          if (!validJid) return send(400, { ok: false, error: jid ? '非法 jobId（仅允许字母/数字/._-，且禁止 . / ..）' : '缺少 jobId' });
+          const out = await withCloudJobLock(jid, async () => {
+            // 先尝试远端停止：远端失败时保留真实错误，不假报成功、不强改本地状态
+            const r = await cloudCollector.stopJob(jid);
+            if (!r.ok) {
+              return {
+                code: (r.statusCode && r.statusCode >= 400) ? r.statusCode : 502,
+                body: Object.assign({}, r, { job: getCloudJobRecord(jid) || null }),
+              };
+            }
+            const poller = activeCloudPollers.get(jid) || null;
+            stopCloudPoller(jid);
+            let rec = getCloudJobRecord(jid);
+            if (rec) {
+              rec.status = r.status || 'stopped';
+              rec.lastError = null;
+              rec.finishedAt = rec.finishedAt || new Date().toISOString();
+              rec = upsertCloudJobRecord(rec);
+              finalizeCloudJob(rec, poller || {
+                collectedAsins: new Set(),
+                manageProgress: !!(collectProgress && collectProgress.jobId === jid),
+              });
+            } else if (poller && poller.manageProgress && collectProgress && collectProgress.jobId === jid) {
+              try { endCollectProgress(); } catch (_) {}
+            }
+            return { code: 200, body: Object.assign({}, r, { job: rec || null }) };
+          });
+          return send(out.code, out.body);
+        } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
       }
 
       /* ═══════════ ifast.top 直连（上架系统）═══════════
@@ -19779,7 +21811,8 @@ const opHandler = (req, res) => {
           const items = {};
           for (const a of asins) items[a] = { asin: a };
 
-          /* 0) ★ 2026-11-29 卖家精灵 6 站点批量直取（~260ms 覆盖全 6 国价格/排名/配送，大幅减少慢速 HTTP 抓页） */
+          /* 0) ★ 2026-12-13 卖家精灵 6 站点预查仅在显式开启 ZYING_SPRITE_MODE 时执行；默认 off 直接进入并发 6 worker 的 HTTP /dp/ HTML 解析池 */
+          if (isSpriteModeEnabled()) {
           try {
             const ssMulti = await Promise.race([
               sellerSprite.fetchMultiSites(asins, ['uk', 'de', 'fr', 'it', 'es', 'au'], { timeoutMs: 4000 }),
@@ -19826,6 +21859,7 @@ const opHandler = (req, res) => {
               }
             }
           } catch (e) {}
+          }
 
           /* 1) ★ 2026-12-12 面板基础数据全部实时获取，不再从本地商品库回填价格/排名/配送/品牌；仅保留历史 BG 占位（后续实时 BG 会覆盖） */
           try {
@@ -19859,26 +21893,48 @@ const opHandler = (req, res) => {
           await Promise.all([
             (async () => {
               try {
-                const needDetail = asins.filter((a) => !items[a].brand || items[a].price == null || (items[a].isFba == null && !items[a].shipByAmazon));
+                const applyDpToCard = (card, dp) => {
+                  if (!card || !dp) return;
+                  if (!card.brand && dp.brand) card.brand = dp.brand;
+                  if (dp.currencyMismatch) {
+                    card.currencyMismatch = true;
+                    card.rawCurrency = dp.rawCurrency || null;
+                    card.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+                  } else if (card.price == null && dp.price != null) {
+                    card.price = dp.price;
+                    card.currency = card.currency || dp.currency || null;
+                  }
+                  if (card.isFba == null && dp.fulfill) card.isFba = dp.fulfill === 'FBA';
+                  if (!card.shipByAmazon && dp.amazonSell) card.shipByAmazon = true;
+                  if (Array.isArray(dp.bsr) && dp.bsr.length) {
+                    if (card.bsrMain == null) { card.bsrMain = dp.bsr[0].rank; card.bsrMainCat = dp.bsr[0].category; }
+                    if (dp.bsr[1] && card.bsrTop == null) { card.bsrTop = dp.bsr[1].rank; card.bsrCat = dp.bsr[1].category; }
+                    if (!card.bsrList) card.bsrList = dp.bsr.slice(0, 2).map((x) => ({ rank: x.rank, cat: x.category || '' }));
+                  }
+                };
+                /* ★ 优先命中 hcDetailCache（30 分钟有效详情缓存），只对未命中的 ASIN 走 /dp/ 抓取 */
+                const cacheNow = Date.now();
+                const detailCacheHit = new Set();
+                for (const a of asins) {
+                  const hit = hcDetailCache.get(a + '@' + site);
+                  if (hit && (cacheNow - hit.at) < (hit.ttl || 30 * 60 * 1000)) {
+                    detailCacheHit.add(a);
+                    if (hit.v) applyDpToCard(items[a], hit.v);
+                  }
+                }
+                const needDetail = asins.filter((a) => !detailCacheHit.has(a) && (!items[a].brand || (items[a].price == null && !items[a].currencyMismatch) || (items[a].isFba == null && !items[a].shipByAmazon)));
                 if (needDetail.length) {
                   let cur = 0;
                   const workers = Array.from({ length: Math.min(6, needDetail.length) }, async () => {
                     while (cur < needDetail.length) {
                       const a = needDetail[cur++];
-                      const dp = await fetchAndParseDetailHttp(a, site, { fresh: true }).catch(() => null);
+                      const dp = await fetchAndParseDetailHttp(a, site).catch(() => null);
                       if (!dp || !items[a]) continue;
-                      if (!items[a].brand && dp.brand) items[a].brand = dp.brand;
-                      if (items[a].price == null && dp.price != null) { items[a].price = dp.price; items[a].currency = items[a].currency || dp.currency || null; }
-                      if (items[a].isFba == null && dp.fulfill) items[a].isFba = dp.fulfill === 'FBA';
-                      if (!items[a].shipByAmazon && dp.amazonSell) items[a].shipByAmazon = true;
-                      if (Array.isArray(dp.bsr) && dp.bsr.length) {
-                        if (items[a].bsrMain == null) { items[a].bsrMain = dp.bsr[0].rank; items[a].bsrMainCat = dp.bsr[0].category; }
-                        if (dp.bsr[1] && items[a].bsrTop == null) { items[a].bsrTop = dp.bsr[1].rank; items[a].bsrCat = dp.bsr[1].category; }
-                        if (!items[a].bsrList) items[a].bsrList = dp.bsr.slice(0, 2).map((x) => ({ rank: x.rank, cat: x.category || '' }));
-                      }
+                      applyDpToCard(items[a], dp);
                     }
                   });
-                  await Promise.race([Promise.all(workers), new Promise((res) => setTimeout(res, 12000))]);
+                  const detailTimeoutMs = Math.min(45000, Math.max(18000, needDetail.length * 2500));
+                  await Promise.race([Promise.all(workers), new Promise((res) => setTimeout(res, detailTimeoutMs))]);
                 }
                 /* 智赢 v1：用卖家精灵/HTTP 拿到的真实 BSR + 类目批量拿月销(Sales)与品牌备案(HasRecord)（~150ms） */
                 const needV1 = asins.filter((a) => items[a].sales == null && (items[a].bsrMain || items[a].bsrTop) && (items[a].bsrMainCat || items[a].bsrCat));
@@ -19907,7 +21963,7 @@ const opHandler = (req, res) => {
             (async () => {
               if (j.bg === false) return;
               try {
-                const accs = await zyStandalone.accounts();
+                const accs = await ensureZyBgAccounts(false);
                 const seenAbbr = new Set();
                 for (const acc of accs) {
                   if (!acc || !acc.usable) continue;
@@ -19947,7 +22003,7 @@ const opHandler = (req, res) => {
                         let val = null;
                         for (let attempt = 0; attempt < 2; attempt++) {
                           try {
-                            const r = await withBgSlot(16, () => zyStandalone.bgCheck(s0.id, a));
+                            const r = await withBgSlot(16, () => bgCheckUnified(s0.id, a));
                             if (r && r.ok && r.status && r.status !== 'ERROR') {
                               val = { status: r.status, abbr: ab, name: s0.name || null, aid: s0.id, at: now() };
                               bgCache.set(a + '|' + ab, { at: Date.now(), v: val });
@@ -20040,62 +22096,67 @@ const opHandler = (req, res) => {
                   source: 'local-sync' };
               }
             } catch (eIf) {}
-            const zypCache = global.__zypSiteStats || new Map();
+            /* ★ 仅使用 BG 状态 + 实时 HTTP 缓存 global.__zypHttpSites + 当次抓到实时数据，不再从本地 products 历史旧记录回填 price/rankParent/fulfill */
+            const httpSitesCache = global.__zypHttpSites || new Map();
+            const HTTP_SITES_TTL_MS = Math.max(30000, Number(process.env.ZYING_HTTP_TTL_MS) || 10 * 60 * 1000);
+            const zypCache = isSpriteModeEnabled() ? (global.__zypSiteStats || new Map()) : null;
+            const mxNow = Date.now();
 
             for (const a of asins) {
               const it = items[a];
               if (!it) continue;
-              const cand = productsByAsin.get(a) || [];
               const ifMap = ifastByAsin.get(a) || {};
               const bgMap = it.bgSites || {};
               const matrix = {};
 
               for (const [st, abbr, label] of MATRIX_SITES) {
-                const lp = cand.find((x) => String(x.site || '').toLowerCase() === st);
-                let ss = null;
-                for (const c0 of cand) {
-                  if (c0 && c0.siteStats && c0.siteStats[st]) { ss = c0.siteStats[st]; break; }
-                }
-                const zHit = zypCache.get(a + '|' + st);
-                const zv = (zHit && zHit.v && !zHit.v.error) ? zHit.v : null;
+                const hHit = httpSitesCache.get(a + '|' + st);
+                const hv = (hHit && !hHit.fail && hHit.v && !hHit.v.error && (mxNow - hHit.at) < HTTP_SITES_TTL_MS) ? hHit.v : null;
+                const zHit = zypCache ? zypCache.get(a + '|' + st) : null;
+                const zv = hv || ((zHit && zHit.v && !zHit.v.error) ? zHit.v : null);
 
                 let rankParent = null;
                 let price = null;
                 let currency = null;
                 let fulfill = null;
                 let amazonSell = false;
+                let currencyMismatch = false;
+                let rawCurrency = null;
+                let rawPrice = null;
 
                 if (st === site) {
                   rankParent = it.bsrMain != null ? it.bsrMain : (it.bsrTop != null ? it.bsrTop : null);
-                  price = it.price != null ? it.price : null;
+                  if (it.currencyMismatch) {
+                    currencyMismatch = true;
+                    rawCurrency = it.rawCurrency || null;
+                    rawPrice = it.rawPrice != null ? it.rawPrice : null;
+                  } else {
+                    price = it.price != null ? it.price : null;
+                  }
                   currency = it.currency || null;
                   amazonSell = it.shipByAmazon === true;
                   fulfill = amazonSell ? 'AMZ' : (it.isFba === true ? 'FBA' : (it.isFba === false ? 'FBM' : null));
                 }
                 if (zv) {
                   if (rankParent == null && zv.rankParent != null) rankParent = zv.rankParent;
-                  if (price == null && zv.price != null) { price = zv.price; currency = currency || zv.currency || null; }
+                  if (!currencyMismatch && price == null) {
+                    if (zv.currencyMismatch) {
+                      currencyMismatch = true;
+                      rawCurrency = zv.rawCurrency || null;
+                      rawPrice = zv.rawPrice != null ? zv.rawPrice : null;
+                    } else if (zv.price != null) {
+                      price = zv.price; currency = currency || zv.currency || null;
+                    }
+                  }
                   if (!amazonSell && zv.amazonSell) amazonSell = true;
                   if (!fulfill && (zv.amazonSell || zv.fulfill)) fulfill = zv.amazonSell ? 'AMZ' : zv.fulfill;
-                }
-                if (ss) {
-                  if (rankParent == null && ss.rankParent != null) rankParent = ss.rankParent;
-                  if (price == null && ss.price != null) { price = ss.price; currency = currency || ss.currency || null; }
-                  if (!amazonSell && ss.amazonSell) amazonSell = true;
-                  if (!fulfill && (ss.amazonSell || ss.fulfill)) fulfill = ss.amazonSell ? 'AMZ' : ss.fulfill;
-                }
-                if (lp) {
-                  if (rankParent == null) rankParent = lp.rankParent != null ? lp.rankParent : (lp.rank != null ? lp.rank : null);
-                  if (price == null && lp.price != null) { price = lp.price; currency = currency || lp.currency || null; }
-                  if (!amazonSell && lp.amazonSell) amazonSell = true;
-                  if (!fulfill && (lp.amazonSell || lp.fulfill)) fulfill = lp.amazonSell ? 'AMZ' : lp.fulfill;
                 }
 
                 const bgObj = bgMap[abbr] || null;
                 const ifObj = ifMap[st] || null;
                 const existsFlag = (bgObj && bgObj.status === 'ASIN_NOT_FOUND') || (zHit && zHit.v && zHit.v.error === '无数据') ? false : true;
 
-                matrix[st] = {
+                const mxRow = {
                   site: st,
                   abbr,
                   label,
@@ -20112,6 +22173,12 @@ const opHandler = (req, res) => {
                   amazonSell,
                   tm: null,
                   ifast: ifObj };
+                if (currencyMismatch) {
+                  mxRow.currencyMismatch = true;
+                  mxRow.rawCurrency = rawCurrency;
+                  mxRow.rawPrice = rawPrice;
+                }
+                matrix[st] = mxRow;
               }
               it.siteMatrix = matrix;
             }
@@ -20170,20 +22237,26 @@ const opHandler = (req, res) => {
           const asin = String(j.asin || '').trim().toUpperCase();
           if (!/^[A-Z0-9]{10}$/.test(asin)) return send(400, { ok: false, error: '需要合法 asin' });
           let aids = Array.isArray(j.aids) && j.aids.length ? j.aids : null;
+          let sitesUnmatched = false;
           /* ★ 2026-11-13 「按站点自动匹配店铺」: 传 sites=['de'] 时只查 DE 店，
-           *   避免 DE 的品在英国店报 ASIN_NOT_FOUND 这种噪音。 */
+           *   避免 DE 的品在英国店报 ASIN_NOT_FOUND 这种噪音；无匹配站点直接短路返回空，不误查别站。 */
           if (!aids && Array.isArray(j.sites) && j.sites.length) {
-            const want = j.sites.map((x) => String(x).toUpperCase());
-            const accs = await zyStandalone.accounts();
-            const matched = accs.filter((a) => a.usable && want.indexOf(String(a.abbr || '').toUpperCase()) >= 0);
-            aids = matched.length ? matched.map((a) => a.id) : null;
+            const want = j.sites.map((x) => { const u = String(x).toUpperCase(); return u === 'UK' ? 'GB' : u; });
+            const accs = await ensureZyBgAccounts(false);
+            const matched = accs.filter((a) => a.usable && (want.indexOf(String(a.abbr || '').toUpperCase().split('#')[0]) >= 0 || want.indexOf(String(a.abbr || '').toUpperCase()) >= 0));
+            if (!matched.length) {
+              sitesUnmatched = true;
+              aids = [];
+            } else {
+              aids = matched.map((a) => a.id);
+            }
           }
-          let results = await zyStandalone.bgProbeMulti(asin, aids);
+          let results = sitesUnmatched ? [] : await bgProbeMultiUnified(asin, aids);
         const errAids = Array.isArray(results) ? results.filter((r) => r && r.status === 'ERROR' && r.aid).map((r) => String(r.aid)) : [];
         if (errAids.length) {
           await new Promise((r) => setTimeout(r, 350));
           try {
-            const retryRes = await zyStandalone.bgProbeMulti(asin, errAids);
+            const retryRes = await bgProbeMultiUnified(asin, errAids);
             if (Array.isArray(retryRes) && retryRes.length) {
               const retryMap = new Map(retryRes.map((r) => [String(r.abbr || r.aid || '').toUpperCase(), r]));
               results = results.map((r) => {
@@ -20307,69 +22380,48 @@ const opHandler = (req, res) => {
         } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
       }
 
-      /* ★ 2026-11-13 智赢风格「商品面板」——把直连能拿到的字段聚合成一块面板
-       * 只返回我们确实拿到的字段；拿不到（评分/评论/A+/图集）不返回，前端也不显示。 */
+      /* ★ 2026-11-13 智赢风格「商品面板」——HTTP/HTML 详情解析为主数据源，权限/备案类接口按需保留 */
       if (p === '/api/zy/panel' && req.method === 'POST') {
         try {
           const asin = String(j.asin || '').trim().toUpperCase();
           const site = String(j.site || 'de').toLowerCase();
           if (!/^[A-Z0-9]{10}$/.test(asin)) return send(400, { ok: false, error: '需要合法 asin' });
-          const out = { ok: true, asin: asin, site: site, source: 'zy-standalone' };
+          const out = { ok: true, asin: asin, site: site, source: 'amazon-detail-html' };
 
-          /* 标题 + 主图 + 商品主体数据：并行请求并设 3.5s 上限，避免上游超时拖垮扩展 12s 超时 */
-          const _withCap = (p, ms) => Promise.race([p, new Promise((res) => setTimeout(() => res({}), ms))]);
-          const [ti, v2] = await Promise.all([
-            _withCap(zyStandalone.titlesImages([asin], site).catch(() => ({})), 3500),
-            _withCap(zyStandalone.moreAboutAsin([asin], site).catch(() => ({})), 3500),
+          /* 主数据源：直接走 HTTP /dp/ASIN HTML 实时解析（不强依赖智赢 titlesImages / moreAboutAsin） */
+          const dp = await Promise.race([
+            fetchAndParseDetailHttp(asin, site, { fresh: true }).catch(() => null),
+            new Promise((res) => setTimeout(() => res(null), 12000)),
           ]);
-          if (ti && ti[asin]) { out.title = ti[asin].title || null; out.image = ti[asin].image || null; }
-          const r = (v2 && v2[asin]) || null;
-          /* ★ 2026-12-12 面板基础数据全部实时获取，不回退本地商品库缓存；若数据源缺详情直接实时抓 /dp/ASIN */
-          if (!r && (!out.brand || !out.bsr || out.weight == null || out.isFba == null)) {
-            const dp = await Promise.race([
-              fetchAndParseDetailHttp(asin, site, { fresh: true }).catch(() => null),
-              new Promise((res) => setTimeout(() => res(null), 6000)),
-            ]);
-            if (dp) {
-              out.source = 'amazon-detail-html';
-              if (!out.title && dp.title) out.title = dp.title;
-              if (!out.image && dp.mainImage) out.image = dp.mainImage;
-              if (!out.brand && dp.brand) out.brand = dp.brand;
-              if (out.price == null && dp.price != null) { out.price = dp.price; out.currency = out.currency || dp.currency || null; }
-              if ((!out.bsr || !out.bsr.length) && Array.isArray(dp.bsr) && dp.bsr.length) {
-                out.bsr = dp.bsr.map((b) => ({ title: b.category || null, rank: b.rank || null, id: null }));
-              }
-              if (!out.dims && dp.dims) out.dims = dp.dims;
-              if (out.weight == null && dp.weight != null) { out.weight = dp.weight; out.weightUnit = 'g'; }
-              if (!out.firstAvailable && dp.firstAvailable) out.firstAvailable = dp.firstAvailable;
-              if ((!out.bullets || !out.bullets.length) && Array.isArray(dp.bullets) && dp.bullets.length) out.bullets = dp.bullets;
-              if (out.isFba == null && dp.fulfill) out.isFba = dp.fulfill === 'FBA';
-              if (!out.shipByAmazon && dp.amazonSell) out.shipByAmazon = true;
-              if (!out.sellerId && dp.sellerId) out.sellerId = dp.sellerId;
+          if (dp) {
+            out.title = dp.title || null;
+            out.image = dp.mainImage || null;
+            out.brand = dp.brand || null;
+            if (dp.currencyMismatch) {
+              out.price = null;
+              out.currency = dp.currency || siteCurrency(site);
+              out.currencyMismatch = true;
+              out.rawCurrency = dp.rawCurrency || null;
+              out.rawPrice = dp.rawPrice != null ? dp.rawPrice : null;
+            } else {
+              out.price = dp.price != null ? dp.price : null;
+              out.currency = dp.currency || siteCurrency(site);
             }
-          }
-          if (r) {
-            out.brand = r.brand || null;
-            out.manufacturer = r.manufacturer || null;
-            out.bsr = (r.bsr || []).map((b) => ({ title: b.title || null, rank: b.rank || null, id: b.id || null }));
-            out.variations = r.variations || null;
-            out.dims = r.dims || null;
-            out.dimsUnit = r.dimsUnit || null;
-            out.weight = r.weight != null ? r.weight : null;
-            out.weightUnit = r.weightUnit || null;
-            out.firstAvailable = r.firstAvailable || null;
-            out.bullets = r.bullets || [];
-            out.price = r.price != null ? r.price : null;
-            out.currency = r.currency || null;
-            out.shipping = r.shipping != null ? r.shipping : null;
-            out.isFba = r.isFba == null ? null : r.isFba;
-            out.sellerId = r.sellerId || null;
-            out.offers = r.offers || 0;
-            out.sales = r.sales || null;
-            out.shipByAmazon = r.shipByAmazon === true;
-            out.brandHasRecord = r.brandHasRecord === true;
-            out.brandSources = r.brandSources || [];
-            out.trademarkCount = r.trademarkCount || 0;
+            out.bsr = Array.isArray(dp.bsr) ? dp.bsr.map((b) => ({ title: b.category || null, rank: b.rank || null, id: null })) : [];
+            out.dims = dp.dims || null;
+            out.dimsUnit = dp.dims ? 'cm' : null;
+            out.weight = dp.weight != null ? dp.weight : null;
+            out.weightUnit = dp.weight != null ? 'g' : null;
+            out.firstAvailable = dp.firstAvailable || null;
+            out.bullets = Array.isArray(dp.bullets) ? dp.bullets : [];
+            out.isFba = dp.fulfill ? (dp.fulfill === 'FBA') : null;
+            out.fulfill = dp.fulfill || null;
+            out.shipByAmazon = !!dp.amazonSell;
+            out.sellerId = dp.sellerId || null;
+            out.mainSeller = dp.mainSeller || null;
+            out.rating = dp.rating != null ? dp.rating : null;
+            out.reviews = dp.reviews != null ? dp.reviews : null;
+            out.unavailable = !!dp.unavailable;
           }
 
           /* 上架天数（FirstTime 形如 "2025/9/2 0:35:56"，非 ISO，需手工解析） */
@@ -20385,9 +22437,14 @@ const opHandler = (req, res) => {
           if (Array.isArray(out.dims)) out.dims = out.dims.map(rnd2);
           if (typeof out.weight === 'number') out.weight = rnd2(out.weight);
 
-          /* 品牌备案明细（按站点） */
-          if (out.brand) {
-            const bs = await zyStandalone.brandStatus([out.brand]).catch(() => ({}));
+          const hasZyToken = !!(zyStandalone && typeof zyStandalone.readToken === 'function' && zyStandalone.readToken());
+
+          /* 品牌备案明细（按站点，仅在有智赢 token 时按需查询） */
+          if (out.brand && hasZyToken) {
+            const bs = await Promise.race([
+              zyStandalone.brandStatus([out.brand]).catch(() => ({})),
+              new Promise((res) => setTimeout(() => res({}), 3000)),
+            ]);
             const arr = (bs && bs[out.brand]) || [];
             out.brandRegistry = arr.slice(0, 40);
             out.brandRegistryTotal = arr.length;
@@ -20395,16 +22452,22 @@ const opHandler = (req, res) => {
             out.brandApplied = arr.filter((x) => /已申请/.test(String(x.Status || ''))).map((x) => x.Source);
           }
 
-          /* 可选：BG（要传 aid，且账号必须可用） */
+          /* 可选：BG（支持 spapi:... 虚拟店铺 ID 或智赢数字 aid） */
           if (j.aid != null) {
-            try {
-              const bg = await zyStandalone.bgCheck(Number(j.aid), asin);
-              out.bg = bg.ok ? { status: bg.status } : { status: 'ERROR', error: bg.message || '检测失败', accountDisabled: !!bg.accountDisabled };
-            } catch (e) { out.bg = { status: 'ERROR', error: String((e && e.message) || e).slice(0, 160) }; }
+            const panelAid = normalizeBgAid(j.aid);
+            if (panelAid != null && (isSpApiAid(String(panelAid)) || hasZyToken)) {
+              try {
+                const bg = await bgCheckUnified(panelAid, asin);
+                out.bg = bg.ok ? { status: bg.status, provider: bg.provider || null } : { status: 'ERROR', error: bg.error || bg.message || '检测失败', accountDisabled: !!bg.accountDisabled };
+              } catch (e) { out.bg = { status: 'ERROR', error: String((e && e.message) || e).slice(0, 160) }; }
+            }
           }
 
-          /* 明确告诉前端：这些字段拿不到（不显示） */
-          out.missing = ['rating', 'reviews', 'aplus', 'imageSet', 'fullCategoryPath'];
+          /* 明确告诉前端：当前缺失的字段 */
+          const missing = ['aplus', 'imageSet', 'fullCategoryPath'];
+          if (out.rating == null) missing.unshift('rating');
+          if (out.reviews == null) missing.unshift('reviews');
+          out.missing = missing;
           return send(200, out);
         } catch (e) {
           return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 300) });
@@ -20486,7 +22549,7 @@ const opHandler = (req, res) => {
           if (limit > 0 && need.length) {
             const accs = await ensureZyBgAccounts(false);
             const siteAccs = (siteOnly && shopAbbr)
-              ? accs.filter((a) => String(a.abbr || '').toUpperCase() === shopAbbr)
+              ? accs.filter((a) => String(a.abbr || '').toUpperCase().split('#')[0] === shopAbbr)
               : [];
             // ★ 2026-12-05 P1 修复：siteOnly=1 且当前站点无授权店铺时，绝不回退拿别国店铺顶替
             if (siteOnly && shopAbbr && !siteAccs.length) {
@@ -20504,12 +22567,12 @@ const opHandler = (req, res) => {
                   if (k >= targets.length) return;
                   const asin = targets[k];
                   try {
-                    let results = await zyStandalone.bgProbeMulti(asin, aids);
+                    let results = await bgProbeMultiUnified(asin, aids);
                     const errAids = Array.isArray(results) ? results.filter((r) => r && r.status === 'ERROR' && r.aid).map((r) => String(r.aid)) : [];
                     if (errAids.length) {
                       await new Promise((r) => setTimeout(r, 300));
                       try {
-                        const retryRes = await zyStandalone.bgProbeMulti(asin, errAids);
+                        const retryRes = await bgProbeMultiUnified(asin, errAids);
                         if (Array.isArray(retryRes) && retryRes.length) {
                           const retryMap = new Map(retryRes.map((r) => [String(r.abbr || r.aid || '').toUpperCase(), r]));
                           results = results.map((r) => {
@@ -20525,8 +22588,11 @@ const opHandler = (req, res) => {
                     if (!results || !results.length) { items[asin] = null; continue; }
                     let best = null;
                     for (const r of results) { if (!best || (RANK[r.status] == null ? 9 : RANK[r.status]) < (RANK[best.status] == null ? 9 : RANK[best.status])) best = r; }
-                    const siteHit = results.find((r) => String(r.abbr || '').toUpperCase() === shopAbbr);
-                    if (siteHit) best = siteHit;
+                    const siteHits = results.filter((r) => String(r.abbr || '').toUpperCase().split('#')[0] === shopAbbr);
+                    if (siteHits.length) {
+                      siteHits.sort((a, b) => (RANK[a.status] == null ? 9 : RANK[a.status]) - (RANK[b.status] == null ? 9 : RANK[b.status]));
+                      best = siteHits[0];
+                    }
                     const at2 = now();
                     items[asin] = best ? { status: best.status, abbr: String(best.abbr || '').toUpperCase() || null, at: at2, live: true } : null;
                     probed++;
@@ -20567,15 +22633,16 @@ const opHandler = (req, res) => {
       if (p === '/api/bg/scan' && req.method === 'POST') {
         if (bgScanJob && bgScanJob.running) return send(409, { ok: false, error: '已有店铺体检任务在跑', job: bgScanJobPublic() });
         try {
-          const accs = await zyStandalone.accounts();
+          const accs = await ensureZyBgAccounts(false);
           const usable = accs.filter((a) => a.usable);
-          const wantAid = j.aid != null ? Number(j.aid) : null;
-          /* ★ 2026-11-15 多店铺: j.aids=[886074,890746] 或 j.allAccounts=true → 同时检测多家店, 结果按站点分别存 */
+          const wantAid = j.aid != null ? normalizeBgAid(j.aid) : null;
+          /* ★ 2026-11-15 多店铺: j.aids=[886074,890746] 或 ['spapi:...'] 或 j.allAccounts=true → 同时检测多家店, 结果按站点分别存 */
           let scanAids = null;
-          if (Array.isArray(j.aids) && j.aids.length) scanAids = j.aids.map(Number).filter(Boolean);
+          if (Array.isArray(j.aids) && j.aids.length) scanAids = j.aids.map(normalizeBgAid).filter((x) => x != null);
           else if (j.allAccounts) scanAids = usable.map((a) => a.id);
-          const scanAccs = scanAids ? accs.filter((a) => scanAids.indexOf(Number(a.id)) >= 0) : null;
-          const pick = wantAid ? accs.find((a) => a.id === wantAid) : (scanAccs && scanAccs[0]) || usable[0];
+          const scanAidStrs = scanAids ? new Set(scanAids.map(String)) : null;
+          const scanAccs = scanAidStrs ? accs.filter((a) => scanAidStrs.has(String(a.id))) : null;
+          const pick = wantAid != null ? accs.find((a) => String(a.id) === String(wantAid)) : (scanAccs && scanAccs[0]) || usable[0];
           if (!pick) return send(200, { ok: false, error: '账号列表里找不到 aid=' + wantAid, accounts: accs });
           if (!pick.usable) {
             return send(200, { ok: false, error: '该店铺账号被禁用(flag=9)，服务端会拒绝所有检测；请先在智赢后台恢复店铺授权', accounts: accs, aid: pick.id });
@@ -20618,7 +22685,7 @@ const opHandler = (req, res) => {
                 try {
                   if (scanAccs && scanAccs.length > 1) {
                     /* 多店铺: 一次查完, 每个站点各存一条 bgByAccount */
-                    const results = await zyStandalone.bgProbeMulti(asin, scanAccs.map((a) => a.id));
+                    const results = await bgProbeMultiUnified(asin, scanAccs.map((a) => a.id));
                     const at = now();
                     const RANK = { OK: 0, APPROVAL_REQUIRED: 1, NOT_ELIGIBLE: 2, ASIN_NOT_FOUND: 3, ERROR: 4 };
                     let best = null;
@@ -20644,10 +22711,10 @@ const opHandler = (req, res) => {
                   } else {
                   /* ★ 2026-11-16 并发下数据源会偶发限流（返回 ERROR）——实测串行重查立刻恢复，
                    *   这里 ERROR 自动重试 2 次（退避 0.5s/1.4s），避免把限流写进商品库。 */
-                  let r = await zyStandalone.bgCheck(pick.id, asin);
+                  let r = await bgCheckUnified(pick.id, asin);
                   for (let __try = 0; __try < 2 && r && r.ok && r.status === 'ERROR'; __try++) {
                     await new Promise((res) => setTimeout(res, 500 + __try * 900));
-                    r = await zyStandalone.bgCheck(pick.id, asin);
+                    r = await bgCheckUnified(pick.id, asin);
                   }
                   if (!r.ok) {
                     if (r.accountDisabled) { job.error = r.message || '账号被禁用'; job.stopped = true; break; }
@@ -20689,40 +22756,48 @@ const opHandler = (req, res) => {
         return send(200, { ok: true, stopping: true });
       }
 
-      /* ─── 直连采集（不经过浏览器 / 智赢插件）─── */
+      /* ─── 直连采集（纯 HTTP/HTML 并发解析，不再依赖智赢 token）─── */
       if (p === '/api/collect/direct' && req.method === 'POST') {
         if (directJob && directJob.running) return send(409, { ok: false, error: '已有直连采集在跑', job: directJobPublic() });
-        /* ★ 不与 CDP 采集互斥：本任务只用 HTTP（不开浏览器），两者改的是同一份内存数组的不同字段，
-         *   save() 又是整份快照落盘，互不覆盖。强行互斥反而会被插件的自动采集挡死。 */
-        if (!zyStandalone.readToken()) return send(400, { ok: false, error: '直连通道没有 token：先 POST /api/zy/token {bootstrap:true}' });
 
         let site = String(j.site || 'de').toLowerCase();
         const mode = String(j.mode || 'given');
-        const withTitle = j.withTitle !== false;
         let asins = (Array.isArray(j.asins) ? j.asins : [])
           .map((x) => String(x || '').trim().toUpperCase())
           .filter((x) => /^[A-Z0-9]{10}$/.test(x));
 
-        /* ★ 2026-11-14 采集默认路径：给 url 就先用【无头浏览器】找品（只读 DOM 拿 ASIN，
-         *   不依赖智赢插件面板），再用直连通道取数入库。 */
+        /* 列表找品阶段优先复用 hcListAsins（HTTP 翻页抓原始列表 HTML）；无头渲染仅作空结果兜底 */
         const rawUrl = j.url != null ? String(j.url).trim() : '';
         if (j.url !== undefined && !rawUrl && !asins.length && mode === 'given') {
           return send(400, { ok: false, error: '请提供列表页 URL 或 ASIN 列表' });
         }
         let found = null;
         if (rawUrl) {
+          const maxPages = Math.min(10, Math.max(1, Number(j.maxPages) || 1));
+          const maxItems = Math.max(1, Math.min(400, Number(j.maxItems) || (Number(j.limit) || 120)));
+          site = siteOfAmazonUrl(rawUrl) || site;
+          const listMeta = {};
+          let httpAsins = [];
           try {
-            found = await headlessFinder.findAsins(rawUrl, {
-              maxPages: Math.min(10, Math.max(1, Number(j.maxPages) || 1)),
-              maxItems: Math.max(1, Math.min(400, Number(j.maxItems) || (Number(j.limit) || 120))),
-              timeoutMs: 25000 });
-            site = found.site || site;
-            asins = found.asins.slice();
-            if (!asins.length) {
-              return send(200, { ok: false, error: '无头浏览器没找到商品（页面可能被风控/改版）', found: { pages: found.pages, perPage: found.perPage } });
+            httpAsins = await hcListAsins(rawUrl, site, maxPages, maxItems, listMeta);
+          } catch (e) { httpAsins = []; }
+          if (httpAsins.length) {
+            asins = httpAsins.slice();
+            found = { site, pages: listMeta.pagesFetched || maxPages, count: asins.length, perPage: null, source: 'http-list' };
+          } else {
+            try {
+              found = await headlessFinder.findAsins(rawUrl, {
+                maxPages,
+                maxItems,
+                timeoutMs: 25000 });
+              site = (found && found.site) || site;
+              asins = (found && Array.isArray(found.asins)) ? found.asins.slice() : [];
+              if (!asins.length) {
+                return send(200, { ok: false, error: '列表找品未找到商品（HTTP 翻页与无头兜底均为空，可能被风控/改版）', found: { pages: (found && found.pages) || listMeta.pagesFetched || 0, perPage: found && found.perPage } });
+              }
+            } catch (e) {
+              return send(200, { ok: false, error: '找品失败: ' + String((e && e.message) || e).slice(0, 200) });
             }
-          } catch (e) {
-            return send(200, { ok: false, error: '找品失败: ' + String((e && e.message) || e).slice(0, 200) });
           }
         }
 
@@ -20753,119 +22828,66 @@ const opHandler = (req, res) => {
         collectReportWritten = false;
         collectProgress = {
           running: true, mode: 'direct', site: site, step: '准备中', startedAt: Date.now(),
-          total: job.total, done: 0, items: 0, added: 0, bgDone: 0, bgTotal: 0, locale: null };
+          total: job.total, done: 0, items: 0, added: 0, bgDone: 0, bgTotal: j.withBG === true ? job.total : 0, locale: null };
         const setProg = (patch) => { if (collectProgress) Object.assign(collectProgress, patch); };
-        const byAsin = new Map(products.map((x, i) => [x.asin, i]));
         const t0 = Date.now();
 
         (async () => {
           try {
-            const needTitle = [];
-            for (let i = 0; i < asins.length; i += 20) {
-              if (job.stopped) break;
-              const chunk = asins.slice(i, i + 20);
-              job.lastLog = '拉取 ' + (i + 1) + '~' + (i + chunk.length) + '/' + job.total;
-              const rawRes = await zyStandalone.moreAboutAsinRaw(chunk, site, { gapMs: 250, retries: 2, timeoutMs: 25000 })
-                .catch(() => ({ data: {}, failedAsins: chunk }));
-              const rawMap = rawRes.data || {};
-              if (rawRes.failedAsins && rawRes.failedAsins.length) {
-                job.chunkFailed = (job.chunkFailed || 0) + 1;
-                job.lastLog = '分片失败 ' + rawRes.failedAsins.length + ' 条（重试后仍失败）';
-                /* 熔断：连续 3 个分片失败 → 判定被限流/令牌失效，停止并报错，不空转 */
-                if (job.chunkFailed >= 3) {
-                  job.error = '连续 ' + job.chunkFailed + ' 个分片失败（疑似被限流或 token 失效），已停止';
-                  job.stopped = true;
-                  break;
-                }
-              } else {
-                job.chunkFailed = 0;
-              }
-
-              for (const asin of chunk) {
-                job.done++;
-                setProg({ done: job.done, items: job.done, added: job.created, step: '拉取数据 ' + job.done + '/' + job.total });
-                const rec = rawMap[asin];
-                if (!rec) { job.failed++; continue; }
-
-                const idx = byAsin.get(asin);
-                const isNew = idx == null;
-                const it = isNew ? { asin: asin, site: site, source: 'direct-collect', createdAt: now() } : products[idx];
-                const snap = {};
-                for (const k of Object.keys(DC_TRACK)) snap[k] = it[k];
-
-                try {
-                  mergeZyApiRecord(it, rec);
-
-                  /* 价格只认 BuyBox（接口 offers 里唯一有意义的价） */
-                  const offers = Array.isArray(it.offers) ? it.offers : [];
-                  const bb = offers.find((o) => o.buyBox) || offers[0] || null;
-                  if (bb && bb.listing != null && bb.listing > 0) {
-                    it.price = bb.listing;
-                    if (!dcText(it.currency) && bb.currency) it.currency = dcText(bb.currency, 8);
-                  }
-                  if (isNew) it.title = dcText(it.title, 500);   // 新记录标题交给下面批量补
-                  if (withTitle && (!dcText(it.title) || !it.mainImage)) needTitle.push(asin);   // ★ 修复包：缺主图也要补（titlesImages 同时回 title+image）
-
-                  /* ★ 品牌准确性：库里旧值可能是页面误读（实测有把品牌读成 "American Express" 的），
-                   *   智赢库品牌是权威来源 → 冲突时以接口为准，旧值留在 brandPrev 便于追溯。 */
-                  const apiBrand = dcText(rec.Brand, 80);
-                  if (apiBrand && it.brand && apiBrand !== it.brand && !/^(generic|unbranded|unknown)$/i.test(apiBrand)) {
-                    it.brandPrev = it.brand;
-                    it.brand = apiBrand;
-                    it.brandSrc = 'zying-api';
-                    it.brandFixedAt = now();
-                    job.brandFixed = (job.brandFixed || 0) + 1;
-                  }
-
-                  const merged = applyRankFields(it);
-                  products[isNew ? products.length : idx] = merged;
-                  if (isNew) { byAsin.set(asin, products.length - 1); job.created++; }
-                  else if (JSON.stringify(Object.keys(DC_TRACK).map((k) => merged[k])) !== JSON.stringify(Object.keys(DC_TRACK).map((k) => snap[k]))) job.updated++;
-                  else job.unchanged++;
-
-                  for (const [k, label] of Object.entries(DC_TRACK)) {
-                    if (merged[k] != null && snap[k] == null) job.fieldHits[label] = (job.fieldHits[label] || 0) + 1;
-                  }
-                  if (job.samples.length < 8) job.samples.push({ asin: asin, brand: merged.brand || null, bsr: merged.bsrShop == null ? null : merged.bsrShop, price: merged.price == null ? null : merged.price });
-                } catch (e) {
-                  job.failed++;
-                }
-              }
-              if (job.done % 100 === 0) save('products.json', products);   // 每 100 条落一次盘（整份快照，够安全也够省 IO）
+            job.lastLog = 'HTTP 并发采集 0/' + job.total;
+            setProg({ step: 'HTTP 并发采集 0/' + job.total, done: 0, items: 0, added: 0 });
+            const streamRes = await hcStreamCollectAndPersist(asins, site, {
+              source: 'direct-http',
+              withBG: j.withBG === true,
+              concurrency: 6,
+              isStopped: () => !!job.stopped,
+              onProgress: (doneN, totalN, stOut, curAsin) => {
+                job.done = doneN;
+                job.created = stOut.created || 0;
+                job.updated = stOut.updated || 0;
+                job.unchanged = stOut.unchanged || 0;
+                job.failed = stOut.failed || 0;
+                job.bgFilled = stOut.bgChecked || 0;
+                if (stOut.bgSkipReason) job.bgError = stOut.bgSkipReason;
+                job.lastLog = 'HTTP 采集 ' + doneN + '/' + totalN + (curAsin ? (' · ' + curAsin) : '');
+                setProg({
+                  done: doneN,
+                  items: doneN,
+                  added: job.created,
+                  bgDone: stOut.bgChecked || 0,
+                  bgTotal: j.withBG === true ? totalN : 0,
+                  step: 'HTTP 采集 ' + doneN + '/' + totalN,
+                });
+              },
+            });
+            job.done = Math.max(job.done, (streamRes.created || 0) + (streamRes.updated || 0) + (streamRes.failed || 0));
+            job.created = streamRes.created || 0;
+            job.updated = streamRes.updated || 0;
+            job.unchanged = streamRes.unchanged || 0;
+            job.failed = streamRes.failed || 0;
+            job.bgFilled = streamRes.bgChecked || 0;
+            if (streamRes.bgSkipReason) job.bgError = streamRes.bgSkipReason;
+            if (Array.isArray(streamRes.items) && streamRes.items.length) {
+              job.samples = streamRes.items.slice(0, 8).map((x) => ({
+                asin: x.asin,
+                brand: x.brand || null,
+                price: x.price == null ? null : x.price,
+                detailSource: x.detailSource || null,
+              }));
             }
 
-            /* 标题/主图补齐（只补缺，每批 3 条） */
-            if (withTitle && needTitle.length && !job.stopped) {
-              for (let i = 0; i < needTitle.length; i += 3) {
-                if (job.stopped) break;
-                const part = needTitle.slice(i, i + 3);
-                job.lastLog = '补标题 ' + Math.min(i + 3, needTitle.length) + '/' + needTitle.length;
-                const ti = await zyStandalone.titlesImages(part, site).catch(() => ({}));
-                for (const [asin, v] of Object.entries(ti)) {
-                  const idx = byAsin.get(asin);
-                  if (idx == null) continue;
-                  const it = products[idx];
-                  const title = dcText(v && v.title, 500);
-                  if (title && !dcText(it.title)) { it.title = title; job.titlesFetched++; }
-                  const img = dcText(v && v.image, 500);
-                  if (img && !it.mainImage) { it.mainImage = img; if (!it.image) it.image = img; }
-                }
-                await new Promise((r) => setTimeout(r, 80));
-              }
-            }
+            const byAsin = new Map(products.map((x, i) => [x.asin, i]));
 
             /* ★ 2026-11-15 补变体前先把浏览器切到目标站点（配送邮编/国家/货币），保证页面价是站点币种 */
-            if (j.fixLocale !== false) {
+            if (j.fixLocale !== false && !job.stopped) {
               try {
                 const fix = await localeFixHttp(site, { zip: j.zip, currency: j.currency });
                 job.localeFix = (fix && fix.ok) ? { zipUpdated: !!fix.zipUpdated, addrAfter: fix.addrAfter || null, curBefore: fix.curBefore || null, curAfter: fix.curAfter || null } : { error: (fix && fix.error) || '修正失败' };
                 setProg({ locale: { site: String(site).toUpperCase(), zip: fix && fix.addrAfter, cur: (fix && fix.curAfter) || null }, step: '已切站点 ' + String(site).toUpperCase() + ' · ' + ((fix && fix.addrAfter) || '') + ' · ' + ((fix && fix.curAfter) || '') });
               } catch (e) { job.localeFix = { error: String((e && e.message) || e).slice(0, 120) }; }
             }
-            /* ★ 2026-11-15 变体改为【HTTP 逆向】+ 并发 variantConcurrency（默认 2）；
-             *   页面 HTML 取变体清单 + 数据源按 ASIN 补价（不导航页面，失败不影响主数据）
-             */
-            if (j.withVariants !== false) {
+            /* ★ 2026-11-15 变体走统一 HTTP 通道 + 并发 variantConcurrency（默认 2） */
+            if (j.withVariants !== false && !job.stopped) {
               const vLimit = Math.max(1, Math.min(200, Number(j.variantLimit) || 30));
               const vConc = Math.max(1, Math.min(4, Number(j.variantConcurrency) || 2));
               const vTargets = asins.slice(0, vLimit).filter((a) => byAsin.get(a) != null);
@@ -20897,103 +22919,7 @@ const opHandler = (req, res) => {
               };
               await Promise.all(Array.from({ length: Math.min(vConc, Math.max(1, vTargets.length)) }, vWorker));
             }
-            /* ★ 2026-11-15 采集即入库全部店铺可售(BG)：默认开启；
-             *   · 并发 bgConcurrency（默认 3）：纯 HTTP 接口，不需要浏览器
-             *   · 24h 缓存：同商品同店铺在 24h 内测过且覆盖所有当前店铺 → 跳过不重测
-             *   · j.withBG=false 关闭 / j.bgConcurrency 调整 / j.bgCacheH=0 关闭缓存
-             */
-            if (j.withBG === true) {
-              try {
-                const accs = await zyStandalone.accounts();
-                const usable = accs.filter((a) => a.usable);
-                const aids = usable.map((a) => a.id);
-                const wantAbbrs = usable.map((a) => String(a.abbr || '').toUpperCase()).filter(Boolean);
-                /* ★ 2026-11-19 无上限：不传 bgLimit = 本轮每个商品都测 */
-                const bgLimit = (j.bgLimit == null) ? 0 : Math.max(0, Math.min(5000, Number(j.bgLimit) || 0));
-                const conc = Math.max(1, Math.min(6, Number(j.bgConcurrency) || 3));
-                const cacheH = j.bgCacheH == null ? 24 : Math.max(0, Number(j.bgCacheH));
-                const RANK = { OK: 0, APPROVAL_REQUIRED: 1, NOT_ELIGIBLE: 2, ASIN_NOT_FOUND: 3, ERROR: 4 };
-                let targets = (bgLimit > 0 ? asins.slice(0, bgLimit) : asins.slice()).filter((a) => byAsin.get(a) != null);
-                /* 缓存跳过 */
-                let skipped = 0;
-                if (cacheH > 0 && wantAbbrs.length) {
-                  const cut = Date.now() - cacheH * 3600e3;
-                  targets = targets.filter((a) => {
-                    const idx = byAsin.get(a);
-                    if (idx == null) return false;
-                    const it = products[idx];
-                    const t = it.bgCheckedAt ? Date.parse(String(it.bgCheckedAt).replace(' ', 'T')) : NaN;
-                    const by = it.bgByAccount || {};
-                    const cover = wantAbbrs.every((ab) => by[ab] && by[ab].status);
-                    if (cover && isFinite(t) && t >= cut) { skipped++; return false; }
-                    return true;
-                  });
-                }
-                job.bgSkipped = skipped;
-                if (skipped) job.lastLog = 'BG 跳过缓存 ' + skipped + ' 条';
-                setProg({ step: 'BG 检测 0/' + targets.length + (skipped ? ('（缓存跳过 ' + skipped + '）') : ''), bgDone: 0, bgTotal: targets.length });
-                if (!aids.length) {
-                  job.bgError = '没有可用店铺账号';
-                } else {
-                  let cursor = 0, done = 0;
-                  const worker = async () => {
-                    while (true) {
-                      if (job.stopped) return;
-                      const k = cursor++;
-                      if (k >= targets.length) return;
-                      const asin = targets[k];
-                      try {
-                        let results = await zyStandalone.bgProbeMulti(asin, aids);
-        const errAids = Array.isArray(results) ? results.filter((r) => r && r.status === 'ERROR' && r.aid).map((r) => String(r.aid)) : [];
-        if (errAids.length) {
-          await new Promise((r) => setTimeout(r, 350));
-          try {
-            const retryRes = await zyStandalone.bgProbeMulti(asin, errAids);
-            if (Array.isArray(retryRes) && retryRes.length) {
-              const retryMap = new Map(retryRes.map((r) => [String(r.abbr || r.aid || '').toUpperCase(), r]));
-              results = results.map((r) => {
-                if (r && r.status === 'ERROR') {
-                  const hit = retryMap.get(String(r.abbr || r.aid || '').toUpperCase());
-                  if (hit && hit.status !== 'ERROR') return hit;
-                }
-                return r;
-              });
-            }
-          } catch (_) {}
-        }
-                        const idx = byAsin.get(asin);
-                        if (idx != null && results.length) {
-                          const it = products[idx];
-                          const by = Object.assign({}, it.bgByAccount || {});
-                          const at = now();
-                          let best = null;
-                          for (const r of results) {
-                            const ab = String(r.abbr || '').toUpperCase();
-                            if (!ab) continue;
-                            by[ab] = { status: r.status, at: at, name: r.name || null, aid: r.aid || null };
-                            if (!best || (RANK[r.status] == null ? 9 : RANK[r.status]) < (RANK[best.status] == null ? 9 : RANK[best.status])) best = r;
-                          }
-                          it.bgByAccount = by;
-                          if (best) { it.bgStatus = best.status; it.bgAbbr = String(best.abbr || '').toUpperCase() || null; it.bgAccount = best.name || null; it.bgAid = best.aid || null; }
-                          it.bgCheckedAt = at;
-                          products[idx] = it;
-                          job.bgFilled = (job.bgFilled || 0) + 1;
-                        }
-                      } catch (e) { job.bgError = String((e && e.message) || e).slice(0, 140); }
-                      done++;
-                      job.lastLog = 'BG ' + done + '/' + targets.length + (skipped ? ('（跳过 ' + skipped + '）') : '');
-                      setProg({ step: 'BG 检测 ' + done + '/' + targets.length, bgDone: done, bgTotal: targets.length });
-                      await new Promise((r) => setTimeout(r, 60));
-                    }
-                  };
-                  await Promise.all(Array.from({ length: Math.min(conc, Math.max(1, targets.length)) }, worker));
-                  if (job.bgFilled % 25 !== 0) save('products.json', products);
-                }
-              } catch (e) { job.bgError = String((e && e.message) || e).slice(0, 140); }
-            }
-            /* ★ 2026-11-22 采集后流水线: 分类可售(按店铺) → 只对可售站点取 配送/排名/跟卖(智赢库)
-             *   默认开启; withBG=true 时上面的快路径已测过 BG, 这里命中 24h 缓存不会重复请求。 */
-            if (j.post !== false && j.withBG !== false) {
+            if (j.post !== false && j.withBG === true) {
               try { job.post = enqueuePostCollect(asins, { label: '直连采集', mode: 'direct', site: site }); } catch (eP) {}
             }
             save('products.json', products);
@@ -21480,6 +23406,37 @@ const opHandler = (req, res) => {
       }
 
       if ((p === '/api/collect/shop-links' || p === '/api/collect/links') && req.method === 'POST') {
+        /* ★ 2026-12-16 云端采集节点无缝分流：显式传 executor:'cloud' 或 useCloud:true 时交给远端 6 国采集服务 */
+        const __wantCloud = String(j.executor || '').trim().toLowerCase() === 'cloud'
+          || j.useCloud === true || j.useCloud === 1 || j.useCloud === '1';
+        if (__wantCloud) {
+          const __cloudCfg = cloudCollector.getConfig();
+          if (!__cloudCfg.configured) {
+            return send(400, {
+              ok: false,
+              error: '云端采集节点尚未配置，请先在「设置 → 云端采集节点」填写服务地址与访问密钥',
+            });
+          }
+          if (!__cloudCfg.enabled) {
+            return send(400, {
+              ok: false,
+              error: '云端采集节点未启用，请先在「设置 → 云端采集节点」开启「启用云端采集节点」开关',
+            });
+          }
+          const __cr = await startCloudCollectJob(j, { progressAlreadyBegun: true });
+          if (!__cr.ok) return send(__cr.statusCode || 400, __cr);
+          return send(200, Object.assign({
+            ok: true,
+            started: true,
+            executor: 'cloud',
+            mode: 'links',
+            transport: 'cloud',
+            shopPages: Math.min(200, Math.max(1, Number(j.shopPages != null ? j.shopPages : (j.maxPages != null ? j.maxPages : 1)) || 1)),
+            brandPages: Math.min(50, Math.max(1, Number(j.brandPages) || 1)),
+            collectBrands: j.collectBrands === true || j.collectBrands === 1 || j.collectBrands === '1',
+            note: '云端 6 国采集任务已提交（任务 ' + __cr.jobId + '；进度: /api/collect/progress，结果: /api/collect/links-result）',
+          }, __cr));
+        }
         /* ★ 2026-11-15 默认改走 HTTP 通道；transport:'cdp' 回退老路径 */
         if (String(j.transport || 'http') !== 'cdp') {
           const __t0 = Date.now();
@@ -24618,10 +26575,10 @@ if (require.main === module) {
   });
   process.on('unhandledRejection', (e) => { if (!__isBenign(e)) { __logCrash('unhandledRejection', e); __lifeLog('UNHANDLED-REJECTION', (e && e.code) || '') } });
   __lifeLog('START');
-  // 退出兜底: 攒批中的数据不会丢(正常退出 / Ctrl+C / 被 taskkill 前)
-  process.on('exit', (code) => { try { __lifeLog('EXIT', 'code=' + code) } catch (e) {} flushAllOnExit(null); try { productsDb.close() } catch (e) {} });
-  /* ★ 2026-12-07 修(P1-1): 事件循环将空时再兜一次 —— 保证攒批数据落盘、SQLite 句柄释放。 */
-  try { process.on('beforeExit', () => { try { flushAllOnExit('beforeExit') } catch (e) {} try { productsDb.close() } catch (e) {} }); } catch (e) {}
+  // 退出兜底: 攒批中的数据不会丢(正常退出 / Ctrl+C / 被 taskkill 前) + 释放 keepAlive 连接池
+  process.on('exit', (code) => { try { __lifeLog('EXIT', 'code=' + code) } catch (e) {} flushAllOnExit(null); destroyHttpAgents(); try { productsDb.close() } catch (e) {} });
+  /* ★ 2026-12-07 修(P1-1): 事件循环将空时再兜一次 —— 保证攒批数据落盘、SQLite 句柄与空闲 socket 释放。 */
+  try { process.on('beforeExit', () => { try { flushAllOnExit('beforeExit') } catch (e) {} destroyHttpAgents(); try { productsDb.close() } catch (e) {} }); } catch (e) {}
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     // ★ 2026-09-26: 记下到底是哪个信号 —— 之前 ERP 曾"干净地退出(code=0)", 但不知道谁发的信号。
     //   Windows 上关控制台窗口/父进程退出都可能送来 SIGHUP/SIGINT, 一送就走, 太脆。
@@ -24630,7 +26587,8 @@ if (require.main === module) {
       process.on(sig, () => {
         __lifeLog('SIGNAL', sig + (sig === 'SIGINT' ? ' (Ctrl+C, 按约定退出)' : ' (忽略, 保持服务在线)'));
         try { flushAllOnExit(sig) } catch (e) {}
-        if (sig === 'SIGINT') { try { productsDb.close() } catch (e) {} process.exit(0); }
+        if (sig === 'SIGTERM') { try { if (spApi && typeof spApi.destroyAgent === 'function') spApi.destroyAgent(); if (cloudCollector && typeof cloudCollector.destroyAgent === 'function') cloudCollector.destroyAgent(); } catch (_) {} }
+        if (sig === 'SIGINT') { destroyHttpAgents(); try { if (spApi && typeof spApi.destroyAgent === 'function') spApi.destroyAgent(); if (cloudCollector && typeof cloudCollector.destroyAgent === 'function') cloudCollector.destroyAgent(); stopAllCloudPollers(); } catch (_) {} try { productsDb.close() } catch (e) {} process.exit(0); }
       });
     } catch (e) { /* Windows 部分信号不支持 */ }
   }
@@ -24661,5 +26619,5 @@ if (require.main === module) {
   });
 } else {
   // 被测试 require 时: 不启动服务器, 仅导出纯函数供 node:test 使用
-  module.exports = { classifyAodFailure, aodFailReason, classifyShopPageFailure, shopFailReason, sellersFromProduct, toAodUrl, preFilterByList, parseTmCountries, parseFirstAvailable, applyCollectFilter, buildCollectFilter, itemMatchesBadge, siteToHostSuffix, normFilter, filterToQuery, canonicalToCollectFilter, legacyToCanonical, filterActiveCount, filterDescCanonical, describeCollectFilter, buildReportFilterSummary, rngRange, parseGoodPrice, goodUrlKey, ensureGoodShape, goodCostVsPrice, computeProfit, referralRateFor, taxForSite, normBrandName, sameBrand, mergePanelInto, cdpBrandBatch, parseShopLinkMeta, hcFetchListPages, hcCollectMode, updateRateState, hcRateState, getOrInitRateState, withSiteHttpSlot, hcSiteLocks, shouldClearCollectProgressOnSend, classifyBgSkipReason, buildBgSummary, linkJobs, cdpConnect, fetchAndParseDetailHttp, hcDetailCache, hcProtectedTabIds, checkAndCleanStaleCollect, closeProductsDb: () => { try { productsDb.close(); } catch (_) {} } };
+  module.exports = { get spApi() { return spApi; }, setSpApiClient: (c) => { spApi = c || require('./sp-api.js'); _bgAccCache = { at: 0, list: null }; }, get cloudCollector() { return cloudCollector; }, setCloudCollector: (c) => { stopAllCloudPollers(); cloudCollector = c || require('./cloud-collector.js'); }, ingestCloudItems, startCloudCollectJob, syncCloudJobCursor, scheduleCloudJobPoll, withCloudJobLock, listCloudJobs, stopAllCloudPollers, activeCloudPollers, cloudJobLocks, getCollectProgress: () => collectProgress, hasSpApiBg, runPostCollect, enqueuePostCollect, opHandler, getProducts: () => products, rebuildProductIndex, ensureZyBgAccounts, ensureZyBgAccountsLegacy, bgProbeMultiUnified, bgCheckUnified, siteOfAbbrCode, classifyAodFailure, aodFailReason, classifyShopPageFailure, shopFailReason, sellersFromProduct, toAodUrl, preFilterByList, parseTmCountries, parseFirstAvailable, applyCollectFilter, buildCollectFilter, itemMatchesBadge, siteToHostSuffix, normFilter, filterToQuery, canonicalToCollectFilter, legacyToCanonical, filterActiveCount, filterDescCanonical, describeCollectFilter, buildReportFilterSummary, rngRange, parseGoodPrice, goodUrlKey, ensureGoodShape, goodCostVsPrice, computeProfit, referralRateFor, taxForSite, normBrandName, sameBrand, mergePanelInto, cdpBrandBatch, parseShopLinkMeta, hcFetchListPages, hcCollectMode, hcStreamCollectAndPersist, hcFetchViaChromeTab, hcTabPool, hcCdpCircuitUntil, HC_CDP_EVAL_TIMEOUT_MS, hcNodeHttpGet, hcHttpsAgent, hcHttpAgent, destroyHttpAgents, isSpriteModeEnabled, updateRateState, hcRateState, getOrInitRateState, withSiteHttpSlot, hcSiteLocks, shouldClearCollectProgressOnSend, classifyBgSkipReason, buildBgSummary, linkJobs, cdpConnect, fetchAndParseDetailHttp, hcDetailCache, hcProtectedTabIds, checkAndCleanStaleCollect, closeProductsDb: () => { destroyHttpAgents(); try { productsDb.close(); } catch (_) {} } };
 }

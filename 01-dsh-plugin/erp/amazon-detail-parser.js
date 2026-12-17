@@ -14,6 +14,8 @@ const SITE_CURRENCY = {
   ca: 'CAD', au: 'AUD', jp: 'JPY', sg: 'SGD', ae: 'AED', sa: 'SAR', mx: 'MXN', br: 'BRL', in: 'INR'
 };
 
+const DOLLAR_CURRENCIES = new Set(['USD', 'CAD', 'AUD', 'SGD', 'MXN', 'HKD', 'TWD', 'BRL']);
+
 function decodeHtml(str) {
   if (!str) return '';
   return String(str)
@@ -78,13 +80,23 @@ function parseLocaleInt(raw) {
 
 function detectCurrency(text, site) {
   const s = String(text || '');
-  if (/£|GBP/i.test(s)) return 'GBP';
-  if (/€|EUR/i.test(s)) return 'EUR';
-  if (/¥|￥|JPY/i.test(s)) return 'JPY';
-  if (/CA\$|CAD/i.test(s)) return 'CAD';
-  if (/AU\$|A\$|AUD/i.test(s)) return 'AUD';
-  if (/\$|USD/i.test(s)) return SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD';
-  return SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD';
+  const st = String(site || '').toLowerCase();
+  if (/(?:^|[^A-Za-z])(?:CNY|RMB)(?![A-Za-z])|CN[¥￥]|人民币/i.test(s)) return 'CNY';
+  if (/(?:^|[^A-Za-z])USD(?![A-Za-z])|(?:^|[^A-Za-z])US\$/i.test(s)) return 'USD';
+  if (/(?:^|[^A-Za-z])GBP(?![A-Za-z])|£/i.test(s)) return 'GBP';
+  if (/(?:^|[^A-Za-z])EUR(?![A-Za-z])|€/i.test(s)) return 'EUR';
+  if (/(?:^|[^A-Za-z])AUD(?![A-Za-z])|(?:^|[^A-Za-z])AU?\$/i.test(s)) return 'AUD';
+  if (/(?:^|[^A-Za-z])CAD(?![A-Za-z])|(?:^|[^A-Za-z])CA\$/i.test(s)) return 'CAD';
+  if (/(?:^|[^A-Za-z])HKD(?![A-Za-z])|(?:^|[^A-Za-z])HK\$/i.test(s)) return 'HKD';
+  if (/(?:^|[^A-Za-z])TWD(?![A-Za-z])|(?:^|[^A-Za-z])NT\$/i.test(s)) return 'TWD';
+  if (/(?:^|[^A-Za-z])SGD(?![A-Za-z])|(?:^|[^A-Za-z])S\$/i.test(s)) return 'SGD';
+  if (/(?:^|[^A-Za-z])JPY(?![A-Za-z])/i.test(s)) return 'JPY';
+  if (/(?:^|[^A-Za-z])SEK(?![A-Za-z])/i.test(s)) return 'SEK';
+  if (/(?:^|[^A-Za-z])PLN(?![A-Za-z])|zł/i.test(s)) return 'PLN';
+  // CN¥ / CNY 已在首行判为 CNY；裸 ¥/￥ 在 jp 站或无显式 CNY 时按现有符号推断判 JPY
+  if (/[¥￥]/.test(s)) return 'JPY';
+  if (/\$/.test(s)) return DOLLAR_CURRENCIES.has(SITE_CURRENCY[st]) ? SITE_CURRENCY[st] : 'USD';
+  return SITE_CURRENCY[st] || 'USD';
 }
 
 function parseWeightGrams(raw) {
@@ -147,33 +159,59 @@ function extractMainImage(html) {
 }
 
 function extractBrand(html, detailMap) {
+  const dm = detailMap || {};
   const byline = html.match(/<a[^>]*id=["']bylineInfo["'][^>]*>([\s\S]*?)<\/a>/i)
     || html.match(/<span[^>]*id=["']bylineInfo["'][^>]*>([\s\S]*?)<\/span>/i);
   if (byline) {
     let b = cleanText(byline[1]);
-    b = b
-      .replace(/^Visit the\s+/i, '')
-      .replace(/\s+Store$/i, '')
-      .replace(/^Brand:\s*/i, '')
-      .replace(/^Besuchen Sie den\s+/i, '')
-      .replace(/-Store$/i, '')
-      .replace(/^Marke:\s*/i, '')
-      .replace(/^Visiter la boutique\s+/i, '')
-      .replace(/^Marque\s*:\s*/i, '')
-      .replace(/^Visita la tienda de\s+/i, '')
-      .replace(/^Marca\s*:\s*/i, '')
-      .replace(/^Visita lo Store di\s+/i, '')
-      .replace(/^ブランド:\s*/i, '')
-      .trim();
+    const storePrefixRe = /^(?:Visit the\s+|Besuche(?:n\s+Sie)?\s+den\s+|Visite[rz]\s+la\s+boutique\s+|Visita\s+la\s+tienda\s+de\s+|Visita\s+lo\s+Store\s+di\s+|Bezoek\s+de\s+)/i;
+    if (storePrefixRe.test(b)) {
+      b = b
+        .replace(storePrefixRe, '')
+        .replace(/(?:\s*-\s*Store|\s+Store|\s+Shop)$/i, '')
+        .trim();
+    } else {
+      b = b
+        .replace(/^Brand:\s*/i, '')
+        .replace(/^Marke:\s*/i, '')
+        .replace(/^Marque\s*:\s*/i, '')
+        .replace(/^Marca\s*:\s*/i, '')
+        .replace(/^Merk\s*:\s*/i, '')
+        .replace(/^ブランド\s*[:：]\s*/i, '')
+        .replace(/のストアを表示$/, '')
+        .trim();
+    }
     if (b) return b;
   }
   for (const k of ['brand', 'marke', 'marque', 'marca', 'ブランド', 'manufacturer']) {
-    if (detailMap[k]) return detailMap[k];
+    if (dm[k]) return dm[k];
   }
   return null;
 }
 
+function finalizePriceResult(val, detectedCurrency, site) {
+  const st = String(site || '').toLowerCase();
+  const expectedCurrency = SITE_CURRENCY[st] || 'USD';
+  const actualCurrency = detectedCurrency || expectedCurrency;
+  if (SITE_CURRENCY[st] && actualCurrency !== expectedCurrency) {
+    return {
+      price: null,
+      currency: expectedCurrency,
+      rawCurrency: actualCurrency,
+      rawPrice: val,
+      currencyMismatch: true
+    };
+  }
+  return {
+    price: val,
+    currency: actualCurrency,
+    currencyMismatch: false
+  };
+}
+
 function extractPrice(html, site) {
+  const st = String(site || '').toLowerCase();
+  const defaultCurrency = SITE_CURRENCY[st] || 'USD';
   /* ★ 2026-12-12 首选 Amazon 自己的无障碍价格标签（完整带小数，如 "£19.99"）：
    *   页面结构变体多（a-price-whole 里嵌 a-price-decimal、fraction 可能缺失），
    *   这个标签最稳定，先取它。 */
@@ -181,9 +219,9 @@ function extractPrice(html, site) {
   if (apexLbl) {
     const txt = cleanText(apexLbl[1]);
     /* 标签里可能带 "with 15 percent savings" 之类的附加数字 → 只取第一个价格形态的数字 */
-    const numM = txt.match(/[0-9]+(?:[.,][0-9]{1,2})?/);
+    const numM = txt.match(/[0-9]+(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?/);
     const v = parseLocaleNumber(numM ? numM[0] : txt);
-    if (v != null && v > 0) return { price: v, currency: detectCurrency(txt, site) };
+    if (v != null && v > 0) return finalizePriceResult(v, detectCurrency(txt, site), site);
   }
   const blockIds = [
     'corePriceDisplay_desktop_feature_div',
@@ -206,7 +244,7 @@ function extractPrice(html, site) {
       const txt = cleanText(rawSpan.replace(/^<span[^>]*>/i, '').replace(/<\/span>$/i, ''));
       const val = parseLocaleNumber(txt);
       if (val != null && val > 0) {
-        return { price: val, currency: detectCurrency(txt, site) };
+        return finalizePriceResult(val, detectCurrency(txt, site), site);
       }
     }
     const whole = slice.match(/<span[^>]*class=["'][^"']*a-price-whole[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
@@ -217,7 +255,7 @@ function extractPrice(html, site) {
       const f = cleanText(frac[1]).replace(/[^\d]/g, '');
       const val = parseFloat(`${w}.${f || '00'}`);
       if (Number.isFinite(val) && val > 0) {
-        return { price: val, currency: detectCurrency(sym ? cleanText(sym[1]) : '', site) };
+        return finalizePriceResult(val, detectCurrency(sym ? cleanText(sym[1]) : '', site), site);
       }
     }
     /* 只有 whole 没有 fraction：再看 a-price 整块的可见文本（例如 "12.99" 在一个 span 里） */
@@ -226,7 +264,7 @@ function extractPrice(html, site) {
       const rawTxt = cleanText(priceBlock ? priceBlock[1] : whole[1]);
       const val2 = parseLocaleNumber(rawTxt);
       if (val2 != null && val2 > 0) {
-        return { price: val2, currency: detectCurrency(sym ? cleanText(sym[1]) : rawTxt, site) };
+        return finalizePriceResult(val2, detectCurrency(sym ? cleanText(sym[1]) : rawTxt, site), site);
       }
     }
   }
@@ -235,7 +273,7 @@ function extractPrice(html, site) {
   const availSlice = outOfStockIdx >= 0 ? cleanText(html.slice(outOfStockIdx, outOfStockIdx + 800)) : '';
   const isUnavailable = /currently unavailable|out of stock|derzeit nicht verfügbar|nicht auf lager|actuellement indisponible|en rupture|attualmente non disponibile|non disponibile|no disponible|niet op voorraad/i.test(availSlice);
   if (isUnavailable) {
-    return { price: null, currency: SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD' };
+    return { price: null, currency: defaultCurrency, currencyMismatch: false };
   }
   /* ★ 2026-11-28 兜底: twister 隐藏价格 / 限定 BuyBox 区域 JSON priceAmount / 跟卖最低价 (olp_feature_div) */
   const twister = html.match(/id=["']twister-plus-price-data-price["'][^>]*value=["']([0-9.,]+)["']/i);
@@ -243,7 +281,7 @@ function extractPrice(html, site) {
     const val = parseLocaleNumber(twister[1]);
     if (val != null && val > 0) {
       const unit = html.match(/id=["']twister-plus-price-data-price-unit["'][^>]*value=["']([^"']+)["']/i);
-      return { price: val, currency: detectCurrency(unit ? unit[1] : '', site) };
+      return finalizePriceResult(val, detectCurrency(unit ? unit[1] : '', site), site);
     }
   }
   const bbIdx = html.indexOf('id="twister-plus-inline-twister-card"') >= 0
@@ -256,37 +294,28 @@ function extractPrice(html, site) {
       const val = parseLocaleNumber(jsonAmt[1]);
       if (val != null && val > 0) {
         const curM = bbSlice.match(/"currencyCode"\s*:\s*"([A-Z]{3})"/);
-        return { price: val, currency: (curM && curM[1]) || (SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD') };
+        return finalizePriceResult(val, curM ? curM[1].toUpperCase() : defaultCurrency, site);
       }
     }
   }
   const olpIdx = html.indexOf('id="olp_feature_div"') >= 0 ? html.indexOf('id="olp_feature_div"') : html.indexOf("id='olp_feature_div'");
   if (olpIdx >= 0) {
     const olpSlice = cleanText(html.slice(olpIdx, olpIdx + 1500));
-    const olpM = olpSlice.match(/([£€$¥]|EUR|GBP|USD|AUD|CAD|JPY)\s*([0-9]+(?:[.,][0-9]{1,2})?)|([0-9]+(?:[.,][0-9]{1,2})?)\s*([£€$¥]|EUR|GBP|USD|AUD|CAD|JPY)/);
+    const olpM = olpSlice.match(/(CN[¥￥]|US\$|CA\$|AU?\$|HK\$|NT\$|S\$|[£€$¥￥]|(?:CNY|RMB|EUR|GBP|USD|AUD|CAD|JPY|HKD|TWD|SGD|SEK|PLN)(?![A-Za-z]))\s*([0-9]+(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?)|([0-9]+(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*(CN[¥￥]|US\$|CA\$|AU?\$|HK\$|NT\$|S\$|[£€$¥￥]|(?:CNY|RMB|EUR|GBP|USD|AUD|CAD|JPY|HKD|TWD|SGD|SEK|PLN)(?![A-Za-z]))/i);
     if (olpM) {
       const numStr = olpM[2] || olpM[3];
       const symStr = olpM[1] || olpM[4] || '';
       const val = parseLocaleNumber(numStr);
-      if (val != null && val > 0) return { price: val, currency: detectCurrency(symStr, site) };
+      if (val != null && val > 0) return finalizePriceResult(val, detectCurrency(symStr, site), site);
     }
   }
-  return { price: null, currency: SITE_CURRENCY[String(site || '').toLowerCase()] || 'USD' };
+  return { price: null, currency: defaultCurrency, currencyMismatch: false };
 }
 
 function extractRatingAndReviews(html) {
   let rating = null;
   let reviews = null;
-  const acrPop = html.match(/<span[^>]*id=["']acrPopover["'][^>]*title=["']([^"']+)["']/i)
-    || html.match(/<i[^>]*class=["'][^"']*a-icon-star[^"']*["'][^>]*>\s*<span[^>]*class=["']a-icon-alt["'][^>]*>([\s\S]*?)<\/span>/i);
-  if (acrPop) {
-    const txt = cleanText(acrPop[1]);
-    const m = txt.match(/(\d+(?:[.,]\d+)?)/);
-    if (m) {
-      const r = parseLocaleNumber(m[1]);
-      if (r != null && r > 0 && r <= 5) rating = r;
-    }
-  }
+
   const revMatch = html.match(/<span[^>]*id=["']acrCustomerReviewText["'][^>]*>([\s\S]*?)<\/span>/i)
     || html.match(/<span[^>]*data-hook=["']total-review-count["'][^>]*>([\s\S]*?)<\/span>/i)
     || html.match(/id=["']acrCustomerReviewLink["'][^>]*aria-label=["']([^"']+)["']/i)
@@ -295,6 +324,53 @@ function extractRatingAndReviews(html) {
     const n = parseLocaleInt(cleanText(revMatch[1]));
     if (n != null && n >= 0) reviews = n;
   }
+
+  // ★ 2026-12-13 修：0 评新品直接返回 rating=null，避免任何星标污染
+  if (reviews === 0) {
+    return { rating: null, reviews: 0 };
+  }
+
+  const parseStarVal = (raw) => {
+    const txt = cleanText(raw);
+    const m = txt.match(/(\d+(?:[.,]\d+)?)/);
+    if (!m) return null;
+    const r = parseLocaleNumber(m[1]);
+    return (r != null && r > 0 && r <= 5) ? r : null;
+  };
+
+  // 1) 主头部 acrPopover 标签的 title 属性（兼容 id/title 任意顺序）
+  const popTag = html.match(/<span\b[^>]*\bid=["']acrPopover["'][^>]*>/i);
+  if (popTag) {
+    const titleM = popTag[0].match(/\btitle=["']([^"']+)["']/i);
+    if (titleM) {
+      const r = parseStarVal(titleM[1]);
+      if (r != null) rating = r;
+    }
+  }
+
+  // 2) 严格限定在主评价区切片内匹配星标，严禁对整页 HTML 做 a-icon-star 全局匹配
+  if (rating == null) {
+    const regionSpecs = [
+      { re: /\bid=["']acrPopover["']/i, len: 1500 },
+      { re: /\bid=["']averageCustomerReviews["']/i, len: 3000 },
+      { re: /\bid=["']cm_cr_dp_d_rating_histogram["']/i, len: 3000 }
+    ];
+    for (const spec of regionSpecs) {
+      const mIdx = html.search(spec.re);
+      if (mIdx < 0) continue;
+      const slice = html.slice(mIdx, mIdx + spec.len);
+      const starM = slice.match(/<i[^>]*class=["'][^"']*a-icon-star[^"']*["'][^>]*>\s*<span[^>]*class=["']a-icon-alt["'][^>]*>([\s\S]*?)<\/span>/i)
+        || slice.match(/<span[^>]*data-hook=["']rating-out-of-text["'][^>]*>([\s\S]*?)<\/span>/i);
+      if (starM) {
+        const r = parseStarVal(starM[1]);
+        if (r != null) {
+          rating = r;
+          break;
+        }
+      }
+    }
+  }
+
   return { rating, reviews };
 }
 
@@ -500,7 +576,8 @@ function parseDetailHtml(html, asin, site) {
 
   const detailMap = extractDetailMap(html);
   const brand = extractBrand(html, detailMap);
-  const { price, currency } = extractPrice(html, site);
+  const priceInfo = extractPrice(html, site);
+  const { price, currency } = priceInfo;
   const { rating, reviews } = extractRatingAndReviews(html);
   const bsr = extractBsr(html);
   const { weight, dims } = extractWeightAndDims(detailMap);
@@ -526,6 +603,11 @@ function parseDetailHtml(html, asin, site) {
     brand: brand || null,
     price,
     currency,
+    currencyMismatch: Boolean(priceInfo.currencyMismatch),
+    ...(priceInfo.currencyMismatch ? {
+      rawCurrency: priceInfo.rawCurrency,
+      rawPrice: priceInfo.rawPrice
+    } : {}),
     unavailable,
     rating,
     reviews,
@@ -559,4 +641,13 @@ function parseDetailHtml(html, asin, site) {
   return detach(result);
 }
 
-module.exports = { parseDetailHtml, parseWeightGrams, parseLocaleNumber };
+module.exports = {
+  parseDetailHtml,
+  parseWeightGrams,
+  parseLocaleNumber,
+  detectCurrency,
+  extractPrice,
+  extractBrand,
+  extractRatingAndReviews,
+  SITE_CURRENCY
+};

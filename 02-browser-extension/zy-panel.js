@@ -486,7 +486,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         });
         var allSites6 = ['uk', 'de', 'fr', 'it', 'es', 'au'];
         if (asin) {
-          erp('GET', '/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + allSites6.join(',') + '&fresh=1').then(function (j) {
+          erp('GET', '/api/zy/asin-sites?asin=' + encodeURIComponent(asin) + '&sites=' + allSites6.join(',') + '&fresh=1' + (manual === true ? '&nocache=1' : '')).then(function (j) {
             if (j && j.ok) { S.siteStats = j.items || {}; if (!S.bgSiteStats) S.bgSiteStats = j.items || {}; render(); }
           }).catch(function () {});
         }
@@ -640,7 +640,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
   }
 
   /* ---------- BG 多店检测（用授权店铺账号查该 ASIN 能否销售） ---------- */
-  function loadBg() {
+  function loadBg(manual) {
     send('ZY_ACCOUNTS', {}, function (acc) {
       S.accounts = (acc && acc.accounts) || [];
       /* 不带 sites：查全部授权店铺（含其他站点），这样 BG 能看到所有站点结果 */
@@ -652,7 +652,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       try {
         (function () {
           var S6 = ['uk', 'de', 'fr', 'it', 'es', 'au'];
-          erp('GET', '/api/zy/asin-sites?asin=' + encodeURIComponent(S.asin) + '&sites=' + S6.join(',') + '&fresh=1').then(function (j3) {
+          erp('GET', '/api/zy/asin-sites?asin=' + encodeURIComponent(S.asin) + '&sites=' + S6.join(',') + '&fresh=1' + (manual === true ? '&nocache=1' : '')).then(function (j3) {
             if (j3 && j3.ok) { S.bgSiteStats = j3.items || {}; render(); }
           }).catch(function () {});
           erp('GET', '/api/ifast/asin-status?asin=' + encodeURIComponent(S.asin)).then(function (j4) {
