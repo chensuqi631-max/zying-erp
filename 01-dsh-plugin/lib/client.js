@@ -3553,9 +3553,9 @@ comp ? h('div', { className: 'zyp-card' },
             '也可以直接点某张卡片上的「补采」按钮, 只补那一个。']);
           return;
         }
-        setModal2({ title: '全量补采 ' + list.length + ' 个商品', rows: [
-          '将对 ' + list.length + ' 个商品后台并发补采全部数据（支持大批量不超时）:',
-          '① 6 国卖家精灵（DE/FR/IT/ES/UK/AU 排名 / 配送 / 价格 / 品牌 / 月销 / 评分评论）',
+        setModal2({ title: '补采 ' + list.length + ' 个商品', rows: [
+          '将对 ' + list.length + ' 个商品后台并发补采（支持大批量不超时）:',
+          '① 6 国数据（DE/FR/IT/ES/UK/AU 排名 / 配送 / 价格 / 品牌 / 评分评论），约 6 秒/个',
           '② 网页详情兜底（缺失排名/价格/配送/重量尺寸/主卖家自动补齐）',
           '③ 全部智赢店铺 BG 可售检测，单品完成后立即写入 SQLite',
         ], onOk: function () {
@@ -3571,7 +3571,7 @@ comp ? h('div', { className: 'zyp-card' },
             }
             const out = [
               '① 更新入库: ' + ((j.updated || 0) + (j.created || 0)) + '/' + (j.total || list.length) + ' 个 · 失败 ' + (j.failed || 0) + ' · 耗时 ' + (j.elapsedSec || 0) + 's',
-              '② 数据源命中: 卖家精灵 6 国 ' + (j.spriteHit || 0) + ' 个 · 网页详情兜底 ' + (j.detailHit || 0) + ' 个',
+              '② 数据源命中: 6 国 HTTP ' + ((j.enrichSiteHit != null) ? j.enrichSiteHit : (j.detailHit || 0)) + ' 站次 · 网页详情 ' + (j.detailHit || 0) + ' 个',
               '③ BG 检测: ' + (j.bgChecked || 0) + ' 个（可售 ' + (j.bgSellable || 0) + ' 个）' + (j.bgSkippedNoAccount ? ' · ⚠ 智赢账号未就绪' : ''),
             ];
             if (j.spriteExpired) out.push('⚠️ 卖家精灵 Token 已失效（本次已自动走网页详情兜底，请在「⚙️ 设置」重新获取 Token）');

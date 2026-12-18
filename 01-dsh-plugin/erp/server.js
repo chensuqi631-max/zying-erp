@@ -18665,7 +18665,7 @@ const opHandler = (req, res) => {
             let totalDone = 0;
             const agg = {
               total: pairs.length, updated: 0, created: 0, failed: 0,
-              spriteHit: 0, detailHit: 0, bgChecked: 0, bgSellable: 0,
+              spriteHit: 0, detailHit: 0, bgChecked: 0, bgSellable: 0, enrichSiteHit: 0, enrichSiteMiss: 0,
               bgSkippedNoAccount: false, spriteExpired: false, spriteError: null,
               via: null,
               perf: { mode: null, concurrency: 0, total: pairs.length, spriteHit: 0, detailFallback: 0, detailHit: 0, detailErrors: 0, detailSources: {}, msDetail: 0, msTotal: 0 },
@@ -18680,6 +18680,8 @@ const opHandler = (req, res) => {
                 keepSellableOnly: false,
                 fetchDetail: true,
                 forceDetailIfMissingCore: true,
+                /* ★ 2026-12-18 商品管理「一键补采」点击即补齐 6 国全部数据（除非请求显式传 enrichSites 关闭） */
+                enrichSites: j.enrichSites !== undefined ? j.enrichSites : ['uk', 'de', 'fr', 'it', 'es', 'au'],
                 concurrency: Math.min(8, Math.max(1, Number(j.concurrency) || Math.min(6, arr.length))),
                 onProgress: (done, tot, stNow, curAsin) => {
                   bumpCollectProgress({
@@ -18693,6 +18695,8 @@ const opHandler = (req, res) => {
               agg.failed += (r.failed || 0);
               agg.spriteHit += (r.perf && r.perf.spriteHit) || 0;
               agg.detailHit += (r.perf && r.perf.detailHit) || 0;
+              agg.enrichSiteHit += Number(r.perf && r.perf.enrichSiteHit) || 0;
+              agg.enrichSiteMiss += Number(r.perf && r.perf.enrichSiteMiss) || 0;
               agg.bgChecked += (r.bgChecked || 0);
               agg.bgSellable += (r.bgSellable || 0);
               if (r.perf) {
