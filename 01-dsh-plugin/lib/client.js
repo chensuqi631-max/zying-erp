@@ -209,8 +209,8 @@ const MODES = [
     { f: 'maxShops', label: '最多进几个店铺 (0=不限, 只有商品页链接才会用到)', type: 'number', def: '0' },
     { f: 'maxItems', label: '每店铺 / 每品牌商品数上限 (0=无限制)', type: 'number', def: '0' },
     { f: 'collectBrands', label: '是否采品牌商品', type: 'check', def: '1', checkLabel: '勾选 = 采集店铺商品去重后的品牌商品（不勾 = 只采店铺）' },
+    { f: 'siteScope', label: '采几个国家的数据', type: 'seg', def: 'single', options: [['single', '只采本页国家'], ['six', '英法德意西澳 6 国']], note: '6 国约慢 3.5 倍' },
     { f: 'useCloud', label: '云端分布式采集', type: 'check', def: '0', checkLabel: '☁️ 交由云端执行（免占本机浏览器）' },
-    { f: 'cloudEnrich6', label: '6 国数据同步补齐', type: 'check', def: '0', checkLabel: '🌍 同步补齐英/法/德/意/西/澳 6 国数据（不勾 = 只采页面所属国家，快约 3.5 倍）' },
     { f: 'delayMs', label: '限速: 每个单元之间等待毫秒 (默认 1500; 5000=更稳更慢)', type: 'number', def: '1500' },
     { f: 'jobId', label: '断点续跑 (可选): 填 last = 继续最近未跑完的任务, 或填具体任务号', ph: '一般不用手填 —— 用下方「🔗 多链接采集任务」卡片上的「继续上次任务 / 重跑失败」按钮' },
     { f: 'zip', label: '配送邮编 (可选, 留空用该站点默认)', ph: '如 2000 (澳洲) / SW1A1AA (英国) / 10001 (美国)' }
@@ -610,7 +610,21 @@ styles.insert('.zywb{display:flex;flex-direction:column;height:100%;min-height:0
        *   (站点/货币这种枚举用它, 免得手打出错) */
       const rows = m.fields.map(function (fd) {
         let ctl;
-        if (fd.type === 'check') {
+        if (fd.type === 'seg') {
+          /* ★ 2026-12-18 按钮组字段：options:[[值,文案],…] 渲染成一排互斥按钮（用于「单国 / 6 国」这类二选一） */
+          const cur = String(fval(fd));
+          ctl = h('div', { style: { display: 'inline-flex', border: '1px solid #d9d9d9', borderRadius: 6, overflow: 'hidden' } },
+            fd.options.map(function (o, i) {
+              const on = String(o[0]) === cur;
+              return h('button', {
+                key: String(o[0]), type: 'button',
+                onClick: function () { setVals(function (o2) { const n2 = Object.assign({}, o2); delete n2.__err; n2[fd.f] = String(o[0]); return n2; }); },
+                style: { padding: '5px 14px', fontSize: 12.5, cursor: 'pointer', border: 'none', borderLeft: i ? '1px solid #d9d9d9' : 'none',
+                  background: on ? '#1677ff' : '#fff', color: on ? '#fff' : '#333', fontWeight: on ? 600 : 400 },
+              }, o[1]);
+            }),
+            fd.note ? h('span', { className: 'zywb-note', style: { marginLeft: 8, alignSelf: 'center' } }, fd.note) : null);
+        } else if (fd.type === 'check') {
           ctl = h('label', { style: { display: 'inline-flex', gap: 6, alignItems: 'center', cursor: 'pointer', fontSize: 12.5 } },
             h('input', { type: 'checkbox', checked: String(fval(fd)) === '1', onChange: function (e) { setVals(function (o) { const n2 = Object.assign({}, o); delete n2.__err; n2[fd.f] = e.target.checked ? '1' : '0'; return n2; }); } }),
             h('span', null, fd.checkLabel || '勾选启用'));
@@ -1355,22 +1369,20 @@ const waitGenericDone = function (modeObj, meta) {
           const f2 = Object.assign({}, body.filter); delete f2.sites; delete f2.site; body.filter = f2;
         }
         if (modeObj.mode === 'shoplinks') {
+          const wantSix = String(body.siteScope) === 'six';
+          delete body.siteScope;
+          const fallback6 = ['uk', 'de', 'fr', 'it', 'es', 'au'];
+          const sixSites = (Array.isArray(cloudDefaultSites) && cloudDefaultSites.length) ? cloudDefaultSites.slice() : fallback6;
           if (body.useCloud) {
             body.executor = 'cloud';
-            const fallback6 = ['uk', 'de', 'fr', 'it', 'es', 'au'];
-            body.enrichSites = body.cloudEnrich6
-              ? ((Array.isArray(cloudDefaultSites) && cloudDefaultSites.length) ? cloudDefaultSites.slice() : fallback6)
-              : [];
-            delete body.cloudEnrich6;
+            body.enrichSites = wantSix ? sixSites : [];
           } else {
             delete body.useCloud;
-            /* ★ 2026-12-18 本地采集也支持「6 国数据同步补齐」：默认不勾 = 只采页面所属国家（实测快 3.5 倍、请求少 6 倍不易被限流）；
-             *   勾选 = 采完主站后并发补其余 5 站。两种情况都显式传 enrichSites，不再依赖环境变量。 */
-            body.enrichSites = body.cloudEnrich6
-              ? ((Array.isArray(cloudDefaultSites) && cloudDefaultSites.length) ? cloudDefaultSites.slice() : ['uk', 'de', 'fr', 'it', 'es', 'au'])
-              : '';
-            delete body.cloudEnrich6;
+            /* ★ 2026-12-18 本地采集按「采几个国家的数据」按钮传 enrichSites：
+             *   只采本页国家（默认，快约 3.5 倍、请求少约 6 倍不易被限流）→ ''；6 国 → 补齐其余 5 站 */
+            body.enrichSites = wantSix ? sixSites : '';
           }
+          delete body.cloudEnrich6;
         }
         /* ★ aod/panel/jumpDetail 这类开关后端判的是 `!== false` / `=== true||1||'1'`,
          *   字符串 '0' 会被前者当成真 → 必须转成真布尔, 否则"关"不掉。【保留】同上。 */
