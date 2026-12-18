@@ -6162,12 +6162,18 @@ async function hcStreamCollectAndPersist(asins, site, opts) {
   /* ★ 2026-12-13 默认 ZYING_SPRITE_MODE=off 走纯 HTTP /dp/ 全量滑动窗口并发池；设 ZYING_SPRITE_MODE=auto 恢复 20-ASIN 卖家精灵分片 */
   const hasSpriteCfg = isSpriteModeEnabled();
   /* ★ 2026-12-17 本地采集自动 6 国 HTTP 补全：纯 HTTP 模式下补齐其余站点的 siteStats（与云端 enrichSites 对齐）。
-   *   ZYING_ENRICH_SITES 默认 uk,de,fr,it,es,au；设 off 可关闭；ZYING_ENRICH_CONC 默认 4（单独限流，避免刷爆 Amazon） */
-  const __enrichRaw = (o.enrichSites === false || o.enrichSites === 'off')
+   * ★ 2026-12-18 改为「单国默认 + 补全按需」：
+   *   - 请求传 enrichSites（数组=指定站点；''/'off'/false=关闭）时按请求生效；
+   *   - 未传时看环境变量 ZYING_ENRICH_SITES（显式设置才生效，默认 off = 只采页面所属国家）；
+   *   - ZYING_ENRICH_CONC 默认 4（单独限流，避免刷爆 Amazon）。实测同批 32 品：单国 54s(1.6s/品)，6 国 191s(6.0s/品)。 */
+  const __envEnrich = process.env.ZYING_ENRICH_SITES;
+  const __enrichRaw = (o.enrichSites === false || o.enrichSites === 'off' || o.enrichSites === '' || (Array.isArray(o.enrichSites) && !o.enrichSites.length))
     ? 'off'
     : (Array.isArray(o.enrichSites)
       ? o.enrichSites.join(',')
-      : String(process.env.ZYING_ENRICH_SITES == null ? 'uk,de,fr,it,es,au' : process.env.ZYING_ENRICH_SITES).trim().toLowerCase());
+      : (o.enrichSites && typeof o.enrichSites === 'string')
+        ? o.enrichSites
+        : String(__envEnrich == null ? 'off' : __envEnrich).trim().toLowerCase());
   const __enrichSites = (!__enrichRaw || __enrichRaw === 'off' || __enrichRaw === '0' || __enrichRaw === 'none')
     ? []
     : [...new Set(__enrichRaw.split(/[\s,]+/).map((x) => x.trim()).filter((x) => /^[a-z]{2}$/.test(x)))];
@@ -6500,7 +6506,12 @@ async function hcStreamCollectAndPersist(asins, site, opts) {
           }
           await withEnrichSlot(async () => {
             let dp2 = null;
-            try { dp2 = await fetchAndParseDetailHttp(asin, s2, { fresh: true }); } catch (e2) { dp2 = null; }
+            try {
+              /* 2026-12-18：补全抓取同样支持 detailFetcher 注入（单测离线验证按需补全） */
+              dp2 = (typeof o.detailFetcher === 'function')
+                ? await o.detailFetcher(asin, s2)
+                : await fetchAndParseDetailHttp(asin, s2, { fresh: true });
+            } catch (e2) { dp2 = null; }
             if (!dp2) { out.perf.enrichSiteMiss++; return; }
             const hasData = dp2.price != null || dp2.rankParent != null || dp2.fulfill || dp2.currencyMismatch;
             if (!hasData) { out.perf.enrichSiteMiss++; return; }
@@ -8762,6 +8773,8 @@ async function hcCollectMode(mode, j, jobCtx) {
         keepSellableOnly: !!j.keepSellableOnly,
         withBG: j.withBG !== false,
         bgExcludeUnsellable: j.bgExcludeUnsellable !== false,
+        /* ★ 2026-12-18 6 国补全按请求控制：enrichSites 传数组/'' 开或关；未传时按环境变量 ZYING_ENRICH_SITES（默认 off = 单国） */
+        enrichSites: j.enrichSites !== undefined ? j.enrichSites : undefined,
         concurrency: j.concurrency,
         onProgress: (done, total, stNow, curAsin) => {
           doBumpProgress({

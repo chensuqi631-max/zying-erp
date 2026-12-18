@@ -904,6 +904,54 @@ async function ta(name, fn) {
       }
     });
 
+    /* 23b) 6 国补全按请求控制：默认单国；enrichSites 数组才补其它站点（2026-12-18 单国默认改造） */
+    await ta('hcStreamCollectAndPersist: 未传 enrichSites 默认只采单国，传数组才补其它站点', async () => {
+      const prevMode = process.env.ZYING_SPRITE_MODE;
+      const prevEnrich = process.env.ZYING_ENRICH_SITES;
+      delete process.env.ZYING_SPRITE_MODE;
+      delete process.env.ZYING_ENRICH_SITES;       // 模拟未配置环境变量的默认状态
+      try {
+        const mkRun = async (asins, site, enrichOpt) => {
+          const fetched = [];
+          const o = { concurrency: 3, withBG: false, isStopped: () => false };
+          if (enrichOpt !== undefined) o.enrichSites = enrichOpt;
+          const out = await srv.hcStreamCollectAndPersist(asins, site, Object.assign(o, {
+            /* 主站与补全站点共用注入：补全站点（s2 !== site）返回不同价格，证明写入的是补全数据 */
+            detailFetcher: async (asin, s2) => {
+              fetched.push(asin + '@' + s2);
+              const isOther = s2 && s2 !== site;
+              const rank = isOther ? 900 : 500;
+              return { title: 'Enrich ' + asin, brand: 'EB', price: isOther ? 12.99 : 9.99, currency: isOther ? 'EUR' : 'GBP', fulfill: 'FBM', rankParent: rank, bsr: [{ rank, category: 'Home' }] };
+            },
+          }));
+          return { out, fetched };
+        };
+        // ① 默认：只抓页面所属站点（uk），不应触发任何其它站点抓取
+        const r1 = await mkRun(['B0ENRICH01'], 'uk');
+        eq(r1.out.perf.enrichSiteHit, 0, '默认不补其它站点');
+        eq(r1.fetched.filter((x) => x.endsWith('@uk')).length, 1, '默认只请求本页站点 1 次');
+        eq(r1.fetched.length, 1, '默认没有其它站点请求（总请求 = 1）');
+        const prod1 = srv.getProducts().find((p) => p.asin === 'B0ENRICH01');
+        eq(Object.keys((prod1 && prod1.siteStats) || {}), ['uk'], '默认入库 siteStats 只有本页站点');
+        // ② 传数组：补齐指定站点
+        const r2 = await mkRun(['B0ENRICH02'], 'uk', ['uk', 'de', 'fr']);
+        eq(r2.out.perf.enrichSiteHit, 2, '传数组时补 de/fr 两站');
+        const prod2 = srv.getProducts().find((p) => p.asin === 'B0ENRICH02');
+        eq(Object.keys(prod2.siteStats).sort(), ['de', 'fr', 'uk'], 'siteStats 含指定站点');
+        eq(prod2.siteStats.de.price, 12.99, '补全站点价格写入');
+        // ③ 传 '' / false / 'off'：显式关闭
+        const r3 = await mkRun(['B0ENRICH03'], 'uk', '');
+        eq(r3.out.perf.enrichSiteHit, 0, "传 '' 关闭补全");
+        const r4 = await mkRun(['B0ENRICH04'], 'uk', false);
+        eq(r4.out.perf.enrichSiteHit, 0, '传 false 关闭补全');
+      } finally {
+        if (prevMode === undefined) delete process.env.ZYING_SPRITE_MODE;
+        else process.env.ZYING_SPRITE_MODE = prevMode;
+        if (prevEnrich === undefined) delete process.env.ZYING_ENRICH_SITES;
+        else process.env.ZYING_ENRICH_SITES = prevEnrich;
+      }
+    });
+
     /* 24) hcNodeHttpGet：keepAlive TCP socket 复用 / gzip+br 解压 / 302 跳转 / 超时返回 status=0 */
     await ta('hcNodeHttpGet: keepAlive 复用 socket / gzip+br 解压 / 302 跳转 / 防死循环 / 超时 status=0', async () => {
       const http = require('http');

@@ -210,7 +210,7 @@ const MODES = [
     { f: 'maxItems', label: '每店铺 / 每品牌商品数上限 (0=无限制)', type: 'number', def: '0' },
     { f: 'collectBrands', label: '是否采品牌商品', type: 'check', def: '1', checkLabel: '勾选 = 采集店铺商品去重后的品牌商品（不勾 = 只采店铺）' },
     { f: 'useCloud', label: '云端分布式采集', type: 'check', def: '0', checkLabel: '☁️ 交由云端执行（免占本机浏览器）' },
-    { f: 'cloudEnrich6', label: '6 国数据同步补齐', type: 'check', def: '1', checkLabel: '🌍 同步补齐英/法/德/意/西/澳 6 国数据' },
+    { f: 'cloudEnrich6', label: '6 国数据同步补齐', type: 'check', def: '0', checkLabel: '🌍 同步补齐英/法/德/意/西/澳 6 国数据（不勾 = 只采页面所属国家，快约 3.5 倍）' },
     { f: 'delayMs', label: '限速: 每个单元之间等待毫秒 (默认 1500; 5000=更稳更慢)', type: 'number', def: '1500' },
     { f: 'jobId', label: '断点续跑 (可选): 填 last = 继续最近未跑完的任务, 或填具体任务号', ph: '一般不用手填 —— 用下方「🔗 多链接采集任务」卡片上的「继续上次任务 / 重跑失败」按钮' },
     { f: 'zip', label: '配送邮编 (可选, 留空用该站点默认)', ph: '如 2000 (澳洲) / SW1A1AA (英国) / 10001 (美国)' }
@@ -1364,6 +1364,11 @@ const waitGenericDone = function (modeObj, meta) {
             delete body.cloudEnrich6;
           } else {
             delete body.useCloud;
+            /* ★ 2026-12-18 本地采集也支持「6 国数据同步补齐」：默认不勾 = 只采页面所属国家（实测快 3.5 倍、请求少 6 倍不易被限流）；
+             *   勾选 = 采完主站后并发补其余 5 站。两种情况都显式传 enrichSites，不再依赖环境变量。 */
+            body.enrichSites = body.cloudEnrich6
+              ? ((Array.isArray(cloudDefaultSites) && cloudDefaultSites.length) ? cloudDefaultSites.slice() : ['uk', 'de', 'fr', 'it', 'es', 'au'])
+              : '';
             delete body.cloudEnrich6;
           }
         }
