@@ -3632,6 +3632,153 @@ async function ta(name, fn) {
     }
   });
 
+  /* ---------- 解析器 3 项修复（2026-12-18）：自营 AMZ / UK 漏价防护 / DE 变体父 ASIN 排名兜底 ---------- */
+  t('detail-parser: 亚马逊自营统一输出 fulfill=AMZ（文案 & 各国自营 MerchantID），第三方仍 FBA/FBM', () => {
+    const dp = require(path.join(ROOT, 'erp', 'amazon-detail-parser.js'));
+    const mk = (soldBy, shipsFrom, mid) =>
+      '<span offer-display-feature-name="desktop-merchant-info"><span class="offer-display-feature-text-message">' + soldBy + '</span></span>' +
+      '<span offer-display-feature-name="desktop-fulfiller-info"><span class="offer-display-feature-text-message">' + shipsFrom + '</span></span>' +
+      '<input id="merchantID" value="' + mid + '">';
+    const r1 = dp.extractFulfillAndSeller(mk('Amazon', 'Amazon', 'A3P5ROKL5A1OLE'), 'uk');
+    eq(r1.amazonSell, true, 'UK soldBy=Amazon → amazonSell');
+    eq(r1.fulfill, 'AMZ', 'UK 自营 → fulfill=AMZ');
+    const r2 = dp.extractFulfillAndSeller(mk('Some Seller Name', 'Amazon', 'A3JWKAKR8XB7XF'), 'de');
+    eq(r2.amazonSell, true, 'DE 自营 MerchantID 命中 → amazonSell');
+    eq(r2.fulfill, 'AMZ', 'DE 自营 MerchantID → fulfill=AMZ');
+    eq(r2.mainSeller, 'Amazon', 'DE 自营 MerchantID → mainSeller=Amazon');
+    const r3 = dp.extractFulfillAndSeller(mk('Some Seller', 'Amazon', 'A1B2C3D4E5F6G7'), 'uk');
+    eq(r3.amazonSell, false, '第三方 FBA 非自营');
+    eq(r3.fulfill, 'FBA', '第三方 + Amazon 配送 → FBA');
+    const r4 = dp.extractFulfillAndSeller(mk('Some Seller', 'Some Seller', 'A1B2C3D4E5F6G7'), 'uk');
+    eq(r4.fulfill, 'FBM', '第三方自发货 → FBM');
+    // 审查 P2-8：Amazon.co.uk 形态、merchant-info 文案兜底、以及「Amazon xxx Store」第三方不得误判
+    const r5 = dp.extractFulfillAndSeller(mk('Amazon.co.uk', 'Amazon', 'A3P5ROKL5A1OLE'), 'uk');
+    eq(r5.amazonSell, true, 'soldBy=Amazon.co.uk → amazonSell');
+    eq(r5.fulfill, 'AMZ', 'soldBy=Amazon.co.uk → AMZ');
+    const r6 = dp.extractFulfillAndSeller(mk('Amazon EU S.a.r.L.', 'Amazon EU S.a.r.L.', ''), 'de');
+    eq(r6.amazonSell, true, 'soldBy=Amazon EU S.a.r.L. → amazonSell');
+    eq(r6.fulfill, 'AMZ', 'Amazon EU S.a.r.L. → AMZ');
+    const r7 = dp.extractFulfillAndSeller(mk('Amazon Bargains Store', 'Amazon Bargains Store', 'A1B2C3D4E5F6G7'), 'uk');
+    eq(r7.amazonSell, false, '第三方店名以 Amazon 开头不得误判为自营');
+    eq(r7.fulfill, 'FBM', '第三方店（Amazon Bargains Store）→ FBM');
+    eq(r7.mainSeller, 'Amazon Bargains Store', '第三方店名保持原样');
+    // merchant-info 文案兜底（无 odf 结构）
+    const hMi = '<div id="merchant-info">Dispatched from and sold by Amazon.</div>';
+    const r8 = dp.extractFulfillAndSeller(hMi, 'uk');
+    eq(r8.amazonSell, true, 'merchant-info 文案自营 → amazonSell');
+    eq(r8.fulfill, 'AMZ', 'merchant-info 文案自营 → AMZ');
+    eq(dp.isAmazonSelfName('Amazon US'), true, 'isAmazonSelfName(Amazon US)');
+    eq(dp.isAmazonSelfName('Amazon.de'), true, 'isAmazonSelfName(Amazon.de)');
+    eq(dp.isAmazonSelfName('Amazon Bargains Store'), false, 'isAmazonSelfName 拒绝第三方店名');
+  });
+
+  t('detail-parser: extractParentAsin 只在父 ASIN 与自身不同时返回（变体子页识别）', () => {
+    const dp = require(path.join(ROOT, 'erp', 'amazon-detail-parser.js'));
+    eq(dp.extractParentAsin('<script>var x={"parentAsin":"B0CFLFX2DB"};</script>', 'B0CFLFX2DB'), null, '父=自身 → null');
+    eq(dp.extractParentAsin('<script>var x={"parentAsin":"B0CJJBBZKQ"};</script>', 'B0CFLFX2DB'), 'B0CJJBBZKQ', '父≠自身 → 返回父 ASIN');
+    eq(dp.extractParentAsin('<div data-parent-asin="B0CJJBBZKQ"></div>', 'B0CFLFX2DB'), 'B0CJJBBZKQ', 'data-parent-asin 兜底');
+    eq(dp.extractParentAsin('no parent here', 'B0CFLFX2DB'), null, '无父 ASIN → null');
+  });
+
+  t('detail-parser: 含父 ASIN 与 BSR 的 HTML 解析（英国/德国 fixture 排名可解）', () => {
+    const dp = require(path.join(ROOT, 'erp', 'amazon-detail-parser.js'));
+    const pad = '<!--' + 'x'.repeat(1200) + '-->';
+    const ukHtml = pad +
+      '<span id="productTitle">Widget</span><img id="landingImage" src="https://x/y.jpg">' +
+      '<span class="a-price"><span class="a-offscreen">£19.99</span></span>' +
+      '<div id="productDetails_feature_div"><table id="productDetails_detailBullets_sections1"><tr><th>Best Sellers Rank</th><td>' +
+      '<span>#12,345 in Home &amp; Kitchen (<a href="#">See Top 100</a>)</span><br><span>#678 in Towels</span></td></tr></table></div>' +
+      '<script>var x={"parentAsin":"B0CJJBBZKQ"};</script>';
+    const r = dp.parseDetailHtml(ukHtml, 'B0CFLFX2DB', 'uk');
+    eq(r.rankParent, 12345, '英国 BSR 大排名');
+    eq(r.rankChild, 678, '英国 BSR 小排名');
+    eq(r.parentAsin, 'B0CJJBBZKQ', '解析出 parentAsin');
+    eq(r.parentAsin === 'B0CFLFX2DB', false, 'parentAsin 不等于自身');
+    const deHtml = pad +
+      '<span id="productTitle">Widget DE</span><img id="landingImage" src="https://x/y.jpg">' +
+      '<div id="detailBullets_feature_div"><ul><li><span>Amazon Bestseller-Rang:</span> Nr. 3.230 in Küche &amp; Haushalt ' +
+      '(Siehe Top 100 in Küche &amp; Haushalt) Nr. 56 in Handtücher</li></ul></div>';
+    const rde = dp.parseDetailHtml(deHtml, 'B0AAAAAAAA', 'de');
+    eq(rde.rankParent, 3230, '德国 BSR 大排名');
+    eq(rde.rankChild, 56, '德国 BSR 小排名');
+    // 审查 P2-8：新增锚点 'Bestsellers Rank' / 'Bestseller-Rang' 也需要 fixture 覆盖
+    const enNew = pad +
+      '<span id="productTitle">Widget EN2</span><img id="landingImage" src="https://x/y.jpg">' +
+      '<div id="detailBullets_feature_div"><ul><li>Bestsellers Rank: 4,567 in Kitchen &amp; Dining (See Top 100) 89 in Mugs</li></ul></div>';
+    eq(dp.extractBsr(enNew).length > 0, true, '新锚点 Bestsellers Rank 可命中');
+    eq(dp.extractBsr(enNew)[0].rank, 4567, 'Bestsellers Rank 大排名');
+    const deNew = pad +
+      '<span id="productTitle">Widget DE2</span><img id="landingImage" src="https://x/y.jpg">' +
+      '<div id="detailBullets_feature_div"><ul><li>Bestseller-Rang: Nr. 2.100 in Küche &amp; Haushalt Nr. 34 in Tassen</li></ul></div>';
+    eq(dp.extractBsr(deNew).length > 0, true, '新锚点 Bestseller-Rang（无 Amazon 前缀）可命中');
+    eq(dp.extractBsr(deNew)[0].rank, 2100, 'Bestseller-Rang 大排名');
+  });
+
+  await ta('detail-http: 变体子页无 BSR → 父 ASIN 排名兜底（只回填排名/类目，带防递归保护）', async () => {
+    const pad = '<!--' + 'x'.repeat(1200) + '-->';
+    const mkPage = (title, extra, o) => {
+      const oo = o || {};
+      const price = oo.price || '£19.99';
+      const seller = oo.seller || 'Some Seller';
+      const shipper = oo.shipper || 'Some Seller';
+      return pad +
+        '<span id="productTitle">' + title + '</span><img id="landingImage" src="https://x/y.jpg">' +
+        '<div id="corePrice_feature_div"><span class="a-price"><span class="a-offscreen">' + price + '</span></span></div>' +
+        '<input id="merchantID" value="A1B2C3D4E5F6G7">' +
+        '<span offer-display-feature-name="desktop-merchant-info"><span class="offer-display-feature-text-message">' + seller + '</span></span>' +
+        '<span offer-display-feature-name="desktop-fulfiller-info"><span class="offer-display-feature-text-message">' + shipper + '</span></span>' +
+        (extra || '');
+    };
+    const bsrTbl = '<div id="productDetails_feature_div"><table><tr><th>Best Sellers Rank</th><td>' +
+      '<span>#12,345 in Home &amp; Kitchen (See Top 100)</span><br><span>#678 in Towels</span></td></tr></table></div>';
+    const childHtml = mkPage('Child Variant', '<script>var x={"parentAsin":"B0PARENT01"};</script>');
+    /* 父页刻意用不同价格/卖家（£88.88 + Amazon 自营）—— 兜底后子体价格/配送/卖家必须仍是子页自己的 */
+    const parentHtml = mkPage('Parent Product', bsrTbl + '<script>var x={"parentAsin":"B0PARENT01"};</script>', { price: '£88.88', seller: 'Amazon', shipper: 'Amazon' });
+    const calledPaths = [];
+    const fakeFetcher = async (site, p) => {
+      calledPaths.push(p);
+      if (p.indexOf('B0CHILD001') >= 0) return { status: 200, html: childHtml, url: 'https://www.amazon.co.uk/dp/B0CHILD001' };
+      if (p.indexOf('B0PARENT01') >= 0) return { status: 200, html: parentHtml, url: 'https://www.amazon.co.uk/dp/B0PARENT01' };
+      return { status: 404, html: '' };
+    };
+    const out = await srv.fetchAndParseDetailHttp('B0CHILD001', 'uk', { fresh: true, fetcher: fakeFetcher });
+    ok(out && out.rankParent === 12345, '父 ASIN 大排名回填（期望 12345，实际 ' + (out && out.rankParent) + '）');
+    eq(out.rankChild, 678, '父 ASIN 小排名回填');
+    eq(out.rankFromParent, true, 'rankFromParent=true 标记');
+    eq(out.price, 19.99, '子体自身价格不变');
+    eq(out.fulfill, 'FBM', '子体自身配送不变');
+    eq(out.amazonSell, false, '子体自身非自营（不被父页 Amazon 影响）');
+    eq(out.sellerId, 'A1B2C3D4E5F6G7', '子体自身卖家不变');
+    eq(calledPaths.length, 2, '只抓子页 + 父页（各 1 次，防递归）');
+    // 审查 P2-6：同父体并发 inflight 去重（两个变体同时缺 BSR → 父页只抓 1 次）
+    const calledC = [];
+    const fake3 = async (site, p) => {
+      calledC.push(p);
+      if (p.indexOf('B0CHILD003') >= 0) return { status: 200, html: mkPage('Child 3', '<script>var x={"parentAsin":"B0PARENT03"};</script>'), url: '' };
+      if (p.indexOf('B0CHILD004') >= 0) return { status: 200, html: mkPage('Child 4', '<script>var x={"parentAsin":"B0PARENT03"};</script>'), url: '' };
+      if (p.indexOf('B0PARENT03') >= 0) { await new Promise((r) => setTimeout(r, 50)); return { status: 200, html: mkPage('Parent 3', bsrTbl + '<script>var x={"parentAsin":"B0PARENT03"};</script>'), url: '' }; }
+      return { status: 404, html: '' };
+    };
+    const [c3, c4] = await Promise.all([
+      srv.fetchAndParseDetailHttp('B0CHILD003', 'uk', { fresh: true, fetcher: fake3 }),
+      srv.fetchAndParseDetailHttp('B0CHILD004', 'uk', { fresh: true, fetcher: fake3 }),
+    ]);
+    ok(c3 && c3.rankParent === 12345 && c4 && c4.rankParent === 12345, '两变体都拿到父排名');
+    eq(calledC.filter((p) => p.indexOf('B0PARENT03') >= 0).length, 1, '父页只抓 1 次（inflight 去重）');
+    // 父页也缺 BSR 且 parentAsin 指回自身 → 不得无限递归
+    const parentNoBsr = mkPage('Parent No BSR', '<script>var x={"parentAsin":"B0PARENT01"};</script>');
+    const called2 = [];
+    const fake2 = async (site, p) => {
+      called2.push(p);
+      if (p.indexOf('B0CHILD002') >= 0) return { status: 200, html: mkPage('Child 2', '<script>var x={"parentAsin":"B0PARENT02"};</script>'), url: '' };
+      if (p.indexOf('B0PARENT02') >= 0) return { status: 200, html: parentNoBsr, url: '' };
+      return { status: 404, html: '' };
+    };
+    const out2 = await srv.fetchAndParseDetailHttp('B0CHILD002', 'uk', { fresh: true, fetcher: fake2 });
+    ok(out2 && out2.rankParent === null, '父页也无 BSR → 排名保持 null（不伪造）');
+    ok(called2.length <= 2, '不得超过 2 次抓取（防递归，实际 ' + called2.length + '）');
+  });
+
   console.log('\nSUMMARY: PASS=' + pass + ' FAIL=' + fail);
   process.exit(fail ? 1 : 0);
 })();

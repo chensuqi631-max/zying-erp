@@ -405,7 +405,9 @@ function extractBsr(html) {
   const seen = new Set();
   const anchors = [
     'Best Sellers Rank',
+    'Bestsellers Rank',
     'Amazon Bestseller-Rang',
+    'Bestseller-Rang',
     'Classement des meilleures ventes',
     'Posizione nella classifica Bestseller',
     'Clasificación en los más vendidos',
@@ -488,11 +490,42 @@ function extractWeightAndDims(detailMap) {
   return { weight, dims };
 }
 
-function extractFulfillAndSeller(html) {
+/* ★ 2026-12-18 各国 Amazon 自营 Merchant ID（卖家精灵与筛选器统一口径：自营 → fulfill='AMZ'、amazonSell=true） */
+const AMAZON_SELF_MERCHANT_IDS = {
+  uk: 'A3P5ROKL5A1OLE', de: 'A3JWKAKR8XB7XF', fr: 'A1X6FK5RDHNB96',
+  it: 'A11IL2PNWYJU7H', es: 'A1AT7YVPFBWXBL', au: 'ANEGB3WVEVKZB',
+  us: 'ATVPDKIKX0DER', jp: 'AN1VRQENFRJN5', ca: 'A3DWYIK6Y9EEQB'
+};
+
+/* ★ 2026-12-18 严格自营卖家名判定（审查 P2：拒绝 "Amazon Bargains Store" 之类以 Amazon 开头的第三方店铺名）：
+ *   只接受 Amazon / Amazon.<域名> / Amazon EU S.a.r.L. / Amazon US / Amazon.com Services LLC 等官方形态。 */
+function isAmazonSelfName(raw) {
+  const t = cleanText(String(raw || '')).trim();
+  if (!t) return false;
+  if (/^amazon$/i.test(t)) return true;
+  if (/^amazon\.(?:co\.uk|de|fr|it|es|com\.au|com|ca|co\.jp|nl|se|pl|sg|ae|sa|in|com\.mx|com\.br)$/i.test(t)) return true;
+  if (/^amazon\.com\s+services/i.test(t)) return true;
+  return /^amazon\s+(?:eu|us|uk|de|fr|it|es|jp|ca|nl|se|pl|sg|ae|sa|in|mx|br)(?:\s+(?:s\.a\.r\.l\.?|s\.à\s*r\.l\.?|services.*|logistics.*|export.*|retail.*))?$/i.test(t);
+}
+
+/* ★ 2026-12-18 提取父 ASIN（变体子页 BSR 缺失时用于父 ASIN 排名兜底） */
+function extractParentAsin(html, asin) {
+  const a = String(asin || '').trim().toUpperCase();
+  const re1 = html.match(/"parentAsin"\s*:\s*"([A-Z0-9]{10})"/);
+  const re2 = html.match(/data-parent-asin=["']([A-Z0-9]{10})["']/i);
+  const re3 = html.match(/["']parentAsin["']\s*[:=]\s*["']([A-Z0-9]{10})["']/);
+  const p = (re1 && re1[1]) || (re2 && re2[1]) || (re3 && re3[1]) || null;
+  if (!p || !/^[A-Z0-9]{10}$/.test(p)) return null;
+  if (a && p.toUpperCase() === a) return null;
+  return p.toUpperCase();
+}
+
+function extractFulfillAndSeller(html, site) {
   let fulfill = null;
   let amazonSell = false;
   let mainSeller = null;
   let sellerId = null;
+  const stLow = String(site || '').toLowerCase();
 
   const mid = html.match(/id=["']merchantID["'][^>]*value=["']([A-Z0-9]+)["']/i);
   if (mid) sellerId = mid[1];
@@ -525,11 +558,17 @@ function extractFulfillAndSeller(html) {
   }
 
   if (soldBy) mainSeller = soldBy;
-  if (/^amazon(?:\.|$|\s)/i.test(soldBy)) {
+  /* ★ 2026-12-18 统一口径：亚马逊自营 → amazonSell=true 且 fulfill='AMZ'（原来是 'FBA'，与卖家精灵/筛选项「AMZ 自营」冲突）
+   *   审查 P2：判定改用 isAmazonSelfName 严格匹配（拒绝 "Amazon xxx Store" 这类第三方店名） */
+  const selfMid = AMAZON_SELF_MERCHANT_IDS[stLow] || null;
+  if (isAmazonSelfName(soldBy)) {
     amazonSell = true;
-    fulfill = 'FBA';
-  } else if (/^amazon(?:\.|$|\s)/i.test(shipsFrom)) {
-    fulfill = 'FBA';
+  } else if (selfMid && sellerId && String(sellerId).toUpperCase() === selfMid) {
+    amazonSell = true;
+    mainSeller = 'Amazon';
+  }
+  if (amazonSell) {
+    fulfill = 'AMZ';
   } else if (shipsFrom || soldBy) {
     fulfill = 'FBM';
   }
@@ -540,7 +579,7 @@ function extractFulfillAndSeller(html) {
       const txt = cleanText(mInfo[1]);
       if (/dispatched from and sold by amazon|ships from and sold by amazon|verkauf und versand durch amazon|expédié et vendu par amazon/i.test(txt)) {
         amazonSell = true;
-        fulfill = 'FBA';
+        fulfill = 'AMZ';
         mainSeller = mainSeller || 'Amazon';
       } else if (/fulfilled by amazon|versand durch amazon|expédié par amazon/i.test(txt)) {
         fulfill = 'FBA';
@@ -549,6 +588,10 @@ function extractFulfillAndSeller(html) {
       }
     }
   }
+  /* ★ 2026-12-18 兜底：shipsFrom 是 Amazon 但 soldBy 为空/未识别时按 FBA（第三方卖家，亚马逊配送）；
+   *   自营判定已在上方通过 soldBy / sellerId 完成 */
+  if (!amazonSell && fulfill === 'FBM' && isAmazonSelfName(shipsFrom)) fulfill = 'FBA';
+  /* ★ 2026-12-18 自营但卖家名没匹配语种文案时：soldBy 为空但 sellerId 命中自营名单也已置为 AMZ */
   return { fulfill, amazonSell, mainSeller, sellerId };
 }
 
@@ -581,7 +624,8 @@ function parseDetailHtml(html, asin, site) {
   const { rating, reviews } = extractRatingAndReviews(html);
   const bsr = extractBsr(html);
   const { weight, dims } = extractWeightAndDims(detailMap);
-  const { fulfill, amazonSell, mainSeller, sellerId } = extractFulfillAndSeller(html);
+  const { fulfill, amazonSell, mainSeller, sellerId } = extractFulfillAndSeller(html, site);
+  const parentAsin = extractParentAsin(html, asin);
   const bullets = extractBullets(html);
   const aplus = /id=["']aplus["']|id=["']aplus_feature_div["']/i.test(html);
   /* ★ 2026-12-07 修(P2): 只在 #availability 附近 800 字符里找"不可售"文案 ——
@@ -622,6 +666,8 @@ function parseDetailHtml(html, asin, site) {
     amazonSell,
     mainSeller,
     sellerId,
+    parentAsin,
+    rankFromParent: false,
     aplus,
     bullets,
     firstAvailable,
@@ -649,5 +695,10 @@ module.exports = {
   extractPrice,
   extractBrand,
   extractRatingAndReviews,
+  extractBsr,
+  extractFulfillAndSeller,
+  extractParentAsin,
+  isAmazonSelfName,
+  AMAZON_SELF_MERCHANT_IDS,
   SITE_CURRENCY
 };

@@ -4428,6 +4428,8 @@ async function hcEnsureSiteSession(site) {
 }
 const hcSiteLocks = new Map();
 const hcLocaleLocks = new Map();
+/* ★ 2026-12-18 每站点 locale（配送邮编/货币）保障节流表：10 分钟内最多触发一次 ensureLocaleOnce */
+const hcLocaleGuardAt = new Map();
 const _bgSlotQ = { active: 0, waiters: [] };
 async function withBgSlot(maxConc, fn) {
   if (_bgSlotQ.active >= maxConc) await new Promise((res) => _bgSlotQ.waiters.push(res));
@@ -4467,9 +4469,18 @@ async function withSiteHttpSlot(site, maxConc, fn) {
 async function ensureLocaleOnce(site) {
   const st = String(site || 'de').toLowerCase();
   if (hcLocaleLocks.has(st)) return hcLocaleLocks.get(st);
-  const p = Promise.race([localeFixHttp(st, {}), new Promise((res) => setTimeout(res, 3500))])
+  /* ★ 2026-12-18 审查 P2：超时定时器 unref（不长期挂住事件循环），锁释放定时器同样 unref */
+  let to = null;
+  const p = Promise.race([
+    localeFixHttp(st, {}).catch(() => null),
+    new Promise((res) => { to = setTimeout(res, 3500); if (to.unref) to.unref(); }),
+  ])
     .catch(() => {})
-    .finally(() => { setTimeout(() => hcLocaleLocks.delete(st), 30000); });
+    .finally(() => {
+      if (to) clearTimeout(to);
+      const t = setTimeout(() => hcLocaleLocks.delete(st), 30000);
+      if (t.unref) t.unref();
+    });
   hcLocaleLocks.set(st, p);
   return p;
 }
@@ -4597,7 +4608,7 @@ async function hcFetchViaChromeTab(st, host, fullUrl, opts) {
     const ctl = new AbortController();
     const tid = setTimeout(() => ctl.abort(), 14000);
     try {
-      const r = await fetch(${JSON.stringify(relPath)}, { credentials: 'include', signal: ctl.signal });
+      const r = await fetch(${JSON.stringify(relPath)}, { credentials: 'include', cache: 'no-store', signal: ctl.signal });
       const html = await r.text();
       return { status: r.status, html, url: r.url || ${JSON.stringify(fullUrl)} };
     } catch (e) {
@@ -4839,9 +4850,29 @@ async function hcFetch(site, pathOrUrl, opts) {
     await new Promise((res) => setTimeout(res, rs.gapMs));
   }
   // ① 优先走 Chrome 页内同源 fetch()（真实 TLS/WAF 环境，0 渲染开销）；forceNodeFetch 或 60s 短熔断期内跳过直奔通道②
+  /* ★ 2026-12-18 抓取前站点 locale 保障：每站点 10 分钟内最多一次（ensureLocaleOnce 自带锁/幂等/3.5s 超时），
+   *   确保采集浏览器按站点设置了本地配送邮编（UK SW1A1AA / DE 10115 / FR 75001 / IT 00100 / ES 28001 / AU 2000）。
+   *   失败降级：超时/异常直接继续抓取，不阻塞主流程。 */
+  try {
+    const __lgAt = hcLocaleGuardAt.get(st) || 0;
+    if (!forceNodeFetch && Date.now() - __lgAt > 10 * 60 * 1000) {
+      /* ★ 2026-12-18 审查 P2：时间戳在尝试【之后】再写（失败/超时不会把站点锁 10 分钟），定时器 unref */
+      let __lgTo = null;
+      try {
+        await Promise.race([
+          ensureLocaleOnce(st).catch(() => {}),
+          new Promise((res) => { __lgTo = setTimeout(res, 3000); if (__lgTo.unref) __lgTo.unref(); }),
+        ]);
+      } finally {
+        if (__lgTo) clearTimeout(__lgTo);
+        hcLocaleGuardAt.set(st, Date.now());
+      }
+    }
+  } catch (eLoc) {}
   const cdpCircuitUntil = hcCdpCircuitUntil.get(st) || 0;
   const cdpCircuitOpen = cdpCircuitUntil > Date.now();
   if (!cdpCircuitOpen && cdpCircuitUntil > 0) hcCdpCircuitUntil.delete(st);
+  const __isDetailPath = /\/dp\/[A-Z0-9]{10}/.test(url);
   for (let cTry = 0; !forceNodeFetch && !cdpCircuitOpen && cTry < 2; cTry++) {
     const cr = await hcFetchViaChromeTab(st, host, url);
     if (!cr) {
@@ -4854,7 +4885,12 @@ async function hcFetch(site, pathOrUrl, opts) {
       at: now(), site: st, url: url, status: cr.status, bytes: html.length,
       cookies: -1, challenge: challenge, attempt: cTry + 1, via: 'chrome-cdp' };
     last = { status: cr.status, html: html, url: cr.url || url, via: 'chrome-cdp' };
-    const healthy = cr.status === 200 && !challenge && (
+    /* ★ 2026-12-18 详情页必须有「买盒价块」或明确缺货文案：否则是配送地不对（如 glow=Japan 的 See All Buying Options 页），
+     *   判为 unhealthy → 回落到 node-pool 通道（真实 Cookie/本地邮编）重抓。
+     *   审查 P2：补齐 apex_desktop / priceblock_dealprice / price_inside_buybox 与日文缺货文案。 */
+    const __hasPriceOrOos = /apex-pricetopay-accessibility-label|corePriceDisplay_desktop_feature_div|corePrice_feature_div|apex_desktop|priceblock_ourprice|priceblock_dealprice|price_inside_buybox|a-price-whole/i.test(html)
+      || /id=["']outOfStock["']|Currently unavailable|Derzeit nicht verfügbar|Actuellement indisponible|Attualmente non disponibile|No disponible|Niet op voorraad|現在在庫切れ|一時的に在庫切れ/i.test(html);
+    const healthy = cr.status === 200 && !challenge && (!__isDetailPath || __hasPriceOrOos) && (
       /data-asin="/.test(html) || /id=["']productTitle["']/i.test(html) ||
       /data-client-recs-list=/i.test(html) || /aod-offer/i.test(html) ||
       /\/dp\/[A-Z0-9]{10}/.test(html)
@@ -4918,6 +4954,8 @@ async function hcFetch(site, pathOrUrl, opts) {
   });
 }
 const hcDetailCache = new Map();
+/* ★ 2026-12-18 父 ASIN 兜底 inflight 去重（同父体的多个变体并发时只抓父页一次；审查 P2） */
+const hcParentInflight = new Map();
 const SERVER_MTIME_MS = (() => { try { return Math.floor(fs.statSync(__filename).mtimeMs); } catch (e) { return 0; } })();
 const SERVER_STARTED_AT = Date.now();
 
@@ -5394,6 +5432,29 @@ async function fetchAndParseDetailHttp(asin, site, opts) {
       r.html = '';
       const hasCore = !!(parsed && (parsed.title || parsed.brand || (parsed.price != null && parsed.price !== '')));
       if (!hasCore) return null;
+      /* ★ 2026-12-18 变体子页无 BSR 时用父 ASIN 排名兜底（只回填 bsr/rank/cat，绝不覆盖子体价格/配送/卖家）：
+       *   传 _noParentFallback 严防递归；父页走自身缓存；审查 P2：同父体并发 inflight 去重 + bsr 数组拷贝（不共享父缓存引用）。 */
+      if (parsed && parsed.rankParent == null && parsed.parentAsin && parsed.parentAsin !== a && !(opts && opts._noParentFallback)) {
+        try {
+          const pKey = parsed.parentAsin + '@' + st;
+          let pP = hcParentInflight.get(pKey);
+          if (!pP) {
+            const pOpts = Object.assign({}, opts || {}, { _noParentFallback: true, fresh: false });
+            pP = fetchAndParseDetailHttp(parsed.parentAsin, st, pOpts).finally(() => hcParentInflight.delete(pKey));
+            hcParentInflight.set(pKey, pP);
+          }
+          const pp = await pP.catch(() => null);
+          if (pp && pp.rankParent != null) {
+            parsed.bsr = Array.isArray(pp.bsr) ? pp.bsr.map((b) => Object.assign({}, b)) : pp.bsr;
+            parsed.rankParent = pp.rankParent;
+            parsed.rankChild = pp.rankChild;
+            parsed.cat1 = pp.cat1;
+            parsed.cat2 = pp.cat2;
+            parsed.rankFromParent = true;
+            parsed.parentAsinUsed = parsed.parentAsin;
+          }
+        } catch (ePar) {}
+      }
       hcDetailCache.set(key, { at: Date.now(), v: parsed });
       if (hcDetailCache.size > 300) {
         const drop = [...hcDetailCache.keys()].slice(0, hcDetailCache.size - 200);
@@ -6740,13 +6801,15 @@ function applySiteStatFromRaw(asin, st, rec) {
   const cc = rec.SellerCountry ? String(rec.SellerCountry).trim().toUpperCase() : '';
   let china = null;
   try { china = cc ? linksCollector.isChinaRegionCode(cc) : null; } catch (e) { china = null; }
+  const statAsell = rec.ShipByAmazon === true || offers.some((x) => String(x.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0);
   const stat = {
     asin: asin, site: st,
     rankParent: ranks.length ? ranks[0] : null,
     rankChild: ranks.length > 1 ? ranks[1] : null,
     bsr: bs.slice(0, 5).map((b) => ({ rank: Number(b.Rank), cat: b.Title || null })),
-    fulfill: bb ? (bb.IsFba === true ? 'FBA' : 'FBM') : (rec.isFba === true ? 'FBA' : (rec.isFba === false ? 'FBM' : null)),
-    amazonSell: rec.ShipByAmazon === true || offers.some((x) => String(x.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0),
+    /* ★ 2026-12-18 审查 P2：自营统一 fulfill='AMZ'（原来与 amazonSell=true 同时写 FBA） */
+    fulfill: statAsell ? 'AMZ' : (bb ? (bb.IsFba === true ? 'FBA' : 'FBM') : (rec.isFba === true ? 'FBA' : (rec.isFba === false ? 'FBM' : null))),
+    amazonSell: statAsell,
     sellers: offers.length || (rec.offerCount == null ? null : Number(rec.offerCount)) || null,
     sellerId: rec.SellerId || (bb && bb.SellerId) || null,
     chinaSeller: china,
@@ -18846,7 +18909,7 @@ const opHandler = (req, res) => {
                 currency: dp.currency || null,
                 rankParent: dp.rankParent != null ? dp.rankParent : null,
                 rankChild: dp.rankChild != null ? dp.rankChild : null,
-                rankFromParent: false,
+                rankFromParent: !!dp.rankFromParent,
                 fulfill: dp.fulfill || null,
                 amazonSell: !!dp.amazonSell,
                 sellerId: dp.sellerId || null,
@@ -19139,6 +19202,8 @@ const opHandler = (req, res) => {
                 if (__offers.length) v.sellers = __offers.length;
                 v.sellerId = v.sellerId || rec.SellerId || (__bb && __bb.SellerId) || null;
                 v.amazonSell = rec.ShipByAmazon === true || __offers.some((o) => String(o.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0);
+                /* ★ 2026-12-18 审查 P2：自营统一 fulfill='AMZ' */
+                if (v.amazonSell === true) v.fulfill = 'AMZ';
                 const __bs = (Array.isArray(rec.BSR) ? rec.BSR : []).filter((b) => b && b.Rank != null && Number(b.Rank) > 0);
                 if (__bs.length) {
                   const __ranks = __bs.map((b) => Number(b.Rank)).sort((a, b) => b - a);
@@ -19577,7 +19642,9 @@ const opHandler = (req, res) => {
                   let china = null; try { china = cc ? linksCollector.isChinaRegionCode(cc) : null; } catch (e) {}
                   v = {
                     rankParent: ranks.length ? ranks[0] : null, rankChild: ranks.length > 1 ? ranks[1] : null,
-                    fulfill: bb ? (bb.IsFba === true ? 'FBA' : 'FBM') : null,
+                    /* ★ 2026-12-18 审查 P2：自营统一 fulfill='AMZ' */
+                    fulfill: (rec.ShipByAmazon === true || of.some((o) => String(o.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0))
+                      ? 'AMZ' : (bb ? (bb.IsFba === true ? 'FBA' : 'FBM') : null),
                     amazonSell: rec.ShipByAmazon === true || of.some((o) => String(o.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0),
                     sellers: of.length || null, sellerId: rec.SellerId || (bb && bb.SellerId) || null, chinaSeller: china,
                     brand: rec.Brand || null,
@@ -20148,13 +20215,34 @@ const opHandler = (req, res) => {
           if (!/^[A-Z0-9]{10}$/.test(asin)) return send(200, { ok: false, error: 'ASIN 不合法' });
           const sites = String(url.searchParams.get('sites') || 'uk').split(',').map((x) => x.trim().toLowerCase()).filter((x) => /^[a-z]{2}$/.test(x)).slice(0, 8);
           const out = {};
+          const dbg = url.searchParams.get('dbg') === '1';
           for (const st of sites) {
             const t0 = Date.now();
             let dp = null;
+            let dbgInfo = null;
             try { dp = await fetchAndParseDetailHttp(asin, st, { fresh: true }); } catch (e) { dp = null; }
             if (!dp) {
               await new Promise((r) => setTimeout(r, 900));
               try { dp = await fetchAndParseDetailHttp(asin, st, { fresh: true }); } catch (e) { dp = null; }
+            }
+            if (dbg) {
+              /* ★ 2026-12-18 诊断：直接走一次 hcFetch 并把 HTML 关键标记带回来（排查漏价/漏排名） */
+              try {
+                const hr = await hcFetch(st, '/dp/' + asin);
+                const html = String((hr && hr.html) || '');
+                const glowM = html.match(/id=["']glow-ingress-line2["'][^>]*>([\s\S]*?)<\/span>/i);
+                dbgInfo = {
+                  via: (hr && hr.via) || (hcLastFetch && hcLastFetch.via) || null,
+                  status: (hr && hr.status) || 0, bytes: html.length,
+                  apex: /apex-pricetopay-accessibility-label/i.test(html),
+                  corePriceDisplay: /id=["']corePriceDisplay_desktop_feature_div["']/i.test(html),
+                  unavailableTxt: /Currently unavailable|Derzeit nicht verfügbar|Actuellement indisponible/i.test(html),
+                  seeAllBuying: /See All Buying Options|Alle Kaufoptionen/i.test(html),
+                  currencyCode: (html.match(/"currencyCode"\s*:\s*"([A-Z]{3})"/) || [])[1] || null,
+                  glow: glowM ? String(glowM[1]).replace(/<[^>]+>/g, '').trim().slice(0, 40) : null,
+                  rawPriceRaw: (html.match(/id=["']apex-pricetopay-accessibility-label["'][^>]*>([\s\S]*?)<\/span>/i) || [])[1] ? String((html.match(/id=["']apex-pricetopay-accessibility-label["'][^>]*>([\s\S]*?)<\/span>/i) || [])[1]).replace(/<[^>]+>/g, '').trim().slice(0, 60) : null,
+                };
+              } catch (eD) { dbgInfo = { error: String((eD && eD.message) || eD) }; }
             }
             out[st] = dp ? {
               ok: true, ms: Date.now() - t0,
@@ -20162,7 +20250,9 @@ const opHandler = (req, res) => {
               rankParent: dp.rankParent, rankChild: dp.rankChild, bsr: (dp.bsr || []).slice(0, 3),
               fulfill: dp.fulfill, amazonSell: !!dp.amazonSell, sellerId: dp.sellerId || null,
               brand: dp.brand || null, title: dp.title ? String(dp.title).slice(0, 70) : null,
-            } : { ok: false, ms: Date.now() - t0, error: 'HTTP 解析失败（可能触发验证页/无 Cookie）' };
+              currencyMismatch: !!dp.currencyMismatch, rawCurrency: dp.rawCurrency || null, rawPrice: dp.rawPrice != null ? dp.rawPrice : null,
+              ...(dbgInfo ? { dbg: dbgInfo } : {}),
+            } : Object.assign({ ok: false, ms: Date.now() - t0, error: 'HTTP 解析失败（可能触发验证页/无 Cookie）' }, dbgInfo ? { dbg: dbgInfo } : {});
           }
           return send(200, { ok: true, asin, at: new Date().toISOString(), sites: out });
         } catch (e) { return send(500, { ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
@@ -21904,7 +21994,7 @@ const opHandler = (req, res) => {
                     card.price = dp.price;
                     card.currency = card.currency || dp.currency || null;
                   }
-                  if (card.isFba == null && dp.fulfill) card.isFba = dp.fulfill === 'FBA';
+                  if (card.isFba == null && dp.fulfill) card.isFba = (dp.fulfill === 'FBA' || dp.fulfill === 'AMZ');
                   if (!card.shipByAmazon && dp.amazonSell) card.shipByAmazon = true;
                   if (Array.isArray(dp.bsr) && dp.bsr.length) {
                     if (card.bsrMain == null) { card.bsrMain = dp.bsr[0].rank; card.bsrMainCat = dp.bsr[0].category; }
@@ -22414,7 +22504,7 @@ const opHandler = (req, res) => {
             out.weightUnit = dp.weight != null ? 'g' : null;
             out.firstAvailable = dp.firstAvailable || null;
             out.bullets = Array.isArray(dp.bullets) ? dp.bullets : [];
-            out.isFba = dp.fulfill ? (dp.fulfill === 'FBA') : null;
+            out.isFba = dp.fulfill ? (dp.fulfill === 'FBA' || dp.fulfill === 'AMZ') : null;
             out.fulfill = dp.fulfill || null;
             out.shipByAmazon = !!dp.amazonSell;
             out.sellerId = dp.sellerId || null;
