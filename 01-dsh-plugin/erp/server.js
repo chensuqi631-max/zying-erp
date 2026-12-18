@@ -2282,7 +2282,7 @@ function beginCollectProgress(mode, label, extra = {}) {
   collectRunMeta = { mode: mode, label: label, startedMs: Date.now(), startedAtUtc: utcNow(), productsLen: (typeof products !== 'undefined' && products ? products.length : 0), runId: 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6) };
   collectReportWritten = false;
   setCollectProgress({ running: true, mode, label, startedAt: Date.now(), updatedAt: Date.now(), items: 0, added: 0, rounds: 0, round: 0, step: '启动', ...extra });
-  /* ★ 2026-11-19 采集开始 → 把有头浏览器窗口提到前台，全程可见（云端采集免占本机浏览器，跳过） */
+  /* ★ 2026-11-19 采集开始 → 默认不再把浏览器窗口提到前台（2026-12-18：后台挂机，不弹到屏幕上；ZYING_COLLECT_BROWSER_FRONT=1 恢复） */
   if (!(extra && extra.noBrowser)) {
     try { bringCollectBrowserFront().catch(() => {}); } catch (e) {}
   }
@@ -2673,7 +2673,8 @@ async function ensureCollectBrowser(reason) {
     if (port === CDP_PORT_USER) return await startUserCollectBrowser();
     // 其它端口 → 交给本地浏览器服务(它自己知道该用哪个 profile)
     try {
-      const r = await browserSvc.start({ port });
+      /* ★ 2026-12-18 后台挂机：未显式指定形态时用「离屏」而不是可见窗口（仍是有头，风控友好，但不在屏幕上弹窗） */
+      const r = await browserSvc.start({ port, mode: (String(process.env.ZYING_COLLECT_BROWSER_MODE || '').toLowerCase() === 'visible') ? 'visible' : 'offscreen' });
       if (r && r.ok) return { ok: true, port, started: true, via: 'browser-service' };
       return { ok: false, port, error: (r && r.error) || '本地浏览器服务启动失败' };
     } catch (e) { return { ok: false, port, error: String((e && e.message) || e) }; }
@@ -11681,10 +11682,9 @@ async function cdpSelectionScan(url, opts = {}) {
       await send('Page.navigate', { url: pgUrl });
       await new Promise((r) => setTimeout(r, 7000));
     }
-    // 榜单页懒加载: 切前台 + 小步滚动 —— 实测智赢插件的面板【只在标签页前台且卡片进入视口时才填数据】
-    // (不切前台: 30 个面板容器全空; 切前台后 15 秒填 5 个 = 当前视口内那几个)
-    // 面板是插件按 ASIN 逐个分析的, 一遍扫过很多卡来不及填 → 走两遍, 第二遍把顶部卡片重新带回视口。
-    try { await send('Page.bringToFront', {}); } catch (e) {}
+    // 榜单页懒加载: 小步滚动 —— 实测智赢插件的面板【只在标签页前台且卡片进入视口时才填数据】
+    // (2026-12-18 默认不再抢前台: 后台采集时跳过切前台; ZYING_COLLECT_BROWSER_FRONT=1 时恢复旧行为)
+    if (COLLECT_BROWSER_FRONT) { try { await send('Page.bringToFront', {}); } catch (e) {} }
     const sweep = async (times, frac, dwell) => {
       for (let i = 0; i < times; i++) {
         await send('Runtime.evaluate', { expression: 'window.scrollBy(0, Math.round(window.innerHeight*' + frac + '))' });
@@ -14444,8 +14444,11 @@ async function cdpCloseTab(targetId) {
   });
 }
 
-/* ★ 2026-11-19 采集全程有头展示 */
+/* ★ 2026-11-19 采集全程有头展示
+ * ★ 2026-12-18 默认不再抢前台：采集浏览器保持在任务栏/后台（ZYING_COLLECT_BROWSER_FRONT=1 恢复旧行为） */
+const COLLECT_BROWSER_FRONT = /^(1|true|yes)$/i.test(String(process.env.ZYING_COLLECT_BROWSER_FRONT || ''));
 async function bringCollectBrowserFront() {
+  if (!COLLECT_BROWSER_FRONT) return;
   try {
     const port = await activeCdpPort();
     const list = await new Promise((res) => {
@@ -14471,7 +14474,9 @@ async function hcWatchOpen(url) {
       const t = JSON.parse(body);
       if (t && t.webSocketDebuggerUrl) {
         const c = await cdpConnect(t.webSocketDebuggerUrl);
-        try { await c.send('Page.bringToFront', {}); } catch (e) {}
+        try { if (COLLECT_BROWSER_FRONT) await c.send('Page.bringToFront', {}); } catch (e) {}
+        /* ★ 2026-12-18 不抢前台时：把新开的「观察标签」切回后台，避免它作为当前标签把窗口顶到屏幕上 */
+        if (!COLLECT_BROWSER_FRONT) { try { await c.send('Emulation.setFocusEmulationEnabled', { enabled: false }); } catch (e) {} }
         try { c.ws.close(); } catch (e) {}
       }
     } catch (e) {}
