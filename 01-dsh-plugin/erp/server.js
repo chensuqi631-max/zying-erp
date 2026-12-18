@@ -5089,10 +5089,12 @@ async function syncSellerSpriteTokenFromBrowser(opts) {
       }
     }
     if (!Array.isArray(targets)) {
-      try {
+      /* ★ 2026-12-18 自动续期不再主动拉起浏览器（否则启动后 15s、每 30 分钟、每次 Token 失效都会把采集浏览器弹出来 —— 这就是"自己跳出来"的根因）。
+       *   只有用户手动点「获取 Token」(reason=manual) 才允许拉起；自动场景直接返回"请手动登录"。 */
+      if (o.reason === 'manual') {
         const ens = await ensureCollectBrowser('/api/sprite/sync-token');
         if (ens && ens.ok && ens.port) { port = ens.port; targets = await fetchCdpList(port); }
-      } catch (e) {}
+      }
     }
     if (!Array.isArray(targets)) {
       const err = '未检测到运行中的采集浏览器（CDP 未就绪），请先运行 setup-env.ps1 启动采集浏览器并登录卖家精灵，或调用 POST /api/sprite/set-token 手动写入 Token';
@@ -5293,6 +5295,18 @@ async function runSpriteAutoRefreshCheck(opts) {
   );
   if (!needRefresh) {
     return { ok: true, skipped: true, reason: 'Token 仍在有效期内（剩余约 ' + summary.remainHours + ' 小时）', autoRefresh: getSpriteGuardSummary() };
+  }
+  /* ★ 2026-12-18 后台静默：定时/启动/失效触发的自动续期不再弹浏览器；浏览器本来没开时直接跳过（需 Token 时提示手动登录）。
+   *   手动触发（手动获取 Token / 手动守护检查）不受此限制。 */
+  const manualTrig = o.reason === 'manual' || String(o.reason || '').startsWith('manual');
+  let cdpUp = true;
+  if (!manualTrig) {
+    const port0 = await activeCdpPort().catch(() => 0);
+    cdpUp = false;
+    if (port0) { try { cdpUp = !!(await browserSvc.probe(port0)); } catch (e) { cdpUp = false; } }
+  }
+  if (!cdpUp) {
+    return { ok: false, skipped: true, silent: true, reason: '采集浏览器未运行，自动续期已跳过（不弹窗）；需要时请在「⚙️ 设置」手动获取 Token', autoRefresh: getSpriteGuardSummary() };
   }
   return await syncSellerSpriteTokenFromBrowser({ reason: o.reason || 'auto-48h', simulateFail: !!o.simulateFail });
 }
