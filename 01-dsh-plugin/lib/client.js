@@ -391,13 +391,6 @@ function rankParentNote(p) {
     : '未采到（面板没给出, 可以补采再试）';
 }
 
-function rankTierOf(val, tiers) {
-  const t = (tiers && tiers.length) ? tiers : RANK_TIERS_DEFAULT;
-  const n = Number(String(val == null ? '' : val).replace(/[^\d]/g, ''));
-  if (!n) return null;
-  for (const x of t) if (x.max == null || n <= x.max) return x;
-  return t[t.length - 1];
-}
 /** 按底色亮度自动选黑字/白字(不然浅色底配白字看不见) */
 function rankTextColor(bg) {
   const s = String(bg || '').replace('#', '');
@@ -575,6 +568,20 @@ styles.insert('.zywb{display:flex;flex-direction:column;height:100%;min-height:0
       if (r.okRounds != null) summary += '成功 ' + r.okRounds + ' 轮; ';
       if (summary) rows.push(summary.replace(/; $/, ''));
       if (r.stopped) rows.push('⏹ 本次采集已被您手动停止 — 已采集数据已保存入库');
+      /* ★ 2026-12-19 分段耗时（详情 / 6国补齐 / BG / 总计）与 BG 未执行提示 */
+      if (r.perf && typeof r.perf === 'object') {
+        const pf = r.perf;
+        const sec = function (ms) { return (Math.round((Number(ms) || 0) / 100) / 10) + 's'; };
+        const parts = [];
+        if (pf.msDetail) parts.push('详情 ' + sec(pf.msDetail));
+        if (pf.msEnrich) parts.push('6国补齐 ' + sec(pf.msEnrich));
+        if (pf.msBg) parts.push('BG ' + sec(pf.msBg));
+        if (pf.totalMs) parts.push('总计 ' + sec(pf.totalMs));
+        if (parts.length) rows.push('⏱ 耗时: ' + parts.join(' · '));
+      }
+      if (r.bg && r.bg.total && !r.bg.checked && !r.bg.skippedNoAccount) {
+        rows.push('⚠ BG 未执行: ' + (r.bg.skipReason || '无可用智赢账号'));
+      }
       if (!rows.length) rows.push('✓ 采集完成');
       return rows;
     }
@@ -1242,6 +1249,17 @@ styles.insert('.zywb{display:flex;flex-direction:column;height:100%;min-height:0
                 rows.push('🔎 筛除明细: ' + topR);
               }
               if (g.spriteExpired) rows.push('⚠️ 卖家精灵 Token 已失效（已自动改走网页并发详情兜底，请在「⚙️ 设置」重新登录并获取 Token 以恢复 6 国高速补全）');
+              /* ★ 2026-12-19 分段耗时（详情 / 6国补齐 / BG / 总耗时） */
+              if (g.perf && typeof g.perf === 'object') {
+                var pf2 = g.perf;
+                var sec2 = function (ms) { return (Math.round((Number(ms) || 0) / 100) / 10) + 's'; };
+                var p2 = [];
+                if (pf2.shopDetailMs) p2.push('详情 ' + sec2(pf2.shopDetailMs));
+                if (pf2.msEnrich) p2.push('6国补齐 ' + sec2(pf2.msEnrich));
+                if (pf2.shopBgMs) p2.push('BG ' + sec2(pf2.shopBgMs));
+                if (pf2.totalMs) p2.push('总计 ' + sec2(pf2.totalMs));
+                if (p2.length) rows.push('⏱ 耗时: ' + p2.join(' · '));
+              }
               if (g.bg && g.bg.skippedNoAccount) {
                 var bgReasonMap = {
                   missing_wasm: '⚠️ 智赢 BG 未执行：缺少签名模块 zy-security.wasm（已降级跳过 BG，其余采集正常）',
@@ -2896,12 +2914,6 @@ comp ? h('div', { className: 'zyp-card' },
       }, [full]);
       const [catTree, setCatTree] = React.useState(null);      // {sources:{bc,bsr,none}, tree:[{cat1,count,children:[{cat2,count}]}]}
       const [tmCountryOpts, setTmCountryOpts] = React.useState([]);   // ★ 「排除商标国家」多选下拉的选项
-      /* ===== ★ 2026-10-18 单品选品分析「判定规则」说明 =====
-       * 用户问「判定规则在哪里呈现」—— 原来只存在于代码注释和卡片悬停的 why 里, 界面上点不到。
-       * 这里在工具栏给一个「❓ 选品规则」入口, 规则优先从后端 /api/products/insight-rules 取
-       * （单一真源在 erp/product-insight.js 的 RULES）, 取不到就用本地兜底文案。 */
-      const [rulesOpen, setRulesOpen] = React.useState(false);
-      const [rulesData, setRulesData] = React.useState(null);
       /* ★ 2026-11-28 高胜率品牌雷达弹窗状态 */
       const [radarOpen, setRadarOpen] = React.useState(false);
       const [radarData, setRadarData] = React.useState(null);
@@ -2920,26 +2932,6 @@ comp ? h('div', { className: 'zyp-card' },
           .catch(function () { setRadarBusy(false); });
       };
       const openRadar = function () { setRadarOpen(true); loadRadar(); };
-      const RULES_FALLBACK = [
-        { tone: 'hot', label: '精品强链接', short: '精品', color: '#f28b8b', verdict: '别正面刚', condition: '需求强度前 25% + 该品牌在本类目 ≤3 个品', advice: '一条链接打天下 —— 学它的价格带和配置, 不要正面拼' },
-        { tone: 'wide', label: '铺货型', short: '铺货', color: '#7ee2a8', verdict: '壁垒低可跟进', condition: '需求强度前 25% + 品牌铺货量 ≥ 铺货线', advice: '靠数量占位、没有强壁垒 —— 可以跟进, 拼的是选品和效率' },
-        { tone: 'junk', label: '垃圾铺货', short: '垃圾', color: '#8b93a0', verdict: '别学', condition: '需求强度后 50% + 品牌铺货量 ≥ 铺货线', advice: '没量还铺得多 —— 不要参考它的价格和配置' },
-        { tone: 'chance', label: '潜力样板', short: '潜力', color: '#8ab4ff', verdict: '可抄', condition: '上架 ≤365 天 + 跟卖 ≤3 + 评论 ≤100 + 需求强度 ≥ P50', advice: '刚起来就有量、还没被围剿 —— 可抄配置和定价, 尽快上' },
-        { tone: 'normal', label: '常规', short: '常规', color: '#c8b98a', verdict: '再判断', condition: '以上都不满足', advice: '中位水平 —— 结合价格带和利润再判断' },
-        { tone: 'none', label: '无需求数据', short: '缺需求', color: '#6b7480', verdict: '只做价格带', condition: '既无月销量、也无排名（或类目有效样本 <5）', advice: '只能按价格带定位, 建议补采月销或排名' },
-        { tone: 'nodata', label: '数据不足', short: '缺数据', color: '#5f6670', verdict: '先补采', condition: '没有上级类目 / 没有价格', advice: '补采类目后即可分析' },
-      ];
-      const openRules = function () {
-        setRulesOpen(true);
-        if (rulesData) return;
-        api('/api/products/insight-rules', 'GET', null).then(function (r) {
-          const j = (r && r.json) || {};
-          if (j && j.ok && Array.isArray(j.rules) && j.rules.length) setRulesData(j);
-          else setRulesData({ ok: true, rules: RULES_FALLBACK, thresholds: null, meta: null, fallback: true });
-        }).catch(function () {
-          setRulesData({ ok: true, rules: RULES_FALLBACK, thresholds: null, meta: null, fallback: true });
-        });
-      };
       /* ===== ★ 2026-11-08 BG（Brand Gating 品牌门槛）检测 =====
        * 逆向自智赢选品 5.1.27 的「BG检测」徽标（content.js）:
        *   账号列表 cmd=amazon_acc.sum / 检测 cmd=amazon_hub_restriction.get {aid, asin}
@@ -3389,7 +3381,7 @@ comp ? h('div', { className: 'zyp-card' },
       };
       const batchDelete = function () { const a = needSel(); if (!a) return; setMsg(null); setModal2({ title: '删除商品', rows: ['确定删除选中的 ' + a.length + ' 个商品吗?'], onOk: function () { api('/api/products/delete', 'POST', { asins: a }).then(function (r) { setMsg('🗑 已删除 ' + a.length + ' 个商品'); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
       const clearAll = function () { setModal2({ title: '一键清空', rows: ['⚠️ 确定清空全部商品吗? 清空后可点「↩ 重置」恢复种子数据。', '再次确认: 此操作不可撤销。'], onOk: function () { api('/api/products/clear', 'POST', {}).then(function (r) { setMsg('🧹 已清空'); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
-      const resetAll = function () { setModal2({ title: '重置种子', rows: ['恢复初始种子数据?'], onOk: function () { api('/api/products/reset', 'POST', {}).then(function () { setMsg('↩ 已重置'); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
+      const resetAll = function () { setModal2({ title: '重新载入商品库', rows: ['从数据库重新读取全部商品到内存（修复页面数据异常/不同步时用）。'], onOk: function () { api('/api/products/reset', 'POST', {}).then(function (r) { const j = (r && r.json) || {}; setMsg('↩ 已重新载入 ' + (j.total != null ? j.total + ' 个商品' : '商品库')); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
       const [modal2, setModal2] = React.useState(null);
       // ===== 导出表格: 勾选列 + 真实下载 (xlsx/csv 由后端生成, 浏览器直接落盘) =====
       // (expOpen 已在上面状态区声明)
@@ -4254,12 +4246,6 @@ comp ? h('div', { className: 'zyp-card' },
         h('button', { className: 'zyp-btn', onClick: function () { setPage(1); load(false); } }, '🔍 搜索'),
         h('button', { className: 'zyp-btn', style: fopen ? { borderColor: '#4f8cff', color: '#8ab4ff' } : undefined, onClick: function () { if (!fopen && !catTree) loadCatTree(); setFopen(!fopen); } }, '🎛 过滤条件' + (function () { const n = Object.keys(NF()).filter(function (k) { const val = flt[k]; return Array.isArray(val) ? val.length > 0 : (typeof val === 'boolean' ? val : (val !== '' && val != null)); }).length; return n ? ' (' + n + ')' : ''; })()),
         h('button', { className: 'zyp-btn', style: full ? { borderColor: '#4f8cff', color: '#8ab4ff' } : undefined, onClick: function () { setFull(!full); } }, full ? '⛶ 退出全屏' : '⛶ 全屏'),
-        /* ★ 2026-10-18 卡片上那些标签(精品/铺货/潜力/垃圾…)到底怎么判的 —— 规则表 + 阈值 + 数据来源 */
-        h('button', {
-          className: 'zyp-btn',
-          style: rulesOpen ? { borderColor: '#4f8cff', color: '#8ab4ff' } : undefined,
-          title: '看卡片上的选品标签是怎么判出来的: 规则表 · 阈值 · 需求强度来源',
-          onClick: openRules }, '❓ 选品规则'),
         h('button', {
           className: 'zyp-btn',
           style: radarOpen ? { borderColor: '#4f8cff', color: '#8ab4ff' } : undefined,
@@ -4292,7 +4278,7 @@ comp ? h('div', { className: 'zyp-card' },
         h('button', { className: 'zyp-btn', onClick: batchDelete }, '🗑 批量删除'),
         h('button', { className: 'zyp-btn', onClick: clearAll }, '🧹 一键清空'),
         h('button', { className: 'zyp-btn', style: expOpen ? { borderColor: '#4f8cff', color: '#8ab4ff' } : undefined, onClick: function () { setExpOpen(!expOpen); } }, '📊 导出表格'),
-        h('button', { className: 'zyp-btn', onClick: resetAll }, '↩ 重置'));
+        h('button', { className: 'zyp-btn', onClick: resetAll, title: '从数据库重新载入整个商品库（数据异常/不同步时用）' }, '↩ 重载库'));
       const selBar = h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, padding: '2px 2px 10px', flexWrap: 'wrap', fontSize: 13 } },
         h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }, title: '勾选/取消本页全部商品' },
           h('input', { type: 'checkbox', checked: !!allOn, ref: function (el) { if (el) el.indeterminate = someOn && !allOn; }, onChange: toggleAll }),
@@ -4508,57 +4494,6 @@ comp ? h('div', { className: 'zyp-card' },
                 h('div', { style: { marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
                   h('button', { className: 'zyp-btn', onClick: function () { zpLoad(); } }, '⟳ 重查'),
                   zpData.missing && zpData.missing.length ? h('span', { className: 'zyp-note' }, '未显示（拿不到）: ' + zpData.missing.join(' / ')) : null)))));
-      /* ★ 选品规则说明弹层（2026-10-18）: 规则/阈值优先读后端, 读不到用本地兜底 */
-      const rulesPanel = (function () {
-        if (!rulesOpen) return null;
-        const d = rulesData || { rules: RULES_FALLBACK, fallback: true };
-        const rules = d.rules || [];
-        const th = d.thresholds || null;
-        const meta = d.meta || {};
-        const hcell = function (t) {
-          return h('th', { key: t, style: { textAlign: 'left', padding: '5px 6px', opacity: .6, fontWeight: 600, borderBottom: '1px solid #333' } }, t);
-        };
-        const rows = rules.map(function (r) {
-          return h('tr', { key: r.tone, style: { borderBottom: '1px dashed #2a2a30' } },
-            h('td', { style: { padding: '5px 6px', whiteSpace: 'nowrap' } },
-              h('span', { style: { background: r.color || '#4a4a55', color: '#0b0b0e', borderRadius: 6, padding: '1px 6px', fontSize: 11.5, fontWeight: 800 } }, r.short || ''),
-              h('span', { style: { marginLeft: 6, fontWeight: 600 } }, r.label || '')),
-            h('td', { style: { padding: '5px 6px' } }, r.condition || ''),
-            h('td', { style: { padding: '5px 6px' } }, r.advice || ''));
-        });
-        const thLine = th
-          ? ('需求前 25% = 分位 ≥' + (th.demandStrongPct || 75) + '% · 需求后 50% = 分位 <' + (th.demandMidPct || 50) + '%'
-            + ' · 「一条链接」= 品牌在本类目 ≤' + (th.brandSingleMax || 3) + ' 个品'
-            + ' · 铺货线 = max(' + (th.fatMin || 6) + ', 类目中位品牌商品数 ×' + (th.fatMedianMult || 2) + ')'
-            + ' · 新 = 上架 ≤' + (th.freshDays || 365) + ' 天'
-            + ' · 没被围剿 = 跟卖 ≤' + (th.followQuietMax || 3)
-            + ' · 还没起评论 = 评论 ≤' + (th.reviewsQuietMax || 100))
-          : null;
-        return h('div', {
-          style: { position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,.66)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 },
-          onClick: function (e) { if (e.target === e.currentTarget) setRulesOpen(false); } },
-          h('div', { style: { background: 'var(--dsw-alias-bg-layer-1,#1b1b1f)', border: '1px solid #3a3a44', borderRadius: 12, width: 'min(900px,96vw)', maxHeight: '92vh', display: 'flex', flexDirection: 'column' } },
-            h('div', { style: { padding: '10px 14px', borderBottom: '1px solid #333', display: 'flex', alignItems: 'center', gap: 10 } },
-              h('b', null, '❓ 选品标签判定规则'),
-              h('span', { className: 'zyp-note' }, '商品管理里每张卡片上的标签就是按这张表判的'),
-              h('button', { className: 'zyp-btn', style: { marginLeft: 'auto' }, onClick: function () { setRulesOpen(false); } }, '✕ 关闭')),
-            h('div', { style: { padding: 12, overflow: 'auto' } },
-              h('div', { className: 'zyp-note', style: { marginBottom: 8, lineHeight: 1.8 } },
-                '① 需求强度: ' + (meta.demandBasis || '优先「销售额分位」(价格×月销量)；没有月销量时用「类目排名分位」；都没有 → 无需求数据'),
-                h('br'),
-                '② 对比基准: ' + (meta.groupBy || '同站点 + 同上级类目')),
-              h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } },
-                h('thead', null, h('tr', null, ['标签', '判定条件', '你该怎么办'].map(hcell))),
-                h('tbody', null, rows)),
-              thLine ? h('div', { style: { marginTop: 10 } },
-                h('div', { style: { fontWeight: 700, fontSize: 12.5, marginBottom: 4 } }, '阈值'),
-                h('div', { className: 'zyp-note', style: { lineHeight: 1.9 } }, thLine)) : null,
-              meta.note ? h('div', { className: 'zyp-note', style: { marginTop: 8 } }, 'ⓘ ' + meta.note) : null,
-              h('div', { className: 'zyp-note', style: { marginTop: 6, color: '#e0b25c' } },
-                '⚠ ' + (meta.coverageGap || '约 64% 的品没有上级类目（brand-links 采集路径不采类目）→ 只能标「数据不足」')),
-              d.fallback ? h('div', { className: 'zyp-note', style: { marginTop: 6, opacity: .7 } },
-                '（当前是本地兜底文案 —— 重启 DSH 后会从后端读实时规则）') : null)));
-      })();
       const radarModal = (function () {
         if (!radarOpen) return null;
         const items = (radarData && radarData.items) || [];
@@ -4641,7 +4576,6 @@ comp ? h('div', { className: 'zyp-card' },
         zpPanel,                       // ★ 智赢风格商品面板
         radarModal,
         acPanel,                       // ★ 账号管理弹层 / ★ 店铺可售体检弹层
-        rulesPanel,                      // ★ 选品标签判定规则弹层(点「❓ 选品规则」)
         famModalEl,                      // ★ 变体族对比弹窗(固定定位, 放在缩放容器【外面】才不会被 zoom 拉变形)
         varModalEl,                      // ★ 变体商品（卡片格式）弹层
         rankCfgModal,                    // ★ 排名数字底色配置

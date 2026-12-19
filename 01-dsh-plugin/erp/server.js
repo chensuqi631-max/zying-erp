@@ -222,7 +222,6 @@ let spApi = require('./sp-api.js');
 let cloudCollector = require('./cloud-collector.js');
 const ifastClient = require('./ifast-client.js');
 const zyFreight = require('./zy-freight.js');
-const variantColor = require('./variant-color.js');   // 变体颜色识别   // 智赢实时运价（逆向 RPC）   // ifast.top 直连（上架系统）   // 智赢账号密码统一保管（AES-256-GCM）   // 无头浏览器找品（只拿 ASIN，不依赖智赢插件）   // 智赢数据源直连通道（逆向 5.2.0 签名）
 
 /* 批量知产查重的作业状态(内存态, 重启即清) —— 查重是"一串串行外部请求",
  * 一次批量几十分钟, 不能让 HTTP 连接挂着等, 所以学采集那样做成"后台跑 + 轮询进度"。 */
@@ -481,69 +480,10 @@ try {
 let branddb = load('branddb.json', []);
 let rules = load('rules.json', []);
 let claims = load('claims.json', []);            // 草稿箱
-let repriceHistory = load('reprice.json', []);   // 调价历史
 // AI 对话配置 (后端存储, 任何浏览器生效; apiKey 不回传给前端)
-let aiConfig = load('ai-config.json', { name: 'DeepSeek', baseURL: 'https://api.deepseek.com', model: 'deepseek-v4-flash', apiKey: '' });
 
 // ===== AI 调用封装 (断线自动重连): 网络错误/超时/5xx 自动重试 (指数退避) =====
 // 重试条件: 连接失败/超时(AbortError)/429限流/5xx; 4xx 参数错误不重试 (重试无意义)
-async function callAI(messages, opts = {}) {
-  const base = String(aiConfig.baseURL || '').trim().replace(/\/+$/, '');
-  const mdl = String(aiConfig.model || '').trim();
-  const key = String(aiConfig.apiKey || '').trim();
-  if (!base || !mdl || !key) throw new Error('请先在「工作台 → AI 设置」中填写 API Key');
-  const maxRetries = Math.max(1, opts.maxRetries || 4);   // 最多重试次数 (默认4: 初始+4次重试)
-  const perTimeout = opts.timeoutMs || 60000;             // 单次请求超时
-  const temperature = opts.temperature != null ? opts.temperature : 0.7;
-  const maxTokens = opts.maxTokens || 2000;
-  let lastErr = null;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    if (attempt > 0) {
-      // 指数退避: 1s → 2s → 4s → 8s (最多)
-      const delay = Math.min(8000, 1000 * Math.pow(2, attempt - 1));
-      await new Promise((r) => setTimeout(r, delay));
-    }
-    let ctrl = null, timer = null;
-    try {
-      ctrl = new AbortController();
-      timer = setTimeout(() => ctrl.abort(), perTimeout);
-      const resp = await fetch(base + '/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-        body: JSON.stringify({ model: mdl, messages, temperature, max_tokens: maxTokens }),
-        signal: ctrl.signal });
-      clearTimeout(timer);
-      const text = await resp.text();
-      // 可重试的状态码: 429(限流) / 5xx(服务端错误) / 网络层已在 catch 处理
-      if (!resp.ok) {
-        let detail = '';
-        try { const e = JSON.parse(text); detail = ((e.error && (e.error.message || e.error.code)) || text.slice(0, 200)); } catch { detail = text.slice(0, 200); }
-        const retriable = resp.status === 429 || resp.status >= 500;
-        if (retriable && attempt < maxRetries) { lastErr = new Error('AI 服务暂时不可用 (HTTP ' + resp.status + '), 自动重连 ' + (attempt + 1) + '/' + maxRetries + ': ' + detail); continue; }
-        throw new Error('AI 服务错误 (HTTP ' + resp.status + '): ' + detail);
-      }
-      let data = null;
-      try { data = JSON.parse(text); } catch {}
-      const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-      if (content == null) {
-        if (attempt < maxRetries) { lastErr = new Error('AI 返回格式异常, 自动重连 ' + (attempt + 1) + '/' + maxRetries); continue; }
-        throw new Error('AI 返回格式异常: ' + text.slice(0, 200));
-      }
-      return content;
-    } catch (e) {
-      if (timer) clearTimeout(timer);
-      const isTimeout = e && e.name === 'AbortError';
-      const isNetwork = e && (e.cause === 'ECONNRESET' || /fetch failed|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|socket|network/i.test(String(e.message)));
-      // 超时或网络断开 → 自动重连; 其他错误(参数等)直接抛
-      if ((isTimeout || isNetwork) && attempt < maxRetries) {
-        lastErr = new Error((isTimeout ? 'AI 请求超时 (' + perTimeout + 's)' : 'AI 连接断开') + ', 自动重连 ' + (attempt + 1) + '/' + maxRetries);
-        continue;
-      }
-      throw e;
-    }
-  }
-  throw lastErr || new Error('AI 调用失败');
-}
 let flywheel = load('flywheel.json', {
   compliance: { total: 0, corrected: 0, rulesSunk: 0, accuracy: 0.82 },
   pricing: { total: 0, buyBoxWin: 0, winRate: 0.6, suggestions: [] },
@@ -1546,109 +1486,10 @@ let peers = load(PEERS_FILE, []);
 if (!Array.isArray(peers)) peers = [];
 let peerData = load(PEER_DATA_FILE, {});
 if (!peerData || typeof peerData !== 'object' || Array.isArray(peerData)) peerData = {};
-function peerSave() { try { save(PEERS_FILE, peers, true) } catch (e) { console.error('[peers] 落盘失败: ' + ((e && e.message) || e)) } }
-function peerDataSave() { try { save(PEER_DATA_FILE, peerData, true) } catch (e) { console.error('[peers] 缓存落盘失败: ' + ((e && e.message) || e)) } }
-const peerNormUrl = (raw) => {
-  let u = String(raw == null ? '' : raw).trim();
-  if (!u) return '';
-  if (!/^https?:\/\//i.test(u)) u = 'http://' + u;
-  return u.replace(/\/+$/, '');
-};
 /** 极简 JSON 请求(只给 peer 用, 不走 fetch 免得受代理影响) */
-function peerHttp(urlStr, method, body, timeoutMs) {
-  return new Promise((resolve) => {
-    let u;
-    try { u = new URL(urlStr) } catch (e) { return resolve({ ok: false, error: '地址不合法: ' + urlStr }) }
-    const isHttps = u.protocol === 'https:';
-    const lib = isHttps ? require('https') : http;
-    const data = body ? Buffer.from(JSON.stringify(body)) : null;
-    const req = lib.request({
-      host: u.hostname, port: u.port || (isHttps ? 443 : 80), path: u.pathname + (u.search || ''),
-      method: method || 'GET', timeout: timeoutMs || 12000,
-      headers: Object.assign({ 'Content-Type': 'application/json' }, data ? { 'Content-Length': data.length } : {}) }, (res) => {
-      let b = '';
-      res.on('data', (c) => b += c);
-      res.on('end', () => {
-        let j = null;
-        try { j = b ? JSON.parse(b) : {} } catch (e) { j = { error: String(b).slice(0, 160) } }
-        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json: j });
-      });
-    });
-    req.on('error', (e) => resolve({ ok: false, error: (e && e.code) || String((e && e.message) || e) }));
-    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: '超时' }) });
-    if (data) req.write(data);
-    req.end();
-  });
-}
 /** 精简字段: 只传同步/判决需要的(别把 1MB 的明细整包搬) */
-function peerCompactClaim(c) {
-  return {
-    key: c.key, asin: c.asin, site: c.site, siteId: c.siteId || null,
-    storeId: c.storeId || null, storeName: c.storeName || null, shop: c.shop || null,
-    parentAsin: c.parentAsin || null, status: c.status || 'listed', at: c.at || null,
-    machineId: c.machineId || null, machineName: c.machineName || null,
-    title: c.title ? String(c.title).slice(0, 120) : null, brand: c.brand || null, image: c.image || null,
-    overrides: Array.isArray(c.overrides) ? c.overrides.slice(-5) : [] };
-}
-function peerCompactItem(it) {
-  return {
-    key: it.key, asin: it.asin, sku: it.sku || null, site: it.site || null, siteId: it.siteId || null,
-    country: it.country || null, storeId: it.storeId || null, storeName: it.storeName || null,
-    title: it.title ? String(it.title).slice(0, 140) : null, brand: it.brand || null, image: it.image || null,
-    price: it.price == null ? null : it.price, stock: it.stock == null ? null : it.stock,
-    status: it.status || 'listed', statusText: it.statusText || null,
-    createTime: it.createTime || null, createUserName: it.createUserName || null };
-}
 /** 导出给 peer 的数据(只导本地, 不导"转手来的") */
-function peerExportPayload() {
-  return {
-    ok: true, at: now(),
-    machine: { id: machineInfo.id, name: machineInfo.name },
-    claims: listingClaims.map(peerCompactClaim),
-    items: ifastItems.map(peerCompactItem) };
-}
 /** 收到 peer 推来的数据 → 存到 peer-data.json[peerId], 不污染本地库 */
-function peerImportPayload(payload) {
-  const m = (payload && payload.machine) || {};
-  const pid = String(m.id || m.name || 'peer-unknown');
-  /* ★ 2026-10-24: 两台机器 hostname 常常一样(都叫 PC-xxx) → 优先用【连接时给它起的名字】, 否则界面分不清谁是谁 */
-  const mine = peers.find((p) => p && String(p.id) === pid);
-  const name = String((mine && mine.name) || m.name || pid);
-  const cur = peerData[pid] || { claims: [], items: [], at: null, name: name };
-  if (!cur.name || cur.name === (m.name || '')) cur.name = name;
-  const cm = new Map((cur.claims || []).map((c) => [c && c.key, c]));
-  let cAdd = 0, cUpd = 0;
-  for (const c of (payload.claims || [])) {
-    if (!c || !c.key) continue;
-    const old = cm.get(c.key);
-    if (!old) { cm.set(c.key, c); cAdd++ }
-    else if (String(c.at || '') >= String(old.at || '')) {
-      /* 同一条 → 取时间较新的; overrides 合并(审计别丢) */
-      const ov = (old.overrides || []).concat(c.overrides || []);
-      cm.set(c.key, Object.assign({}, old, c, { overrides: ov.slice(-10) }));
-      cUpd++;
-    }
-  }
-  const im = new Map((cur.items || []).map((x) => [x && x.key, x]));
-  let iAdd = 0, iUpd = 0;
-  for (const it of (payload.items || [])) {
-    if (!it || !it.key) continue;
-    if (im.has(it.key)) iUpd++; else iAdd++;
-    im.set(it.key, it);
-  }
-  cur.claims = Array.from(cm.values());
-  cur.items = Array.from(im.values());
-  cur.name = name;
-  cur.machine = { id: pid, name: name };
-  cur.at = now();
-  peerData[pid] = cur;
-  peerDataSave();
-  /* ★ 2026-10-24 修: 收完必须重建判决索引 —— 否则"刚同步来的凭证明明在库里, 却拦不住" */
-  try { claimIdxRebuild() } catch (e) {}
-  const rec = peers.find((p) => p && String(p.id) === pid);
-  if (rec) { rec.lastSyncAt = cur.at; rec.claims = cur.claims.length; rec.items = cur.items.length; peerSave() }
-  return { ok: true, peerId: pid, name: name, claimsAdded: cAdd, claimsUpdated: cUpd, itemsAdded: iAdd, itemsUpdated: iUpd, claims: cur.claims.length, items: cur.items.length };
-}
 /** 合并视图: 本地 + 所有 peer(带 src) */
 function allClaimsWithSrc() {
   const out = listingClaims.map((c) => Object.assign({}, c, { src: 'local', srcName: machineInfo.name || '本机' }));
@@ -1672,43 +1513,8 @@ function allItemsWithSrc() {
 try { claimIdxRebuild() } catch (e) {}
 
 /** peer 状态: 在线探测(2.5s) + 数据条数 */
-async function peerStatusList() {
-  const out = [];
-  for (const p of peers) {
-    if (!p || !p.url) continue;
-    const probe = await peerHttp(p.url + '/api/machine', 'GET', null, 2500);
-    const box = peerData[p.id] || {};
-    out.push({
-      id: p.id, name: p.name || (box.name || p.id), url: p.url, at: p.at || null,
-      online: !!(probe && probe.ok), lastSyncAt: p.lastSyncAt || box.at || null,
-      claims: (box.claims || []).length, items: (box.items || []).length,
-      error: probe && probe.ok ? null : (probe && (probe.error || (probe.json && probe.json.error))) || null });
-  }
-  return out;
-}
 
 /** 一次双向同步: 拉对方 → 存缓存; 再把我本地的推给对方 */
-async function peerSyncOne(rec) {
-  if (!rec || !rec.url) return { ok: false, error: '没有地址' };
-  const t0 = Date.now();
-  const pull = await peerHttp(rec.url + '/api/sync/export', 'GET', null, 30000);
-  if (!pull.ok) {
-    return {
-      ok: false, url: rec.url,
-      error: '拉取失败: ' + ((pull && (pull.error || (pull.json && pull.json.error))) || ('HTTP ' + (pull && pull.status))) };
-  }
-  const imp = peerImportPayload(pull.json);
-  try { claimIdxRebuild() } catch (e) {}
-  const push = await peerHttp(rec.url + '/api/sync/import', 'POST', peerExportPayload(), 30000);
-  rec.lastSyncAt = now();
-  peerSave();
-  return {
-    ok: true, ms: Date.now() - t0,
-    pulled: { claims: (pull.json.claims || []).length, items: (pull.json.items || []).length, machine: pull.json.machine || null },
-    imported: imp,
-    pushed: push.ok ? (push.json || {}) : null,
-    pushError: push.ok ? null : ((push.error || (push.json && push.json.error)) || ('HTTP ' + push.status)) };
-}
 
 /* 首次启动(台账为空)时, 从上架记录把历史台账恢复出来(幂等) */
 if (!listingClaims.length) {
@@ -2482,38 +2288,6 @@ function complianceCheck(product) {
 }
 
 // 人工纠错 → 飞轮沉淀 (同错≥3次自动入库)
-const corrCounts = {};
-function correctCompliance(product, userVerdict) {
-  const prev = flywheel.compliance;
-  prev.corrected++;
-  // 模拟: 纠错计数, 达到阈值3次沉淀新规则
-  const key = `${product.asin}:${userVerdict}`;
-  corrCounts[key] = (corrCounts[key] || 0) + 1;
-  let newRule = null;
-  if (corrCounts[key] >= 3 && !rules.some((r) => r.title.includes(product.brand))) {
-    newRule = {
-      id: 'R-' + String(100 + rules.length).padStart(3, '0'),
-      type: 'compliance',
-      title: `${product.brand} 判定修正 (人工纠错沉淀)`,
-      desc: `用户将 ${product.brand} (${product.asin}) 的检测结果纠正为「${userVerdict}」, 累计${corrCounts[key]}次, 自动沉淀`,
-      source: 'flywheel',
-      createdAt: now(),
-      hits: 0,
-      enabled: true };
-    rules.push(newRule);
-    prev.rulesSunk++;
-    save('rules.json', rules);
-  }
-  // 更新品牌库 (人工纠错回流)
-  const b = branddb.find((x) => x.name.toLowerCase() === (product.brand || '').toLowerCase());
-  if (b) {
-    b.status = userVerdict === '已备案' ? 'registered' : userVerdict === '未备案' ? 'notfound' : b.status;
-    save('branddb.json', branddb);
-  }
-  prev.accuracy = Math.min(0.99, prev.accuracy + 0.005);
-  save('flywheel.json', flywheel);
-  return { corrected: true, newRule, counts: corrCounts[key], accuracy: prev.accuracy };
-}
 
 // ===== 真实采集 (fetch 抓 amazon 页面 + 智赢 API 补全, 失败降级历史数据) =====
 /* ★ 2026-11-12 安全修复（市场评审 fkysly 指出）: 这里原来把智赢服务令牌写成了默认值,
@@ -8738,10 +8512,25 @@ async function hcCollectMode(mode, j, jobCtx) {
       } else {
         const use = maxShops ? sellers.slice(0, maxShops) : sellers;
         if (!use.length) {
-          shopFail++;
-          if (job) {
-            linkJobs.mark(job, 'link', 'failed', { url: su, kind: 'product', asin, site: linkSite, err: '未提取到跟卖卖家' });
-            saveJob(false);
+          /* ★ 2026-12-19 兜底：取不到跟卖卖家（常见于 Amazon 限流/单卖家页）→ 直接把该 ASIN 本体采纳入库，不再整条判失败 */
+          let fb = null;
+          try { fb = await persistShopAsins([asin], linkSite); } catch (eFb) { fb = null; }
+          if (fb && ((fb.created || 0) + (fb.updated || 0) > 0)) {
+            shopOk++;
+            all.add(asin);
+            if (!bySite.has(linkSite)) bySite.set(linkSite, new Set());
+            bySite.get(linkSite).add(asin);
+            linkAdded += fb.created || 0; linkUpdated += fb.updated || 0;
+            if (job) {
+              linkJobs.mark(job, 'link', 'done', { url: su, kind: 'product', asin, site: linkSite });
+              saveJob(false);
+            }
+          } else {
+            shopFail++;
+            if (job) {
+              linkJobs.mark(job, 'link', 'failed', { url: su, kind: 'product', asin, site: linkSite, err: '未提取到跟卖卖家' });
+              saveJob(false);
+            }
           }
         } else {
           if (job) {
@@ -11344,29 +11133,6 @@ async function cdpListDirectCollect(url, opts = {}) {
  * 智赢插件的面板是异步逐个分析的: 已填面板数会先涨后停。这里每 tick 采样一次, 连续两次不增长
  * 就认为"分析完 / 卡住了", 或达到目标比例(默认 75%)直接返回 —— 既不白等, 也不漏数据。
  */
-async function cdpWaitPanelReady(send, opts = {}) {
-  const maxMs = Math.min(120000, Math.max(3000, opts.maxMs || 30000));
-  const tickMs = Math.max(1000, opts.tickMs || 2500);
-  const needRatio = opts.needRatio != null ? opts.needRatio : 0.75;
-  const t0 = Date.now();
-  let last = -1, stable = 0, filled = 0, panels = 0;
-  while (Date.now() - t0 < maxMs) {
-    try {
-      const r = await send('Runtime.evaluate', {
-        expression: `(() => { const ps = [...document.querySelectorAll('[data-zying-asin]')];
-          return JSON.stringify({ panels: ps.length, filled: ps.filter(function (p) { return (p.innerText || '').length > 20; }).length }); })()`,
-        returnByValue: true });
-      const v = JSON.parse((r && r.result && r.result.value) || '{}');
-      panels = v.panels || 0; filled = v.filled || 0;
-    } catch (e) { /* 采样失败不中断 */ }
-    if (filled === last) stable++; else stable = 0;
-    last = filled;
-    if (panels > 0 && filled >= Math.ceil(panels * needRatio)) break;
-    if (stable >= 2 && filled > 0) break;
-    await new Promise((res) => setTimeout(res, tickMs));
-  }
-  return { panels, filled, waitedMs: Date.now() - t0, ratio: panels ? Math.round((filled / panels) * 100) / 100 : 0 };
-}
 
 /**
  * 蓝海选品扫描 (只读, 不入库)
@@ -11375,73 +11141,8 @@ async function cdpWaitPanelReady(send, opts = {}) {
  * 卡片字段 + 插件面板字段读回来, 交给 selection-score.js 算五维分与候选。
  * 目的: 选品是"看"的动作, 不该污染商品库; 确认要的品再走「加入商品库 + 一键补采」。
  */
-async function cdpSelectionScan(url, opts = {}) {
-  const maxPages = Math.min(10, Math.max(1, opts.maxPages || 1));
-  const waitPluginMs = Math.min(40000, Math.max(0, opts.waitPluginMs != null ? opts.waitPluginMs : 12000));
-  const siteMatch = url.match(/amazon\.(com\.au|co\.uk|com|com\.mx|com\.br|de|fr|it|es|co\.jp|ca|in|nl|se|pl)/);
-  const site = siteMatch && CDP_SITE_CODE[siteMatch[1]] ? CDP_SITE_CODE[siteMatch[1]] : 'uk';
-  const tabs = await cdpGetTabs();
-  const page = tabs.find((t) => t.type === 'page' && t.url.includes('amazon')) || tabs.find((t) => t.type === 'page');
-  if (!page) throw new Error('Edge 无可用页面标签, 请确认 Edge 以 --remote-debugging-port=9222 启动');
-  const { send } = await cdpConnect(page.webSocketDebuggerUrl);
-
-  await send('Page.navigate', { url });
-  await new Promise((r) => setTimeout(r, 8000));
-  const glowChanged = await cdpSetGlowAddress(send, url, site);
-  if (glowChanged) {
-    await send('Page.navigate', { url });
-    await new Promise((r) => setTimeout(r, 8000));
-  }
-
-  const all = [];
-  const seen = new Set();
-  let health = null;
-  let ready = null;
-  for (let pg = 1; pg <= maxPages; pg++) {
-    if (collectStopRequested()) break;
-    if (pg > 1) {
-      const pgUrl = /\bpage=\d+/.test(url) ? url.replace(/\bpage=\d+/, 'page=' + pg)
-        : /\bpg=\d+/.test(url) ? url.replace(/\bpg=\d+/, 'pg=' + pg)
-          : url + (url.includes('?') ? '&' : '?') + 'pg=' + pg;
-      await send('Page.navigate', { url: pgUrl });
-      await new Promise((r) => setTimeout(r, 7000));
-    }
-    // 榜单页懒加载: 小步滚动 —— 实测智赢插件的面板【只在标签页前台且卡片进入视口时才填数据】
-    // (2026-12-18 默认不再抢前台: 后台采集时跳过切前台; ZYING_COLLECT_BROWSER_FRONT=1 时恢复旧行为)
-    if (COLLECT_BROWSER_FRONT) { try { await send('Page.bringToFront', {}); } catch (e) {} }
-    const sweep = async (times, frac, dwell) => {
-      for (let i = 0; i < times; i++) {
-        await send('Runtime.evaluate', { expression: 'window.scrollBy(0, Math.round(window.innerHeight*' + frac + '))' });
-        await new Promise((r) => setTimeout(r, dwell));
-      }
-    };
-    await sweep(16, 0.5, 1100);
-    await new Promise((r) => setTimeout(r, 5000));
-    await send('Runtime.evaluate', { expression: 'window.scrollTo(0, 0)' });
-    await new Promise((r) => setTimeout(r, 1200));
-    await sweep(16, 0.5, 700);
-    await send('Runtime.evaluate', { expression: 'window.scrollTo(0, 0)' });
-    // ★ P0-2: 就绪轮询取代硬等 —— 面板填满 75% 或连续两次不增长就继续, 省掉无谓等待
-    const readyNow = await cdpWaitPanelReady(send, { maxMs: Math.max(waitPluginMs, 8000) });
-    ready = readyNow;
-    console.log('[selection] 面板就绪:', JSON.stringify(readyNow));
-    health = await cdpPageHealth(send);
-    if (!health.ok) throw new Error('页面异常(' + health.kind + '): ' + String(health.title || health.url || '').slice(0, 80));
-    const r = await send('Runtime.evaluate', { expression: LIST_CARD_EXPR, returnByValue: true });
-    let items = [];
-    try { items = JSON.parse(r.result.value); } catch (e) { throw new Error('列表页解析失败: ' + e.message); }
-    const fresh = items.filter((x) => !seen.has(x.asin));
-    fresh.forEach((x) => seen.add(x.asin));
-    for (const x of fresh) all.push({ ...x, cat: null, catName: null, site });
-    bumpCollectProgress({ step: '选品扫描', items: all.length, page: pg, pages: maxPages, rounds: pg });
-    if (items.length < 12) break;
-  }
-  if (!all.length) throw new Error('未提取到商品 (页面正常但无卡片: 确认是 Amazon 列表/榜单页, 且插件已注入)');
-  return { site, url, pages: maxPages, total: all.length, items: all, ready, health: { kind: health && health.kind, panelCount: health && health.panelCount, asinCount: health && health.asinCount } };
-}
 
 // ===== 蓝海选品: 扫描 + 评分结果 (进程内保留最近一次, 供导表/入库) =====
-let selectionLast = null;
 
 // ===== 列表页筛选采集: 列表页直采(含插件信息) → 采集筛选前置过滤 → 只跳转通过筛选的商品取详情页数据 =====
 // 流程: 列表页翻页提取(插件 FBA/排名/卖家数/1688) → preFilterByList 前置筛(可用字段) →
@@ -14697,62 +14398,8 @@ function publish(ids) {
 }
 
 // 智能调价: 目标价 = 最低价 - 差额, ≥ 保底价
-function runReprice() {
-  const runs = [];
-  const published = claims.filter((c) => c.status === 'published').slice(0, 8);
-  const targets = published.length ? published : claims.slice(0, 8);
-  targets.forEach((c) => {
-    const p = products.find((x) => x.asin === c.asin);
-    if (!p) return;
-    const diff = 0.5;                                   // 差额 (默认0.5)
-    const floor = Math.round(p.netProfit * 1.15 * 100) / 100 + 3; // 保底价 = 成本*1.15
-    const lowest = Math.round((p.price * (0.9 + Math.random() * 0.05)) * 100) / 100;
-    const target = Math.max(Math.round((lowest - diff) * 100) / 100, floor);
-    const win = Math.random() < 0.78;
-    if (win) flywheel.pricing.buyBoxWin++;
-    flywheel.pricing.total++;
-    const rec = {
-      asin: c.asin, lowest, diff, floor, target, win, at: now() };
-    repriceHistory.unshift(rec);
-    runs.push(rec);
-  });
-  flywheel.pricing.winRate = Math.round(flywheel.pricing.buyBoxWin / Math.max(1, flywheel.pricing.total) * 100) / 100;
-  // 策略自优化: 每7天聚合 (demo: 每次生成建议)
-  const s = { date: now().slice(0, 10), avgWinRate: flywheel.pricing.winRate, suggestion: flywheel.pricing.winRate < 0.7 ? '购物车获取率偏低, 建议差额提升至 1.0' : '差额 0.5 表现良好, 维持现状' };
-  flywheel.pricing.suggestions.push(s);
-  save('reprice.json', repriceHistory);
-  save('flywheel.json', flywheel);
-  return { runs, stats: { total: flywheel.pricing.total, winRate: flywheel.pricing.winRate, suggestion: s } };
-}
 
 // AI Agent 选品评估 (模板化生成)
-function agentAssess(asin) {
-  const p = products.find((x) => x.asin === asin);
-  if (!p) return { error: '商品不存在' };
-  const comp = complianceCheck(p);
-  // ★ 2026-09-24 P0-3d: aiScore / aiSuggestPrice 现在可能是 null (价格或商标数未采到)。
-  //   旧写法两处后果: ① priceRange 会算出 "-0.8 ~ 0.3" 这种负价;
-  //   ② verdict 里 `null >= 55` 为 false → 静默落成「谨慎跟卖」, 把"没数据"说成"评估过但不推荐"。
-  const hasScore = p.aiScore != null && !isNaN(p.aiScore);
-  const hasPrice = p.aiSuggestPrice != null && !isNaN(p.aiSuggestPrice);
-  const priceLow = hasPrice ? Math.round((p.aiSuggestPrice - 0.8) * 100) / 100 : null;
-  const priceHigh = hasPrice ? Math.round((p.aiSuggestPrice + 0.3) * 100) / 100 : null;
-  const na = (v) => (v == null ? '未采到' : v);
-  const verdict = comp.level === 'high' ? '不建议跟卖'
-    : !hasScore ? '数据不足, 需先补采 (无评分/价格)'
-    : p.aiScore >= 75 ? '强烈建议跟卖' : p.aiScore >= 55 ? '建议跟卖' : '谨慎跟卖';
-  return {
-    asin: p.asin, brand: p.brand, title: p.title,
-    feasibility: hasScore ? p.aiScore : null, risk: comp.level, verdict,
-    priceRange: hasPrice ? `${priceLow} ~ ${priceHigh} ${p.currency}` : null,
-    reason: `合规检测: ${comp.level === 'high' ? '高风险, 命中品牌/专利库' : '低风险, 未命中敏感项'}; 商标记录 ${na(p.trademarkCount)} 条; 月销 ${na(p.monthlySales)}; 跟卖数 ${na(p.followCount)}; 中国卖家: ${p.chinaSeller === true ? '是' : p.chinaSeller === false ? '否' : '未知'}`,
-    suggestions: [
-      p.chinaSeller === true ? '注意: 原卖家为中国卖家, 价格战风险高, 建议差额加大' : '原卖家非中国卖家, 价格相对稳定',
-      p.monthlySales != null && p.monthlySales > 3000 ? '月销高, 抢购物车收益大, 优先调价' : '月销一般, 建议先观察再跟',
-      hasPrice ? `建议定价 ${priceLow} ~ ${priceHigh} ${p.currency}, 保底价不低于成本+15%` : '价格未采到, 暂无法给出定价建议 (先补采)',
-    ],
-    sources: comp.reasons };
-}
 
 // 通知 (飞书/企微模拟)
 /* ===== 多链接采集入库（《多链接采集-完整代码.js》第 2.2 部分）=====
@@ -16326,29 +15973,6 @@ const opHandler = (req, res) => {
   }
 
       // ---- AI 对话 (工作台): 代理到 OpenAI 兼容 Chat Completions (DeepSeek/OpenAI/自建), 配置存后端 ----
-      if (p === '/api/ai/config' && req.method === 'GET') {
-        return send(200, { name: aiConfig.name || '', baseURL: aiConfig.baseURL || '', model: aiConfig.model || '', configured: !!(aiConfig.apiKey), apiKeyMasked: aiConfig.apiKey ? 'sk-' + String(aiConfig.apiKey).slice(-4) : '' });
-      }
-      if (p === '/api/ai/config' && req.method === 'POST') {
-        if (!isLocalAddr(req)) return send(403, { error: '该操作仅允许在 ERP 所在的那台机器上执行' });
-        if (j.name != null) aiConfig.name = String(j.name).trim();
-        if (j.baseURL != null) aiConfig.baseURL = String(j.baseURL).trim().replace(/\/+$/, '');
-        if (j.model != null) aiConfig.model = String(j.model).trim();
-        if (j.apiKey != null && j.apiKey !== '') aiConfig.apiKey = String(j.apiKey).trim();
-        if (j.clearKey === true) aiConfig.apiKey = '';
-        save('ai-config.json', aiConfig);
-        return send(200, { ok: true, configured: !!(aiConfig.apiKey), apiKeyMasked: aiConfig.apiKey ? 'sk-' + String(aiConfig.apiKey).slice(-4) : '' });
-      }
-      if (p === '/api/ai/chat' && req.method === 'POST') {
-        if (!isLocalAddr(req)) return send(403, { error: '该操作仅允许在 ERP 所在的那台机器上执行' });
-        try {
-          // 断线/超时自动重连 (最多4次尝试, 指数退避); 单次45s
-          const content = await callAI(Array.isArray(j.messages) ? j.messages : [], { timeoutMs: 45000 });
-          return send(200, { content });
-        } catch (e) {
-          return send(500, { error: 'AI 调用失败: ' + (e && e.message || String(e)) });
-        }
-      }
 
       // ---- 采集停止控制 ----
       // 任何采集接口(除 stop 外)开始前清空上次停止标志 → 停止后下一次采集正常开始
@@ -16909,27 +16533,6 @@ const opHandler = (req, res) => {
       }
 
       // ---- 数据体检/修复: 全库用真实收口函数重算排名字段 + 清洗脏值 (幂等, 纯本地, 不联网) ----
-      if (p === '/api/maintenance/normalize-products' && req.method === 'POST') {
-        let cBrand = 0, cFollow = 0, cUrl = 0, cBsrCat = 0, cRank = 0, cRankCat = 0, cBsr = 0, cCat = 0;
-        for (const it of products) {
-          const b = { brand: it.brand, followCount: it.followCount, url: it.url, bsrCat: it.bsrCat,
-                      rp: it.rankParent, rc: it.rankChild, rps: it.rankParentSrc, rpc: it.rankParentCat,
-                      cat1: it.cat1, catSrc: it.catSrc,
-                      bsr: Array.isArray(it.bsr) ? it.bsr.length : -1 };
-          sanitizeProductFields(it);
-          applyRankFields(it);
-          if (it.brand !== b.brand) cBrand++;
-          if (it.followCount !== b.followCount) cFollow++;
-          if (it.url !== b.url) cUrl++;
-          if (it.bsrCat !== b.bsrCat) cBsrCat++;
-          if (it.rankParent !== b.rp || it.rankChild !== b.rc || it.rankParentSrc !== b.rps) cRank++;
-          if (it.rankParentCat !== b.rpc) cRankCat++;
-          if ((Array.isArray(it.bsr) ? it.bsr.length : -1) !== b.bsr) cBsr++;
-          if (it.cat1 !== b.cat1 || it.catSrc !== b.catSrc) cCat++;
-        }
-        try { save('products.json', products); } catch (e) { return send(500, { error: '落盘失败: ' + e.message }); }
-        return send(200, { ok: true, total: products.length, cBrand, cFollow, cUrl, cBsrCat, cRank, cRankCat, cBsr, cCat });
-      }
 
       // ---- 补采排名: 对无排名商品批量读详情页 BSR (可指定 asins 或自动取无排名商品, 可停止) ----
 
@@ -17709,14 +17312,6 @@ const opHandler = (req, res) => {
           note: '未上榜 = 插件面板已分析完且确实没有根类目排名行; 未采集到 = 还没采到(可补采); 旧数据没有状态字段 → 算未采集到' });
       }
 
-      /* ★ 2026-10-18 单品选品分析的判定规则（界面「❓ 选品规则」读这个, 真源在 product-insight.js） */
-      if (p === '/api/products/insight-rules' && req.method === 'GET') {
-        return send(200, {
-          ok: true,
-          rules: productInsight.RULES,
-          thresholds: productInsight.THRESHOLDS,
-          meta: productInsight.RULES_META });
-      }
       /* ★ 2026-11-16 §3.9 可疑数据清单 v2 —— 只报【真实错误】，不再用"品牌不在标题"（私标占比太高，会把 15.9 万条正常品算进去）
        *   分类: fake-reviews(评论<10) / no-title / no-price / brand-status-text / rating-without-reviews / no-brand / suspect-mark */
       if (p === '/api/products/suspects' && req.method === 'GET') {
@@ -19416,28 +19011,15 @@ const opHandler = (req, res) => {
         return send(200, { cleared: before, remain: 0 });
       }
 
-      // 重置商品库 (恢复种子数据)
+      // 从商品库重新载入（原「重置种子数据」依赖的演示数据生成器 _tools/_build_demo_data.js 已下线，见 2026-12-19 精简）
       if (p === '/api/products/reset' && req.method === 'POST') {
         if (!isLocalAddr(req)) return send(403, { error: '仅允许本机调用(危险操作)' });
         try {
-          const seedFile = path.join(ROOT, '_tools', '_build_demo_data.js');
-          const code = fs.readFileSync(seedFile, 'utf8');
-          // 在子进程中执行生成器 (独立 require 缓存, 避免污染)
-          const { execFileSync } = require('child_process');
-          execFileSync(process.execPath, [seedFile], { stdio: 'ignore', windowsHide: true });
           products = load('products.json', []);
-          return send(200, { reset: true, total: products.length });
+          rebuildProductIndex();
+          return send(200, { reset: true, reloaded: true, total: products.length });
         } catch (e) {
-          // 子进程被沙箱拦截时, 直接内联执行生成逻辑
-          try {
-            const seedFile = path.join(ROOT, '_tools', '_build_demo_data.js');
-            delete require.cache[require.resolve(seedFile)];
-            require(seedFile);
-            products = load('products.json', []);
-            return send(200, { reset: true, total: products.length, mode: 'inline' });
-          } catch (e2) {
-            return send(500, { error: '重置失败: ' + e2.message });
-          }
+          return send(500, { error: '重新载入商品库失败: ' + String((e && e.message) || e) });
         }
       }
 
@@ -20268,63 +19850,7 @@ const opHandler = (req, res) => {
        * 上架单位：站点 siteId + 跟卖方案 sellingId
        */
       /* 变体规格：从商品数据推导维度（颜色/尺码/尺寸/款式/容量…），支持多维 */
-      if (p === '/api/variant-dims' && req.method === 'POST') {
-        try {
-          const LABEL = {
-            color: '颜色', colour: '颜色', size: '尺寸', size_name: '尺码', style: '款式',
-            pattern: '图案', configuration: '配置', capacity: '容量', flavor: '口味', scent: '香味',
-            material: '材质', item_package_quantity: '包装数量', number_of_items: '数量',
-            customer_package_type: '包装', model: '型号', theme: '主题' };
-          const ORDER = ['color', 'colour', 'size_name', 'size', 'style', 'pattern', 'configuration', 'capacity', 'flavor', 'scent', 'material', 'model', 'theme'];
-          const wanted = (Array.isArray(j.asins) ? j.asins : []).map((x) => String(x).toUpperCase()).filter(Boolean);
-          const site = String(j.site || '').toLowerCase();
-          const out = {};
-          for (const asin of wanted) {
-            const p2 = products.find((x) => String(x.asin).toUpperCase() === asin && (!site || String(x.site || '') === site))
-              || products.find((x) => String(x.asin).toUpperCase() === asin);
-            const attrs = Object.assign({}, (p2 && p2.variantAttrs) || {});
-            if (p2) {
-              if (!attrs.color && p2.color) attrs.color = p2.color;
-              if (!attrs.size && p2.variantSize) attrs.size = p2.variantSize;
-            }
-            /* 清掉无意义的占位值 */
-            Object.keys(attrs).forEach((k) => {
-              const v = attrs[k];
-              if (v == null || v === '' || /^(siehe beschreibung|see description|n\/a|-)$/i.test(String(v).trim())) delete attrs[k];
-            });
-            const dims = [];
-            const keys = Object.keys(attrs).sort((a, b) => {
-              const ia = ORDER.indexOf(a), ib = ORDER.indexOf(b);
-              return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-            });
-            for (const k of keys) {
-              dims.push({ key: k, label: LABEL[k] || k, value: String(attrs[k]) });
-            }
-            out[asin] = dims;
-          }
-          return send(200, { ok: true, dims: out });
-        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
-      }
       /* 变体颜色识别：按 ASIN 取主图主色 → 中文色名（缓存 24h） */
-      if (p === '/api/variants/colors' && req.method === 'POST') {
-        try {
-          const asins = (Array.isArray(j.asins) ? j.asins : []).map((x) => String(x).toUpperCase());
-          if (!asins.length) return send(200, { ok: true, colors: {} });
-          const items = asins.map((a) => {
-            const p2 = products.find((x) => String(x.asin).toUpperCase() === a);
-            return { asin: a, image: (p2 && (p2.mainImage || p2.image)) || '' };
-          }).filter((x) => x.image);
-          const colors = await variantColor.detect(items);
-          /* 回写商品库，后续直接用 */
-          let wrote = 0;
-          for (const p2 of products) {
-            const c = colors[String(p2.asin).toUpperCase()];
-            if (c) { p2.colorName = c.color; p2.colorHex = c.hex; wrote++; }
-          }
-          if (wrote) save('products.json', products);
-          return send(200, { ok: true, count: Object.keys(colors).length, colors });
-        } catch (e) { return send(200, { ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
-      }
 
       /* ═══════ 智赢实时运价（逆向 RPC 直连，不用登录）═══════ */
       if (p === '/api/zy/freight/status' && req.method === 'GET') {
@@ -24226,21 +23752,8 @@ const opHandler = (req, res) => {
           chinaFalse: products.filter((x) => x.chinaSeller === false).length });
       }
 
-      if (p === '/api/branddb') return send(200, { total: branddb.length, items: branddb });
-      if (p === '/api/rules') return send(200, { total: rules.length, items: rules });
 
-      if (p === '/api/compliance/check' && req.method === 'POST') {
-        const prod = products.find((x) => x.asin === j.asin) || j;
-        const r = complianceCheck(prod);
-        if (r.level !== 'low') pushNotify('合规预警', `${r.asin} 风险等级: ${r.level}`, r.reasons.join(' | '));
-        return send(200, r);
-      }
 
-      if (p === '/api/compliance/correct' && req.method === 'POST') {
-        const prod = products.find((x) => x.asin === j.asin) || j;
-        const r = correctCompliance(prod, j.verdict || '未备案');
-        return send(200, r);
-      }
 
       /* ================= 知识产权查重 (上架风控) =================
        * 直连官方库, 不需要浏览器:
@@ -24313,27 +23826,6 @@ const opHandler = (req, res) => {
 //   GET /api/blueocean/analyze?site=de,uk&group=五金工具&maxWeightKg=0.6&priceMin=10&priceMax=60
 //       &minSales=10&limit=50&tmFree=1
 //   纯分析：只读商品库，不触发采集。采 + 补采请先走 /api/collect/list-direct 与 /api/products/refresh-detail
-if (p === '/api/blueocean/analyze' && req.method === 'GET') {
-  try {
-    const q = url.searchParams;
-    const sites = (q.get('site') || q.get('sites') || 'de,uk,au,us').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    const groupsRaw = (q.get('group') || q.get('groups') || '').split(',').map((s) => s.trim()).filter(Boolean);
-    const groups = groupsRaw.length ? groupsRaw : undefined;
-    const out = require('./blueocean.js').analyze(products, {
-      sites,
-      groups,
-      maxWeightKg: q.get('maxWeightKg') || undefined,
-      priceMin: q.get('priceMin') || undefined,
-      priceMax: q.get('priceMax') || undefined,
-      minSales: q.get('minSales') || undefined,
-      minSample: q.get('minSample') || undefined,
-      limit: q.get('limit') || undefined,
-      requireTrademarkFree: q.get('tmFree') !== '0' });
-    return send(200, out);
-  } catch (e) {
-    return send(500, { ok: false, error: String((e && e.message) || e) });
-  }
-}
 
       /* ===== 蓝海选品 (selection) =====
        *   POST /api/select/scan        {url,maxPages,waitPluginMs,priceMin,priceMax} → 扫描+评分
@@ -24341,168 +23833,10 @@ if (p === '/api/blueocean/analyze' && req.method === 'GET') {
        *   GET  /api/select/export?type=candidates|all → CSV (带 BOM, Excel 直接开)
        *   POST /api/select/to-products {asins:[...]}  → 选中的品入库(供「一键补采」补详情)
        */
-      if (p === '/api/select/scan' && req.method === 'POST') {
-        const urlIn = String(j.url || '').trim();
-        if (!/^https:\/\/(www\.)?amazon\./.test(urlIn)) return send(400, { error: '无效的 amazon 列表页/榜单页 URL' });
-        const maxPages = Math.min(10, Math.max(1, j.maxPages || 1));
-        const waitPluginMs = Math.min(40000, Math.max(0, j.waitPluginMs != null ? j.waitPluginMs : 12000));
-        beginCollectProgress('selection-scan', '蓝海选品扫描');
-        let out;
-        try {
-          out = await cdpSelectionScan(urlIn, { maxPages, waitPluginMs });
-          endCollectProgress();
-        } catch (e) {
-          endCollectProgress();
-          return send(500, { error: String((e && e.message) || e) });
-        }
-        const sel = require('./selection-score.js');
-        const selCache = require('./selection-cache.js');
-        /* ★ P0-1: 先拿上次缓存补全(品牌/重量/商品类型等稳定事实), 再把这次读到的存起来。
-         *   面板按 ASIN 分析且限速, 同一个品的面板字段没必要每次重新等。 */
-        const cachedFilled = selCache.enrich(out.items);
-        const cacheRemembered = selCache.remember(out.items);
-        const cacheStats = selCache.stats();
-        const nv = (v) => { const n = Number(v); return isFinite(n) && n > 0 ? n : null; };
-        // 类目名: 榜单页取 URL 段, 搜索页取 i= 参数
-        const catName = (() => {
-          const m = urlIn.match(/bestsellers\/([^/?#]+)/);
-          if (m) return decodeURIComponent(m[1]);
-          const q = urlIn.match(/[?&]i=([^&]+)/);
-          if (q) return decodeURIComponent(q[1]);
-          const k = urlIn.match(/[?&]k=([^&]+)/);
-          return k ? decodeURIComponent(k[1].replace(/\+/g, ' ')) : '未分类';
-        })();
-        for (const it of out.items) {
-          it.catName = catName;
-          /* 排名: 榜单徽章 > 面板大排名 > BSR 数组最大值 —— 三个来源都读不到就留空 (不猜) */
-          if (it.rank == null) {
-            it.rank = it.listRank != null ? it.listRank
-              : (it.bsrShop != null ? it.bsrShop
-                : ((it.bsr && it.bsr.length) ? Math.max.apply(null, it.bsr.filter((v) => Number(v) > 0)) : null));
-          }
-        }
-        const items = out.items;
-        const groups = sel.scoreGroups(items, (r) => r.catName);
-        const byType = sel.scoreGroups(items.filter((x) => x.ptype), (r) => (r.catName || '') + ' / ' + r.ptype);
-        const cands = sel.candidates(items, { priceMin: nv(j.priceMin) || 10, priceMax: nv(j.priceMax) || 45 });
-        const cov = sel.coverage(items);
-        selectionLast = { at: now(), url: urlIn, site: out.site, catName, items, groups, byType, candidates: cands, coverage: cov, health: out.health };
-        try { save('selection-last.json', { at: selectionLast.at, url: urlIn, site: out.site, catName, items, coverage: cov }); } catch (e) { /* 存盘失败不影响返回 */ }
-        pushActivity('collect', '蓝海选品: ' + catName + ' ' + items.length + ' 条 / 候选 ' + cands.length, { site: out.site, url: urlIn });
-        console.log('[selection]', catName, items.length, '条 / 候选', cands.length, '/ 覆盖', JSON.stringify(cov));
-        const slim = items.map((x) => ({
-          asin: x.asin, title: (x.title || '').slice(0, 120), brand: x.brand, price: x.price, priceCny: x.priceCny,
-          rating: x.rating, reviews: x.reviews, rank: x.rank, fulfill: x.panelFulfill || x.fulfill,
-          amazonSeller: (x.panelFulfill ? (x.panelFulfill === 'AMZ') : null), sellerCount: x.panelSellerCount != null ? x.panelSellerCount : x.sellerCount,
-          weightG: x.weightG, weightRaw: x.weightRaw, sizeRaw: x.sizeRaw, variants: x.variants, aplus: x.aplus,
-          ptype: x.ptype, is1688: x.is1688, hasPanel: x.hasPanel, site: x.site, catName: x.catName,
-          trademark: x.trademark, listedAt: x.listedAt, sales30d: x.sales30d }));
-        return send(200, {
-          ok: true, at: selectionLast.at, url: urlIn, site: out.site, catName, coverage: cov,
-          groups, byType, candidates: cands.slice(0, 300), items: slim, health: out.health,
-          cache: { usedForThisScan: cachedFilled, rememberedNow: cacheRemembered, totalAsins: cacheStats.asins, file: cacheStats.file, savedAt: cacheStats.savedAt },
-          panel: { filled: out.ready && out.ready.filled, panels: out.ready && out.ready.panels, waitedMs: out.ready && out.ready.waitedMs } });
-      }
-      if (p === '/api/select/last' && req.method === 'GET') {
-        if (!selectionLast) return send(200, { ok: false, empty: true });
-        return send(200, {
-          ok: true, at: selectionLast.at, url: selectionLast.url, site: selectionLast.site, catName: selectionLast.catName,
-          coverage: selectionLast.coverage, groups: selectionLast.groups, byType: selectionLast.byType,
-          candidates: selectionLast.candidates.slice(0, 300) });
-      }
-      if (p === '/api/select/export' && req.method === 'GET') {
-        if (!selectionLast) return send(404, { error: '还没有扫描结果, 先跑一次扫描' });
-        const sel = require('./selection-score.js');
-        const type = url.searchParams.get('type') || 'candidates';
-        let rows;
-        if (type === 'all') {
-          rows = selectionLast.items.map((x) => ({
-            asin: x.asin, title: x.title, brand: x.brand, price: x.price, rating: x.rating, reviews: x.reviews,
-            weightG: x.weightG, ptype: x.ptype, catName: x.catName, rank: x.rank, variants: x.variants,
-            followCount: x.panelSellerCount, amazonSeller: x.panelFulfill === 'AMZ', aplus: x.aplus,
-            site: x.site, cards: [], pick: null }));
-        } else rows = selectionLast.candidates;
-        const csv = sel.toCSV(rows);
-        res.writeHead(200, {
-          'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': 'attachment; filename="selection-' + String(selectionLast.catName || 'scan').replace(/[^\w.-]/g, '_') + '-' + Date.now() + '.csv"' });
-        return res.end(csv);
-      }
       /* ★ P1-1: 候选品商标查重 —— 把选品和知产查重连起来。
        *   之前要查商标必须手工去「知产查重」页一个个贴品牌名; 现在候选表勾上直接查。
        *   只收品牌名(面板/链接给的), 查目标站点辖区; 单次最多 12 个, 避免把外部库打爆。 */
-      if (p === '/api/select/ip-check' && req.method === 'POST') {
-        if (!selectionLast) return send(400, { error: '先扫描再查商标' });
-        const list = (Array.isArray(j.asins) ? j.asins : String(j.asins || '').split(','))
-          .map((s) => String(s).trim().toUpperCase()).filter(Boolean).slice(0, 12);
-        if (!list.length) return send(400, { error: '缺少 asins (最多 12 个)' });
-        const site = String(j.site || selectionLast.site || 'uk');
-        const marketSites = ['amazon.' + siteToHostSuffix(site)];
-        const out = [];
-        for (const asin of list) {
-          const it = selectionLast.items.find((x) => x.asin === asin);
-          if (!it) { out.push({ asin, error: '不在最近一次扫描结果里' }); continue; }
-          const brand = it.brand || (it.trademark && it.trademark.brand) || null;
-          if (!brand) { out.push({ asin, brand: null, error: '缺品牌名(面板未填), 无法查重' }); continue; }
-          try {
-            const r = await ipCheck.search(brand, { sites: marketSites, limit: 5 });
-            const hits = (r && r.items) || [];
-            const alive = hits.filter((x) => /已注册|注册有效|有效|registered|alive/i.test(
-              String(x.status || '') + ' ' + String(x.statusText || '') + ' ' + (x.alive ? 'alive' : '')));
-            out.push({
-              asin, brand,
-              risk: hits.length === 0 ? 'low' : (alive.length ? 'high' : 'medium'),
-              hits: hits.length, alive: alive.length,
-              top: hits.slice(0, 3).map((x) => ({ title: (x.title || '').slice(0, 60), office: x.office || null, status: x.status || x.statusText || null, id: x.id || null })),
-              checkedAt: now() });
-          } catch (e) { out.push({ asin, brand, error: String((e && e.message) || e) }); }
-        }
-        return send(200, { ok: true, site, results: out });
-      }
 
-      if (p === '/api/select/to-products' && req.method === 'POST') {
-        if (!selectionLast) return send(400, { error: '先扫描再入库' });
-        const list = (Array.isArray(j.asins) ? j.asins : String(j.asins || '').split(','))
-          .map((s) => String(s).trim().toUpperCase()).filter(Boolean);
-        if (!list.length) return send(400, { error: '缺少 asins' });
-        const used = new Set(products.map((x) => x.asin));
-        let added = 0;
-        const addedAsins = [];
-        for (const asin of list) {
-          if (used.has(asin)) continue;
-          const x = selectionLast.items.find((it) => it.asin === asin);
-          if (!x) continue;
-          used.add(asin);
-          const item = {
-            id: asin, asin: asin, rank: x.rank ? '#' + x.rank : null,
-            title: x.title, brand: x.brand || null, brandStatus: 'unchecked', bgMark: false, tmMark: false,
-            patentRisk: false, trademarkCount: (x.trademark && x.trademark.count) || 0,
-            followCount: x.panelSellerCount != null ? x.panelSellerCount : (x.sellerCount || 0),
-            chinaSeller: null, sellerCountryCode: null,
-            fulfill: x.panelFulfill || x.fulfill || null,
-            amazonSell: (x.panelFulfill === 'AMZ') ? true : null,
-            mainSeller: x.seller || null, mainImage: x.img || null, offerPrices: null,
-            price: x.price != null ? x.price : null, currency: siteCurrency(selectionLast.site),
-            priceCny: x.priceCny || null,
-            monthlySales: x.sales30d != null ? x.sales30d : null,
-            reviews: x.reviews != null ? x.reviews : null, rating: x.rating || null, stock: null,
-            weight: x.weightRaw || null, size: x.sizeRaw || null,
-            variantsCount: x.variants != null ? x.variants : null, aplus: x.aplus === true,
-            listedAt: x.listedAt || null,
-            bsr: [], bsrShop: null, bsrShopCat: null, bsrCat: null, bsrCatName: null,
-            selectionRank: x.rank || null, selectionCat: selectionLast.catName,
-            variations: 0, variants: null, referralFee: null, netProfit: null,
-            site: selectionLast.site, category: 'Selection', collectedAt: now(), source: 'selection-scan',
-            saved: false, real: true, is1688: x.is1688 || false, is1688Url: x.is1688Url || null, badge: x.badge || null };
-          if (item.price != null) item.referralFee = Math.round(item.price * (referralRateFor(item.cat1).rate / 100) * 100) / 100;
-          products.unshift(applyRankFields(item));
-          added++;
-          addedAsins.push(asin);
-        }
-        if (added) save('products.json', products);
-        pushNotify('选品入库', '从「' + (selectionLast.catName || '') + '」加入 ' + added + ' 个商品', '后续可在商品管理里对这些品做「一键补采」补详情');
-        return send(200, { ok: true, added, asins: addedAsins, total: products.length });
-      }
 
 // ★ 2026-11-26 多站点商标快查矩阵：智赢 BrandStatusWithSource 0.2s 初筛 + WIPO/USPTO 二次复核
       if (p === '/api/ip/brand-matrix' && req.method === 'GET') {
@@ -25275,7 +24609,6 @@ if (p === '/api/blueocean/analyze' && req.method === 'GET') {
           sync: ifastSyncMeta, groups: ifastGroups, sites: ifastSites });
       }
 
-      if (p === '/api/machine' && req.method === 'GET') return send(200, Object.assign({ ok: true }, machineInfo));
 
       if (p === '/api/claims/check' && req.method === 'POST') {
         try {
@@ -25458,121 +24791,24 @@ if (p === '/api/blueocean/analyze' && req.method === 'GET') {
         return send(200, r);
       }
 
-      if (p === '/api/publish' && req.method === 'POST') {
-        const r = publish(j.ids || []);
-        pushNotify('刊登完成', `批量刊登 ${r.published} 条`, r.ids.join(', '));
-        return send(200, r);
-      }
 
-      if (p === '/api/reprice/run' && req.method === 'POST') {
-        const r = runReprice();
-        const wins = r.runs.filter((x) => x.win).length;
-        pushNotify('调价完成', `本轮调价 ${r.runs.length} 条, 预测抢到购物车 ${wins} 条`, `建议: ${r.stats.suggestion.suggestion}`);
-        return send(200, r);
-      }
-      if (p === '/api/reprice') return send(200, { total: repriceHistory.length, items: repriceHistory.slice(0, 30) });
 
-      if (p === '/api/flywheel') return send(200, flywheel);
 
-      if (p === '/api/agent/assess' && req.method === 'POST') {
-        return send(200, agentAssess(j.asin));
-      }
 
-      if (p === '/api/notify' && req.method === 'GET') return send(200, { total: notifications.length, items: notifications });
-      if (p === '/api/notify/read' && req.method === 'POST') {
-        notifications.forEach((n) => { if (n.id === j.id) n.read = true; });
-        save('notify.json', notifications);
-        return send(200, { ok: true });
-      }
 
       /* ══ ★ 2026-10-24 局域网共享端口 ══════════════════════════════════ */
       /* ══ ★ 2026-10-24 设备间双向同步 (peers) ══════════════════════════════
        * 本机 ↔ 另一台设备: 连上对方的共享端口后, 双向交换 跨店台账(claims) + 店铺商品(items)。
        * "所有数据都在设备本地": 对方的数据只缓存在 peer-data.json[peerId], 断开即清空。
        */
-      if (p === '/api/peers' && req.method === 'GET') {
-        const list = await peerStatusList();
-        return send(200, {
-          ok: true, machine: machineInfo, total: list.length,
-          claimsLocal: listingClaims.length, itemsLocal: ifastItems.length,
-          claimsMerged: allClaimsWithSrc().length, itemsMerged: allItemsWithSrc().length,
-          peers: list });
-      }
 
-      if (p === '/api/peers' && req.method === 'POST') {
-        const url = peerNormUrl(j.url);
-        if (!url) return send(400, { error: '需要 url, 例如 http://192.168.86.13:3088（对方需设 ZYING_HOST=0.0.0.0）' });
-        const probe = await peerHttp(url + '/api/machine', 'GET', null, 6000);
-        if (!probe.ok || !probe.json || !probe.json.id) {
-          return send(400, {
-            error: '连不上对方: ' + ((probe && (probe.error || (probe.json && probe.json.error))) || ('HTTP ' + (probe && probe.status)))
-              + ' —— 对方需显式设 ZYING_HOST=0.0.0.0 用主端口(3088), 并确认防火墙放行' });
-        }
-        /* ★ 2026-10-24: 别连自己 —— 本机端口的数据本来就在本地, 连自己只会多一条无意义的记录 */
-        if (String(probe.json.id) === String(machineInfo.id)) {
-          return send(400, {
-            error: '这是【本机】的端口(或本机内网 IP) —— 数据本来就在这台机器上, 不用连接自己。'
-              + '把地址发给其他设备, 让它们来连; 你要同步别人的数据, 就填对方的 IP:端口 / 完整地址。',
-            self: true });
-        }
-        const pid = String(probe.json.id);
-        const pname = String(j.name || probe.json.name || pid).slice(0, 40);
-        let rec = peers.find((x) => x && String(x.id) === pid);
-        if (rec) { rec.url = url; rec.name = pname; rec.at = now() }
-        else { rec = { id: pid, name: pname, url: url, at: now(), lastSyncAt: null }; peers.push(rec) }
-        peerSave();
-        /* ★ 2026-10-24 用户要求: 每次连接都自动同步【所有已连接设备】(不只刚连的这台) */
-        const synced = [];
-        try { synced.push(Object.assign({ id: rec.id, name: rec.name }, await peerSyncOne(rec))) }
-        catch (e) { synced.push({ id: rec.id, name: rec.name, ok: false, error: String((e && e.message) || e) }) }
-        for (const other of peers) {
-          if (!other || String(other.id) === String(rec.id)) continue;
-          try { synced.push(Object.assign({ id: other.id, name: other.name }, await peerSyncOne(other))) }
-          catch (e) { synced.push({ id: other.id, name: other.name, ok: false, error: String((e && e.message) || e) }) }
-        }
-        const sync = synced.find((x) => String(x.id) === String(rec.id)) || synced[0] || null;
-        return send(200, { ok: true, peer: { id: rec.id, name: rec.name, url: rec.url }, sync: sync, synced: synced });
-      }
 
-      if (p === '/api/peers/sync' && req.method === 'POST') {
-        const id = String(j.id || '');
-        const rec = peers.find((x) => x && String(x.id) === id);
-        if (!rec) return send(404, { error: '没有这个设备: ' + id });
-        const r = await peerSyncOne(rec);
-        return send(r.ok ? 200 : 502, r);
-      }
 
-      if (p === '/api/peers/sync-all' && req.method === 'POST') {
-        const out = [];
-        for (const rec of peers) {
-          if (!rec || !rec.url) continue;
-          try { out.push(Object.assign({ id: rec.id, name: rec.name }, await peerSyncOne(rec))) }
-          catch (e) { out.push({ id: rec.id, name: rec.name, ok: false, error: String((e && e.message) || e) }) }
-        }
-        const okN = out.filter((x) => x.ok).length;
-        return send(200, { ok: true, total: out.length, okCount: okN, results: out, claims: allClaimsWithSrc().length, items: allItemsWithSrc().length });
-      }
 
-      if (p === '/api/peers/delete' && req.method === 'POST') {
-        const id = String(j.id || j.peerId || '');
-        const before = peers.length;
-        peers = peers.filter((x) => !x || String(x.id) !== id);
-        if (id && peerData[id]) { delete peerData[id]; peerDataSave() }
-        try { claimIdxRebuild() } catch (e) {}   // ★ 断开后必须重建索引, 否则判决索引里还留着对方的数据
-        peerSave();
-        return send(200, { ok: true, removed: before - peers.length, purged: !!id, total: peers.length });
-      }
 
       /* 给 peer 拉取用: 只导出本机数据 */
-      if (p === '/api/sync/export' && req.method === 'GET') {
-        return send(200, peerExportPayload());
-      }
 
       /* 接收 peer 推来的数据 */
-      if (p === '/api/sync/import' && req.method === 'POST') {
-        try { return send(200, peerImportPayload(j)) }
-        catch (e) { return send(500, { error: String((e && e.message) || e) }) }
-      }
 
       return send(404, { error: '未知接口: ' + p });
     } catch (e) {
