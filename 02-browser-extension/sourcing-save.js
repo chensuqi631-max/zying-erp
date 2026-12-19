@@ -61,22 +61,68 @@
     if (/(?:^|\s)包邮(?:\s|$)/.test(b.slice(0, 3000))) return '0';
     return '';
   }
+  /* ★ 2026-12-19 标题：优先 og:title → document.title 去掉「- 阿里巴巴 / -淘宝网」等后缀 → h1
+     （1688 详情页第一个 h1 是店铺公司名「永康市麦果日用品有限公司」，不能拿它当商品标题） */
+  function grabTitle() {
+    var cand = '';
+    var ogt = document.querySelector('meta[property="og:title"]');
+    if (ogt && ogt.getAttribute('content')) cand = String(ogt.getAttribute('content')).trim();
+    if (!cand) {
+      var dt = String(document.title || '').replace(/\s*[-_|–—]\s*(阿里巴巴|1688\.com|淘宝网|淘宝|天猫|拼多多).*$/i, '').trim();
+      if (dt) cand = dt;
+    }
+    if (!cand) cand = pickText('h1');
+    return String(cand).replace(/\s+/g, ' ').trim().slice(0, 120);
+  }
+  /* ★ 2026-12-19 价格：只认带 ¥/￥ 的（或 xx.xx 两位小数）文本，避免把角落里「1件」「1」当价格
+     1688 详情页：.price-comp / .price-info（¥38.00）；淘宝：.price-text / [class*="Price--priceText"] / .tb-rmb-num */
+  function grabPrice() {
+    var sels = ['.price-text', '[class*="priceText"]', '[class*="Price--priceText"]', '.tb-rmb-num', '.price-current', '#J_StrPrice', '.price-comp', '.price-info', '.item-price', '.price', '[class*="price" i]'];
+    var fallback = '';
+    for (var i = 0; i < sels.length; i++) {
+      var els;
+      try { els = document.querySelectorAll(sels[i]); } catch (e) { continue; }
+      for (var j = 0; j < els.length; j++) {
+        var el = els[j];
+        if (el.children.length > 3) continue;                 // 太大块（整个价格区）跳过
+        var txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 40) continue;
+        if (el.offsetParent === null) continue;               // 隐藏元素跳过
+        var m = txt.match(/[¥￥]\s*\d+(?:\.\d+)?(?:\s*[-~]\s*[¥￥]?\s*\d+(?:\.\d+)?)?/);
+        if (m) return m[0].replace(/\s+/g, ' ').trim();
+        if (!fallback) {
+          var m2 = txt.match(/^(\d+\.\d{1,2})(?:\s*元)?$/);
+          if (m2) fallback = m2[1];
+        }
+      }
+    }
+    /* ★ 2026-12-19 兜底：新版淘宝详情页类名是哈希（block2--xxx），没有 price 字样 → 扫可见小文本里的 ¥ 价格，取屏幕最上方那个 */
+    try {
+      var all = document.querySelectorAll('div,span,b,strong,p,em,i');
+      var best = null;
+      for (var k = 0; k < all.length; k++) {
+        var e2 = all[k];
+        if (e2.children.length > 2) continue;
+        if (e2.offsetParent === null) continue;
+        var t2 = String(e2.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!t2 || t2.length > 24) continue;
+        var mm = t2.match(/[¥￥]\s*\d+(?:\.\d+)?(?:\s*[-~]\s*[¥￥]?\s*\d+(?:\.\d+)?)?/);
+        if (!mm) continue;
+        var rc = e2.getBoundingClientRect();
+        if (rc.width <= 0 || rc.height <= 0) continue;
+        if (!best || rc.top < best.top - 1 || (Math.abs(rc.top - best.top) <= 1 && rc.left < best.left)) best = { top: rc.top, left: rc.left, txt: mm[0].replace(/\s+/g, ' ').trim() };
+      }
+      if (best) return best.txt;
+    } catch (e9) {}
+    return fallback;
+  }
   function grab() {
     var out = { title: '', price: '', image: '', model: '', freight: '' };
-    var ogt = document.querySelector('meta[property="og:title"]');
     var ogi = document.querySelector('meta[property="og:image"]');
-    var t = pickText('h1') || (ogt && ogt.getAttribute('content')) || document.title || '';
-    out.title = String(t).replace(/\s+/g, ' ').trim().slice(0, 120);
+    out.title = grabTitle();
     var imgEl = document.querySelector('#J_ImgBooth, img[class*="preview"], img[class*="main"], img[class*="goods-img"], img[class*="mainPic"]');
     out.image = (ogi && ogi.getAttribute('content')) || (imgEl && (imgEl.currentSrc || imgEl.src)) || '';
-    /* 价格：平台 DOM 各不相同，按常见选择器依次尝试，取第一个像价格的文本 */
-    var priceSels = ['.price-text', '[class*="priceText"]', '[class*="Price--priceText"]', '.tb-rmb-num', '.price-current', '#J_StrPrice', '.price', '[class*="price"]'];
-    for (var i = 0; i < priceSels.length; i++) {
-      var txt = pickText(priceSels[i]);
-      if (!txt) continue;
-      var m = txt.match(/[¥￥]?\s*\d+(?:\.\d+)?(?:\s*[-~]\s*[¥￥]?\s*\d+(?:\.\d+)?)?/);
-      if (m && m[0].trim()) { out.price = m[0].replace(/\s+/g, ' ').trim(); break; }
-    }
+    out.price = grabPrice();
     out.model = grabModel();
     out.freight = parseFreight(document.body ? document.body.innerText : '');
     return out;
