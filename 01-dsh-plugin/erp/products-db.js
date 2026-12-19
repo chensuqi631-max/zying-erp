@@ -37,6 +37,10 @@ function createProductsStore(dataDir) {
     );
     CREATE INDEX IF NOT EXISTS idx_products_asin ON products(asin);
     CREATE INDEX IF NOT EXISTS idx_products_site ON products(site);
+    CREATE TABLE IF NOT EXISTS sourcing_cart (
+      id TEXT PRIMARY KEY,
+      data TEXT NOT NULL
+    );
   `);
 
   const stmtUpsert = db.prepare('INSERT INTO products (k, asin, site, data) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET asin = excluded.asin, site = excluded.site, data = excluded.data');
@@ -134,7 +138,28 @@ function createProductsStore(dataDir) {
     try { db.exec('VACUUM'); return { ok: true }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
 
-  return { dbPath, loadAll, syncAll, upsertOne, vacuum, close, _snapshotKeys: () => Array.from(snapshotMap.keys()) };
+  /* ★ 2026-12-19 货源车（sourcing_cart）：独立于 Amazon 商品的货源记录（型号/价格/数量/链接） */
+  const stmtCartAll = db.prepare('SELECT id, data FROM sourcing_cart');
+  const stmtCartUpsert = db.prepare('INSERT INTO sourcing_cart (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data');
+  const stmtCartDelete = db.prepare('DELETE FROM sourcing_cart WHERE id = ?');
+  function cartList() {
+    const out = [];
+    for (const r of stmtCartAll.all()) {
+      try { out.push(JSON.parse(r.data)); } catch (e) {}
+    }
+    return out;
+  }
+  function cartUpsert(item) {
+    if (!item || typeof item !== 'object' || !item.id) return false;
+    stmtCartUpsert.run(String(item.id), JSON.stringify(item));
+    return true;
+  }
+  function cartDelete(id) {
+    stmtCartDelete.run(String(id));
+    return true;
+  }
+
+  return { dbPath, loadAll, syncAll, upsertOne, vacuum, close, _snapshotKeys: () => Array.from(snapshotMap.keys()), cartList, cartUpsert, cartDelete };
 }
 
 module.exports = { createProductsStore };

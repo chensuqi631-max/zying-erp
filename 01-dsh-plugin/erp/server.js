@@ -16356,41 +16356,101 @@ const opHandler = (req, res) => {
         save('products.json', products);
         return send(200, { ok: true, id: it.id, role: it.role, primary: primaryOf(prod), backups: backupsOf(prod).map((x) => x.id) });
       }
-      /* ★ 2026-12-19 货源车（购物车式货源记录）：跨商品列出全部已记录货源 */
+      /* ★ 2026-12-19 货源车（购物车式货源记录）：跨商品列出全部已记录货源 + 独立货源车（SQLite sourcing_cart 表，不绑定 Amazon 商品） */
+      const __cartAllItems = () => {
+        const out = [];
+        for (const prod of products) {
+          for (const g of (prod.sourceGoods || []).map(ensureGoodShape)) {
+            out.push(Object.assign({}, g, {
+              origin: 'product', asin: prod.asin, site: prod.site,
+              productTitle: String(prod.title || '').slice(0, 90),
+              productCurrency: prod.currency || null,
+              productPrice: prod.price != null ? prod.price : null }));
+          }
+        }
+        try {
+          for (const c of (productsDb.cartList ? productsDb.cartList() : [])) {
+            const g = ensureGoodShape(Object.assign({}, c, { origin: 'cart' }));
+            out.push(g);
+          }
+        } catch (e) {}
+        out.sort((a, b) => String(b.addedAt || b.updatedAt || '').localeCompare(String(a.addedAt || a.updatedAt || '')));
+        return out;
+      };
       if (p === '/api/sourcing/cart' && req.method === 'GET') {
         const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
         const plat = String(url.searchParams.get('platform') || '').trim();
-        const out = [];
-        for (const prod of products) {
-          const gs = (prod.sourceGoods || []).map(ensureGoodShape);
-          if (!gs.length) continue;
-          for (const g of gs) {
-            if (plat && String(g.platform || '') !== plat) continue;
-            const item = Object.assign({}, g, {
-              asin: prod.asin, site: prod.site,
-              productTitle: String(prod.title || '').slice(0, 90),
-              productCurrency: prod.currency || null,
-              productPrice: prod.price != null ? prod.price : null });
-            if (q) {
-              const hay = [item.title, item.model, item.note, item.url, item.asin, item.productTitle, item.supplier].join(' ').toLowerCase();
-              if (hay.indexOf(q) < 0) continue;
-            }
-            out.push(item);
-          }
-        }
-        out.sort((a, b) => String(b.addedAt || '').localeCompare(String(a.addedAt || '')));
+        let out = __cartAllItems();
+        if (plat) out = out.filter((x) => String(x.platform || '') === plat);
+        if (q) out = out.filter((x) => [x.title, x.model, x.note, x.url, x.asin, x.productTitle, x.supplier, x.source].join(' ').toLowerCase().indexOf(q) >= 0);
         return send(200, { ok: true, total: out.length, items: out.slice(0, 2000) });
+      }
+      /* 货源车：加入（独立货源，可带关联 ASIN；同链接+型号 视为同一行更新） */
+      if (p === '/api/sourcing/cart/add' && req.method === 'POST') {
+        const g = (j.item && typeof j.item === 'object') ? j.item : j;
+        const url0 = String(g.url || '').trim();
+        if (!url0 && !g.title) return send(400, { error: '需要货源链接或标题' });
+        let plat0 = String(g.platform || '').trim();
+        if (!plat0) plat0 = /1688\.com/i.test(url0) ? '1688' : (/taobao\.com|tmall\.com/i.test(url0) ? '淘宝' : (/yangkeduo|pinduoduo/i.test(url0) ? '拼多多' : '其他'));
+        const item = ensureGoodShape({
+          platform: plat0, url: url0, title: String(g.title || '').trim(), priceRaw: g.priceRaw || g.price || '',
+          model: g.model, qty: g.qty, shipFee: g.shipFee, note: g.note, img: g.img || null, supplier: g.supplier || null,
+          asin: g.asin ? String(g.asin).trim().toUpperCase() : null,
+          productTitle: g.productTitle || null, source: g.source || '货源车',
+          addedAt: g.addedAt || now(), checkedAt: now() });
+        /* id 规则: 链接(或标题) + 型号 → 不同型号算不同购物车条目 */
+        const baseKey = goodUrlKey(item.url) || ('t:' + String(item.title || '').toLowerCase().slice(0, 80));
+        item.id = 'SC' + Math.abs(hashStr(baseKey + '|' + String(item.model || '').toLowerCase())).toString(36);
+        try { productsDb.cartUpsert(item); } catch (eC) { return send(500, { error: '写入货源车失败: ' + String((eC && eC.message) || eC) }); }
+        return send(200, { ok: true, item, total: __cartAllItems().length });
+      }
+      /* 货源车：修改某行（型号/价格/数量/备注/关联 ASIN 等） */
+      if (p === '/api/sourcing/cart/update' && req.method === 'POST') {
+        const id = String((j && j.id) || '').trim();
+        if (!id) return send(400, { error: '缺少 id' });
+        const list = __cartAllItems();
+        const cur = list.find((x) => String(x.id) === id);
+        if (!cur) return send(404, { error: '货源车条目不存在: ' + id });
+        if (cur.origin === 'product') {
+          /* 兼容旧数据: 商品上的 sourceGoods 走原 patch 接口 */
+          const prod = products.find((x) => x.asin === cur.asin);
+          const arr = (prod && (prod.sourceGoods || []).map(ensureGoodShape)) || [];
+          const it = arr.find((x) => String(x.id) === id);
+          if (!it) return send(404, { error: '货源记录不存在' });
+          const patch = j.patch && typeof j.patch === 'object' ? j.patch : {};
+          Object.assign(it, patch);
+          if (patch.priceRaw != null) Object.assign(it, parseGoodPrice(patch.priceRaw), { checkedAt: now() });
+          prod.sourceGoods = arr; save('products.json', products);
+          return send(200, { ok: true, item: it });
+        }
+        const patch = (j.patch && typeof j.patch === 'object') ? j.patch : {};
+        const merged = Object.assign({}, cur, patch);
+        if (patch.priceRaw != null) Object.assign(merged, parseGoodPrice(patch.priceRaw));
+        merged.updatedAt = now();
+        try { productsDb.cartUpsert(ensureGoodShape(merged)); } catch (eC) { return send(500, { error: '更新失败: ' + String((eC && eC.message) || eC) }); }
+        return send(200, { ok: true, item: merged });
+      }
+      /* 货源车：删除某行 */
+      if (p === '/api/sourcing/cart/delete' && req.method === 'POST') {
+        const id = String((j && j.id) || '').trim();
+        if (!id) return send(400, { error: '缺少 id' });
+        const cur = __cartAllItems().find((x) => String(x.id) === id);
+        if (cur && cur.origin === 'product') {
+          const prod = products.find((x) => x.asin === cur.asin);
+          if (prod) { prod.sourceGoods = (prod.sourceGoods || []).map(ensureGoodShape).filter((x) => String(x.id) !== id); save('products.json', products); }
+          return send(200, { ok: true, removed: 1 });
+        }
+        try { if (productsDb.cartDelete) productsDb.cartDelete(id); } catch (eD) {}
+        return send(200, { ok: true, removed: 1 });
       }
       /* 货源车导出 CSV */
       if (p === '/api/sourcing/cart/export' && req.method === 'GET') {
         const esc = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
         const head = ['平台', '型号/规格', '货源标题', '价格', '起订量', '数量', '运费(¥)', '链接', '备注', '来源', '关联ASIN', '关联商品', '核价时间'];
         const lines = [head.map(esc).join(',')];
-        for (const prod of products) {
-          for (const g of (prod.sourceGoods || []).map(ensureGoodShape)) {
-            lines.push([g.platform || '', g.model || '', g.title || '', g.priceRaw || '', g.moq || '', g.qty || '', g.shipFee == null ? '' : g.shipFee,
-              g.url || '', g.note || '', g.source || '', prod.asin || '', String(prod.title || '').slice(0, 90), g.checkedAt || g.addedAt || ''].map(esc).join(','));
-          }
+        for (const g of __cartAllItems()) {
+          lines.push([g.platform || '', g.model || '', g.title || '', g.priceRaw || '', g.moq || '', g.qty || '', g.shipFee == null ? '' : g.shipFee,
+            g.url || '', g.note || '', g.source || '', g.asin || '', String(g.productTitle || '').slice(0, 90), g.checkedAt || g.addedAt || ''].map(esc).join(','));
         }
         const stamp = now().slice(0, 16).replace(/[-: ]/g, '');
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');

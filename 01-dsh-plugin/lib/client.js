@@ -3427,7 +3427,8 @@ comp ? h('div', { className: 'zyp-card' },
       };
       const openCart = function () { setCartOpen(true); loadCart(); };
       const cartDel = function (it) {
-        api('/api/products/goods/delete', 'POST', { asin: it.asin, id: it.id, urlKey: it.urlKey }).then(function () { loadCart(); load(false); }).catch(function () {});
+        /* ★ 2026-12-19 统一走货源车删除接口（兼容商品货源与独立购物车货源） */
+        api('/api/sourcing/cart/delete', 'POST', { id: it.id }).then(function () { loadCart(); load(false); }).catch(function () {});
       };
       // ===== 导出表格: 勾选列 + 真实下载 (xlsx/csv 由后端生成, 浏览器直接落盘) =====
       // (expOpen 已在上面状态区声明)
@@ -6812,6 +6813,115 @@ comp ? h('div', { className: 'zyp-card' },
           ) : null));
     }
 
+    /* ===== ★ 2026-12-19 「货源车」页：在淘宝/拼多多/1688 看到合适的货源后，把 链接+型号+价格+数量 加入货源车（存 SQLite） ===== */
+    function SourcingCartPage(props) {
+      const api = props.api;
+      const [items, setItems] = React.useState([]);
+      const [total, setTotal] = React.useState(0);
+      const [loading, setLoading] = React.useState(false);
+      const [q, setQ] = React.useState('');
+      const [plat, setPlat] = React.useState('');
+      const [msg, setMsg] = React.useState(null);
+      const [fetching, setFetching] = React.useState(false);
+      const [form, setForm] = React.useState({ platform: '1688', url: '', title: '', model: '', priceRaw: '', qty: '1', shipFee: '', note: '', asin: '' });
+      const setF = function (k) { return function (e) { const v = e.target.value; setForm(function (o) { const n = Object.assign({}, o); n[k] = v; return n; }); }; };
+      const load = function (qOverride, platOverride) {
+        setLoading(true);
+        const qq = qOverride != null ? qOverride : q;
+        const pp = platOverride != null ? platOverride : plat;
+        return api('/api/sourcing/cart?q=' + encodeURIComponent(qq) + (pp ? '&platform=' + encodeURIComponent(pp) : ''), 'GET', null).then(function (r) {
+          const j = (r && r.json) || {};
+          setItems(j.items || []); setTotal(j.total != null ? j.total : (j.items || []).length); setLoading(false);
+        }).catch(function (e) { setLoading(false); setMsg('✗ ' + String((e && e.message) || e)); });
+      };
+      React.useEffect(function () { load(); }, []);
+      const doFetch = function () {
+        if (!String(form.url || '').trim()) { setMsg('请先粘贴淘宝 / 拼多多 / 1688 商品详情页链接'); return; }
+        setFetching(true); setMsg('⏳ 正在用采集浏览器打开链接抓标题/价格（约 10 秒）…');
+        api('/api/products/goods/fetch', 'POST', { url: String(form.url).trim() }).then(function (r) {
+          const j = (r && r.json) || {};
+          setFetching(false);
+          if (j.error) { setMsg('⚠ ' + j.error + '（可直接手填标题/价格再点加入）'); return; }
+          setForm(function (o) { return Object.assign({}, o, { title: j.title || o.title, priceRaw: (j.price && !o.priceRaw) ? j.price : o.priceRaw }); });
+          setMsg('✔ 已抓到标题/价格，选好型号/数量后点「🛒 加入货源车」');
+        }).catch(function (e) { setFetching(false); setMsg('⚠ 抓取失败: ' + String((e && e.message) || e)); });
+      };
+      const doAdd = function () {
+        if (!String(form.url || '').trim() && !String(form.title || '').trim()) { setMsg('请至少填货源链接或标题'); return; }
+        api('/api/sourcing/cart/add', 'POST', { item: Object.assign({}, form, { qty: Number(form.qty) || 1, shipFee: form.shipFee === '' ? null : Number(form.shipFee), source: '货源车' }) }).then(function (r) {
+          const j = (r && r.json) || {};
+          if (j.error) { setMsg('✗ ' + j.error); return; }
+          setMsg('✔ 已加入货源车: ' + String(j.item.title || j.item.url || '').slice(0, 40) + (j.item.model ? ' · ' + j.item.model : ''));
+          setForm(function (o) { return Object.assign({}, o, { url: '', title: '', model: '', priceRaw: '', qty: '1', shipFee: '', note: '', asin: '' }); });
+          load();
+        }).catch(function (e) { setMsg('✗ ' + String((e && e.message) || e)); });
+      };
+      const upd = function (it, patch) {
+        api('/api/sourcing/cart/update', 'POST', { id: it.id, patch: patch }).then(function () { load(); }).catch(function (e) { setMsg('✗ ' + String((e && e.message) || e)); });
+      };
+      const del = function (it) {
+        api('/api/sourcing/cart/delete', 'POST', { id: it.id }).then(function () { load(); }).catch(function (e) { setMsg('✗ ' + String((e && e.message) || e)); });
+      };
+      const blurSet = function (it, key, isNum) {
+        return function (e) {
+          let v = e.target.value;
+          if (isNum) v = v === '' ? null : Math.max(0, Number(v));
+          if (String(v == null ? '' : v) === String(it[key] == null ? '' : it[key])) return;
+          const patch = {}; patch[key] = v; upd(it, patch);
+        };
+      };
+      const inp = { className: 'zywb-input', style: { padding: '2px 5px', fontSize: 12 } };
+      const cell = { padding: '4px 6px', borderBottom: '1px solid #26262c', verticalAlign: 'middle' };
+      return h('div', { style: { padding: 12 } },
+        h('div', { className: 'zywb-card' },
+          h('div', { className: 'zywb-h' }, '🛒 货源车 —— 找到的货源（型号 / 价格 / 数量 / 链接）统一记录在这里，存本地 SQLite'),
+          h('div', { className: 'zywb-note', style: { lineHeight: 1.8 } },
+            '用法：点商品详情页的「找货源」跳去淘宝 / 拼多多 / 1688 以图搜同款 → 在平台里点进看中的货源商品详情页 → 把浏览器地址栏链接粘到下面 → ',
+            '点「抓取链接」自动带出标题/价格（也可手填）→ 选好 型号/规格、价格、数量 → 点「🛒 加入货源车」。'),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } },
+            h('select', Object.assign({}, inp, { value: form.platform, onChange: setF('platform'), style: Object.assign({}, inp.style, { width: 78 }) }), ['1688', '淘宝', '拼多多', 'Alibaba', '其他'].map(function (x) { return h('option', { key: x, value: x }, x); })),
+            h('input', Object.assign({}, inp, { value: form.url, onChange: setF('url'), placeholder: '粘贴 淘宝 / 拼多多 / 1688 商品详情页链接…', style: Object.assign({}, inp.style, { flex: 1, minWidth: 240 }) })),
+            h('button', { className: 'zywb-btn', onClick: doFetch, disabled: fetching }, fetching ? '抓取中…' : '🔍 抓取链接')),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 } },
+            h('input', Object.assign({}, inp, { value: form.title, onChange: setF('title'), placeholder: '货源标题', style: Object.assign({}, inp.style, { flex: 1, minWidth: 160 }) })),
+            h('input', Object.assign({}, inp, { value: form.model, onChange: setF('model'), placeholder: '型号/规格', style: Object.assign({}, inp.style, { width: 110 }) })),
+            h('input', Object.assign({}, inp, { value: form.priceRaw, onChange: setF('priceRaw'), placeholder: '价格(如 ¥35-42)', style: Object.assign({}, inp.style, { width: 110 }) })),
+            h('input', Object.assign({}, inp, { value: form.qty, onChange: setF('qty'), type: 'number', min: 1, placeholder: '数量', title: '采购数量', style: Object.assign({}, inp.style, { width: 56 }) })),
+            h('input', Object.assign({}, inp, { value: form.shipFee, onChange: setF('shipFee'), placeholder: '运费¥', style: Object.assign({}, inp.style, { width: 60 }) })),
+            h('input', Object.assign({}, inp, { value: form.note, onChange: setF('note'), placeholder: '备注', style: Object.assign({}, inp.style, { width: 120 }) })),
+            h('input', Object.assign({}, inp, { value: form.asin, onChange: setF('asin'), placeholder: '关联ASIN(可选)', style: Object.assign({}, inp.style, { width: 118 }) })),
+            h('button', { className: 'zywb-btn', style: { background: '#2f6feb', borderColor: '#2f6feb', color: '#fff', fontWeight: 600 }, onClick: doAdd }, '🛒 加入货源车')),
+          msg ? h('div', { className: 'zywb-note', style: { marginTop: 6, color: /✗|⚠/.test(msg) ? '#e0b25c' : '#7ee2a8' } }, msg) : null),
+        h('div', { className: 'zywb-card', style: { marginTop: 10 } },
+          h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 } },
+            h('div', { className: 'zywb-h', style: { padding: 0, border: 'none', margin: 0 } }, '📋 货源车列表 (' + total + ')'),
+            h('input', Object.assign({}, inp, { value: q, onChange: function (e) { setQ(e.target.value); }, placeholder: '🔍 搜索 标题/型号/链接/备注', style: Object.assign({}, inp.style, { width: 190 }) })),
+            h('button', { className: 'zywb-btn', onClick: function () { load(); } }, '🔍 查询'),
+            h('select', Object.assign({}, inp, { value: plat, onChange: function (e) { setPlat(e.target.value); load(q, e.target.value); } }), [['', '全部平台'], ['1688', '1688'], ['淘宝', '淘宝'], ['拼多多', '拼多多'], ['Alibaba', 'Alibaba'], ['其他', '其他']].map(function (x) { return h('option', { key: x[0], value: x[0] }, x[1]); })),
+            h('button', { className: 'zywb-btn', onClick: function () { load(); } }, '⟳ 刷新'),
+            h('button', { className: 'zywb-btn', onClick: function () { openExternal(dlUrl('/api/sourcing/cart/export', {}), '货源车 CSV'); } }, '📊 导出 CSV')),
+          loading ? h('div', { className: 'zywb-note' }, '加载中…')
+            : !items.length ? h('div', { className: 'zywb-note' }, '货源车是空的 —— 在上面粘贴货源链接加入，或在商品详情页「找货源」里加入。')
+              : h('div', { style: { overflow: 'auto', maxHeight: '56vh' } },
+                h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } },
+                  h('thead', null, h('tr', null, ['平台', '型号/规格', '货源标题', '价格', '数量', '运费¥', '备注', '关联', '操作'].map(function (t) { return h('th', { key: t, style: { textAlign: 'left', padding: '4px 6px', opacity: .65, borderBottom: '1px solid #333' } }, t); }))),
+                  h('tbody', null, items.map(function (it, i) {
+                    return h('tr', { key: it.id || i },
+                      h('td', { style: cell }, it.platform || '—'),
+                      h('td', { style: cell }, h('input', Object.assign({}, inp, { defaultValue: it.model || '', placeholder: '型号/规格', style: Object.assign({}, inp.style, { width: 96 }), onBlur: blurSet(it, 'model') }))),
+                      h('td', { style: Object.assign({}, cell, { maxWidth: 260, wordBreak: 'break-word' }) }, it.url ? h('a', { href: it.url, target: '_blank', rel: 'noopener', style: { color: '#7aa2ff' }, title: it.url }, String(it.title || it.url).slice(0, 60)) : String(it.title || '—').slice(0, 60)),
+                      h('td', { style: cell }, h('input', Object.assign({}, inp, { defaultValue: it.priceRaw || '', placeholder: '价格', style: Object.assign({}, inp.style, { width: 86 }), onBlur: blurSet(it, 'priceRaw') }))),
+                      h('td', { style: cell }, h('input', Object.assign({}, inp, { type: 'number', min: 1, defaultValue: String(it.qty != null ? it.qty : 1), style: Object.assign({}, inp.style, { width: 52 }), onBlur: blurSet(it, 'qty', true) }))),
+                      h('td', { style: cell }, h('input', Object.assign({}, inp, { type: 'number', min: 0, defaultValue: it.shipFee != null ? String(it.shipFee) : '', placeholder: '0', style: Object.assign({}, inp.style, { width: 52 }), onBlur: blurSet(it, 'shipFee', true) }))),
+                      h('td', { style: cell }, h('input', Object.assign({}, inp, { defaultValue: it.note || '', placeholder: '备注', style: Object.assign({}, inp.style, { width: 110 }), onBlur: blurSet(it, 'note') }))),
+                      h('td', { style: cell }, it.asin ? (String(it.asin) + (it.productTitle ? ' · ' + String(it.productTitle).slice(0, 18) : '')) : '—'),
+                      h('td', { style: Object.assign({}, cell, { whiteSpace: 'nowrap' }) },
+                        it.url ? h('button', { className: 'zywb-btn', style: { padding: '1px 6px' }, title: '打开货源页', onClick: function () { openExternal(it.url, String(it.title || '货源').slice(0, 40)); } }, '↗') : null,
+                        h('button', { className: 'zywb-btn', style: { padding: '1px 6px' }, title: '从货源车删除', onClick: function () { del(it); } }, '✕')));
+                  }))))) );
+    }
+
+
     function ZyRoot() {
       const [tp, setTp] = React.useState('collect');
       const [spriteWarn, setSpriteWarn] = React.useState('');
@@ -6900,7 +7010,7 @@ comp ? h('div', { className: 'zyp-card' },
         licErr ? h('div', { style: { padding: '8px 14px', background: 'rgba(240,178,83,.12)', borderBottom: '1px solid #5a4a20', fontSize: 12, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
           h('span', null, '⚠ 授权状态读取失败(' + licErr + ') —— 不能确认已授权。若是本地后端没启动, 其它功能也会全部报错。'),
           h('button', { className: 'zywb-pill on', onClick: function () { setLicTick(function (t) { return t + 1; }); } }, '重新检测')) : null,
-        h('div', { className: 'zywb-tabs', style: { zoom: String(uiScale) } }, btn('collect', '🛰', '采集面板'), btn('product', '📦', '商品管理'), btn('ip', '⚖️', '知产查重'), btn('archive', '🗄', '选品归档'), btn('settings', '⚙️', '设置'), licChip),
+        h('div', { className: 'zywb-tabs', style: { zoom: String(uiScale) } }, btn('collect', '🛰', '采集面板'), btn('product', '📦', '商品管理'), btn('cart', '🛒', '货源车'), btn('ip', '⚖️', '知产查重'), btn('archive', '🗄', '选品归档'), btn('settings', '⚙️', '设置'), licChip),
         spriteWarn ? h('div', {
           id: 'sprite-global-warning',
           style: {
@@ -6947,7 +7057,9 @@ comp ? h('div', { className: 'zyp-card' },
             onClick: runDbCleanup }, dbBusy ? '⏳ 清理中…' : '🧹 清理商品库')) : null,
         tp === 'settings'
           ? h('div', { className: 'zywb-body' }, h(SettingsPage, { api: api, onStatusChange: applySpriteStatus }))
-          : (tp === 'archive'
+          : tp === 'cart'
+            ? h('div', { className: 'zywb-body' }, h(SourcingCartPage, { api: api }))
+            : (tp === 'archive'
             ? h('div', { className: 'zywb-body' }, h(ArchivePage, { api: api }))
             : (tp === 'ip'
               ? h('div', { className: 'zywb-body' }, h(IpPage, { api: api }))
