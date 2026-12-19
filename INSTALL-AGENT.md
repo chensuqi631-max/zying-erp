@@ -470,3 +470,24 @@ Copy-Item "$env:USERPROFILE\.zying-erp\data" "$env:USERPROFILE\.zying-erp\data.b
 - `erp/license.config.json` 的 `enforce=false` 是**开发模式**，分发给客户前必须改 `true` 并配好授权。
 - 仓库里不得出现真实 token/cookie、手机号、个人姓名、本机绝对路径（`check-hygiene.cjs` 会拦）。
 - 采集必须用**有头浏览器**，遵守目标站点条款；高频采集有封号风险，自行控并发。
+---
+
+## 拼多多以图搜图 / 热键抓取（Windows 微信小程序方案，可选）
+
+搞薯条支持在「电脑微信 → 拼多多小程序」里做以图搜图，并用热键把当前商品加入货源车。
+
+### 前置条件
+- Windows + 已登录的电脑微信（Weixin 4.x，保持运行）
+- 微信里用过「拼多多」小程序，并把**拼多多小程序窗口开着**（可最小化）
+- 把 `pdd-wx/*.ps1` 复制到 `D:\智赢erp\apkstart\`（默认路径，改路径需同步改 `erp/server.js` 中两处常量与脚本 `$OutDir`）
+- 屏幕解锁；脚本用 PostMessage/Win32 消息操作，不抢鼠标；会把微信窗口归位到 100,100 1000×700、小程序 1065,302 430×788
+
+### 接口
+- `POST /api/sourcing/pdd-wx-search`：body `{imgUrl}` → 下载主图 → 跑 `pdd-wx-search.ps1` → 返回 `{ok, screenshot(dataURL), file, items:[{title,price,sales,img?}]}`
+- `POST /api/sourcing/pdd-wx-hotkey?action=status|start|stop`：热键监听进程（Ctrl+Alt+A）状态/启停
+- 热键：Ctrl+Alt+A → `pdd-wx-grab-item.ps1` 读小程序商品详情页 UIA（标题/已选规格/价格/数量）→ `POST /api/sourcing/cart/add` → 货源车
+
+### 验证
+1. `pdd-wx-hotkey?action=start` 返回 running:true
+2. `pdd-wx-search` 传一张 Amazon 主图 URL → 返回 items ≥ 若干条（含 title/price/sales）
+3. 小程序商品详情页选规格 → Ctrl+Alt+A → `GET /api/sourcing/cart` 出现 platform=拼多多 条目

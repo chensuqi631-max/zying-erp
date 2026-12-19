@@ -353,13 +353,55 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
         try { ft.textContent = '无主图：已用关键词打开拼多多'; } catch (e3) {}
         return;
       }
-      try {
-        chrome.runtime.sendMessage({ type: 'IMAGE_SEARCH', platform: 'pdd', imgUrl: img, title: kw, host: location.hostname }, function (res) {
-          try { ft.textContent = (res && res.ok) ? '已打开拼多多并自动以图搜图' : ('找货失败: ' + ((res && res.error) || '未知')); } catch (e4) {}
-        });
-      } catch (e5) { try { ft.textContent = '找货失败: ' + e5.message; } catch (e6) {} }
+      /* ★ 2026-12-19 拼多多：走 PC 微信「拼多多」小程序自动化（pdd-wx-search.ps1）——自动开小程序→以图搜图→返回结果截图 */
+      try { ft.textContent = '正在用微信拼多多小程序以图搜图…（约 20 秒，期间会自动操作鼠标）'; } catch (e3) {}
+      erp('POST', '/api/sourcing/pdd-wx-search', { imgUrl: img, asin: S.asin || '', title: kw }).then(function (j) {
+        if (j && j.ok && j.screenshot) {
+          try { ft.textContent = '拼多多图搜完成'; } catch (e4) {}
+          var oldOv = document.getElementById('zy-pdd-wx-overlay'); if (oldOv) oldOv.remove();
+          var ov = document.createElement('div');
+          ov.id = 'zy-pdd-wx-overlay';
+          ov.style.cssText = 'position:fixed;z-index:2147483647;right:16px;top:16px;background:#111;border:1px solid #555;border-radius:10px;padding:8px;box-shadow:0 8px 30px rgba(0,0,0,.55);color:#fff';
+          var its = (j.items || []);
+          var escH = function (s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
+          var listHtml = '';
+          for (var ii = 0; ii < its.length; ii++) {
+            var it = its[ii];
+            listHtml += '<div style="padding:5px 2px;border-bottom:1px solid #2a2a2a;font-size:12px;line-height:1.45;display:flex;gap:8px">'
+              + (it.img ? '<img src="' + it.img + '" style="width:56px;height:56px;border-radius:4px;object-fit:cover;flex:0 0 auto">' : '')
+              + '<div><span style="color:#888;margin-right:4px">' + (ii + 1) + '.</span>' + escH(it.title)
+              + '<div style="margin-top:2px"><span style="color:#ff6b6b;font-weight:700">¥' + escH(it.price || '') + '</span>'
+              + (it.sales ? '<span style="color:#888;margin-left:8px">' + escH(it.sales) + '</span>' : '') + '</div></div></div>';
+          }
+          if (!listHtml) listHtml = '<div style="font-size:12px;color:#aaa">没扒到商品条目</div>';
+          ov.innerHTML = '<div style="font-size:12px;display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:12px"><span>拼多多同款（' + its.length + '）</span><span style="cursor:pointer;padding:0 6px;font-weight:700" data-cls="1">✕</span></div>'
+            + '<div style="width:380px;max-height:520px;overflow:auto">' + listHtml + '</div>';
+          ov.addEventListener('click', function (ev) { if (ev.target && ev.target.getAttribute && ev.target.getAttribute('data-cls')) ov.remove(); }, true);
+          document.body.appendChild(ov);
+        } else {
+          try { ft.textContent = '拼多多图搜失败: ' + ((j && j.error) || '未知错误'); } catch (e4) {}
+        }
+      }).catch(function (e5) { try { ft.textContent = '拼多多图搜失败: ' + e5.message; } catch (e6) {} });
     }, true);
   } catch (eFS) {}
+  /* ★ 2026-12-19 拼多多热键开关（浮窗按钮，调 /api/sourcing/pdd-wx-hotkey 启停监听进程） */
+  try {
+    var hkb = document.createElement('div');
+    hkb.id = 'zy-pdd-hotkey-btn';
+    hkb.textContent = '🎯 拼多多热键：…';
+    hkb.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483646;background:#2f6feb;color:#fff;font-size:12px;padding:6px 10px;border-radius:8px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.35);user-select:none;opacity:.92';
+    hkb.title = '点击开启/关闭拼多多热键监听（Ctrl+Alt+A 抓当前拼多多小程序商品加入货源车）';
+    var hkRender = function (running) { hkb.textContent = running ? '🎯 拼多多热键：已开启 (Ctrl+Alt+A)' : '🎯 拼多多热键：已关闭（点击开启）'; };
+    hkb.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      erp('POST', '/api/sourcing/pdd-wx-hotkey?action=status', {}).then(function (j) {
+        var going = !(j && j.running);
+        return erp('POST', '/api/sourcing/pdd-wx-hotkey?action=' + (going ? 'start' : 'stop'), {}).then(function (r) { hkRender(r && r.running); });
+      }).catch(function () {});
+    });
+    document.body.appendChild(hkb);
+    erp('POST', '/api/sourcing/pdd-wx-hotkey?action=status', {}).then(function (j) { hkRender(j && j.running); }).catch(function () {});
+  } catch (eHK) {}
 
   /* ★ 2026-12-19 货源车面板操作：展开/收起、看全部/本商品、刷新、删除 */
   try {

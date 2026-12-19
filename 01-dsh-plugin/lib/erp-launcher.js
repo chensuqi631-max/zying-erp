@@ -118,6 +118,22 @@ export async function license() {
  * ctx 参数保留给 Cordis 用 (目前不需要), 传 null 也能工作。
  */
 let _ensureInflight = null;
+
+/** 优先使用系统 Node 启动后端（不要用 DSH 的 Electron 可执行文件：它会让 DSH 安装目录被占用，升级时安装器无法改目录名 → 卡在重启/更新失败） */
+function resolveNodeExe() {
+  const candidates = [];
+  if (process.env.ZYING_NODE) candidates.push(process.env.ZYING_NODE);
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const d of pathDirs) candidates.push(path.join(d, process.platform === 'win32' ? 'node.exe' : 'node'));
+  if (process.platform === 'win32') {
+    candidates.push('C:\\Program Files\\nodejs\\node.exe', 'D:\\node.exe', 'C:\\node.exe');
+  }
+  for (const c of candidates) {
+    try { if (c && fs.existsSync(c)) return c; } catch (e) {}
+  }
+  return null;
+}
+
 export async function ensureErp(ctx, opts = {}) {
   if (_ensureInflight) return _ensureInflight;
   _ensureInflight = _ensureErpInner(ctx, opts).finally(() => { _ensureInflight = null; });
@@ -149,9 +165,12 @@ async function _ensureErpInner(ctx, opts = {}) {
   try { fs.mkdirSync(data, { recursive: true }); } catch (e) { /* ignore */ }
   log(`正在启动本地后端 (端口 ${port}, 数据目录 ${data})…`);
   try {
-    const child = spawn(process.execPath, ['server.js', String(port)], {
+    const __sysNode = resolveNodeExe();
+    const __exe = __sysNode || process.execPath;
+    if (__sysNode) log('使用系统 Node 启动后端: ' + __sysNode);
+    const child = spawn(__exe, ['server.js', String(port)], {
       cwd: dir,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ZYING_DATA: data },
+      env: { ...process.env, ...(__sysNode ? {} : { ELECTRON_RUN_AS_NODE: '1' }), ZYING_DATA: data },
       detached: true,
       stdio: 'ignore',
       windowsHide: true,

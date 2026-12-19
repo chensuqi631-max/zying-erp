@@ -15366,6 +15366,32 @@ const { licenseStatus, hasFeature, deviceFingerprint, enforceEnabled, verifyLice
 const opHandler = (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
+      if (p === '/api/sourcing/pdd-wx-hotkey') {
+        try {
+          const cp = require('child_process');
+          const reply = (code, obj) => { try { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); } catch (eR) {} };
+          const scriptPath = 'D:\\智赢erp\\apkstart\\pdd-wx-hotkey.ps1';
+          const act = String(url.searchParams.get('action') || 'status');
+          const psCmd = "(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pdd-wx-hotkey' } | Measure-Object).Count";
+          cp.execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { timeout: 15000, windowsHide: true }, (err, so) => {
+            const cnt = parseInt(String(so || '').trim(), 10) || 0;
+            let payload = { ok: true, running: cnt > 0 };
+            try {
+              if (act === 'start') {
+                if (!fs.existsSync(scriptPath)) payload = { ok: false, error: '找不到热键脚本: ' + scriptPath };
+                else if (cnt > 0) payload = { ok: true, running: true, message: '热键已在运行（Ctrl+Alt+A）' };
+                else { const child = cp.spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], { detached: true, stdio: 'ignore', windowsHide: true }); child.unref(); payload = { ok: true, running: true, message: '已启动热键监听（Ctrl+Alt+A）' }; }
+              } else if (act === 'stop') {
+                const killCmd = "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pdd-wx-hotkey' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+                cp.execFile('powershell.exe', ['-NoProfile', '-Command', killCmd], { timeout: 15000, windowsHide: true }, () => { try { reply(200, { ok: true, running: false, message: '已停止热键监听' }); } catch (e2) {} });
+                return;
+              }
+              reply(200, payload);
+            } catch (e3) { try { reply(500, { error: 'hotkey err: ' + String((e3 && e3.message) || e3) }); } catch (e4) {} }
+          });
+          return;
+        } catch (eH) { return reply(500, { error: '热键接口异常: ' + String((eH && eH.message) || eH) }); }
+      }
   /* ★ 2026-12-07 安全加固(外部审查 A 组):
      ① CORS/Origin 校验前移到读 body 之前 —— 非法来源连请求体都不收;
      ② body 改 Buffer 累积后一次拼接, 避免多字节 UTF-8 在 chunk 边界被拆断;
@@ -16459,6 +16485,48 @@ const opHandler = (req, res) => {
         res.setHeader('Content-Disposition', 'attachment; filename="sourcing_cart_' + stamp + '.csv"');
         return res.end('\ufeff' + lines.join('\r\n'));
       }
+      /* ★ 2026-12-19 拼多多以图搜图（PC 微信「拼多多」小程序自动化）: 下载主图 → 跑 pdd-wx-search.ps1 → 返回结果截图 dataURL */
+      if (p === '/api/sourcing/pdd-wx-search' && req.method === 'POST') {
+        try {
+          const cp = require('child_process');
+          const https = require('https');
+          const http = require('http');
+          const imgUrl = String((j && j.imgUrl) || '').trim();
+          const scriptPath = 'D:\\智赢erp\\apkstart\\pdd-wx-search.ps1';
+          const workDir = 'D:\\智赢erp\\apkstart';
+          if (!fs.existsSync(scriptPath)) return send(500, { error: '找不到自动化脚本: ' + scriptPath });
+          if (!imgUrl || !/^https?:\/\//i.test(imgUrl)) return send(400, { error: '缺少商品主图 URL (imgUrl)' });
+          const tmpImg = path.join(workDir, 'pdd-wx-input-' + Date.now() + '.jpg');
+          const dl = (url, redirects) => new Promise((resolve, reject) => {
+            const mod = url.startsWith('https') ? https : http;
+            const rq = mod.get(url, { timeout: 20000, headers: { 'User-Agent': 'Mozilla/5.0' } }, (r2) => {
+              if (r2.statusCode >= 300 && r2.statusCode < 400 && r2.headers.location && redirects > 0) { r2.resume(); return dl(r2.headers.location, redirects - 1).then(resolve, reject); }
+              if (r2.statusCode !== 200) { r2.resume(); return reject(new Error('下载主图失败 HTTP ' + r2.statusCode)); }
+              const ws = fs.createWriteStream(tmpImg);
+              r2.pipe(ws); ws.on('finish', () => ws.close(() => resolve(tmpImg))); ws.on('error', reject);
+            });
+            rq.on('error', reject); rq.on('timeout', () => rq.destroy(new Error('下载主图超时')));
+          });
+          return dl(imgUrl, 3).then(() => new Promise((resolve) => {
+            try { fs.unlinkSync(path.join(workDir, 'pdd-wx-items.json')); } catch (eU) {}
+            cp.execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-ImagePath', tmpImg, '-OutDir', workDir], { timeout: 150000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }, (err, stdout, stderr) => {
+              /* stdout 是 GBK 编码（中文路径会乱码）→ 不看 stdout，直接找最新生成的结果截图 */
+              let shot = '';
+              try {
+                const cands = fs.readdirSync(workDir).filter((f) => /^pdd-wx-result-\d{8}-\d{6}\.png$/.test(f)).map((f) => path.join(workDir, f));
+                cands.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+                if (cands.length && (Date.now() - fs.statSync(cands[0]).mtimeMs) < 180000) shot = cands[0];
+              } catch (eS) {}
+              if (err || !shot) return resolve(send(500, { error: '拼多多图搜失败: ' + String((err && err.message) || '无结果截图').slice(0, 300), log: String(stdout || '').slice(-800), stderr: String(stderr || '').slice(-800) }));
+              const b64 = fs.readFileSync(shot).toString('base64');
+              let items = [];
+              try { const ij = JSON.parse(fs.readFileSync(path.join(workDir, 'pdd-wx-items.json'), 'utf8').replace(/^\uFEFF/, '')); if (Array.isArray(ij)) items = ij; } catch (eI) {}
+              resolve(send(200, { ok: true, screenshot: 'data:image/png;base64,' + b64, file: shot, items: items }));
+            });
+          }));
+        } catch (eP) { return send(500, { error: '拼多多图搜异常: ' + String((eP && eP.message) || eP) }); }
+      }
+      /* ★ 2026-12-19 拼多多热键监听进程 启停/状态（面板按钮调） */
       // 货源总览 (全局视图): 覆盖率 + 平台分布 + 最划算/最贵 + 久未核价
       if (p === '/api/goods/overview' && req.method === 'GET') {
         // 汇率与利润测算同源: 优先用 /api/rates 的实时缓存 (data/rates.json), 没有才退回内置表
@@ -25028,3 +25096,4 @@ if (require.main === module) {
   // 被测试 require 时: 不启动服务器, 仅导出纯函数供 node:test 使用
   module.exports = { get spApi() { return spApi; }, setSpApiClient: (c) => { spApi = c || require('./sp-api.js'); _bgAccCache = { at: 0, list: null }; }, get cloudCollector() { return cloudCollector; }, setCloudCollector: (c) => { stopAllCloudPollers(); cloudCollector = c || require('./cloud-collector.js'); }, ingestCloudItems, startCloudCollectJob, syncCloudJobCursor, scheduleCloudJobPoll, withCloudJobLock, listCloudJobs, stopAllCloudPollers, activeCloudPollers, cloudJobLocks, getCollectProgress: () => collectProgress, hasSpApiBg, runPostCollect, enqueuePostCollect, opHandler, getProducts: () => products, rebuildProductIndex, ensureZyBgAccounts, ensureZyBgAccountsLegacy, bgProbeMultiUnified, bgCheckUnified, siteOfAbbrCode, classifyAodFailure, aodFailReason, classifyShopPageFailure, shopFailReason, sellersFromProduct, toAodUrl, preFilterByList, parseTmCountries, parseFirstAvailable, applyCollectFilter, buildCollectFilter, itemMatchesBadge, siteToHostSuffix, normFilter, filterToQuery, canonicalToCollectFilter, legacyToCanonical, filterActiveCount, filterDescCanonical, describeCollectFilter, buildReportFilterSummary, rngRange, parseGoodPrice, goodUrlKey, ensureGoodShape, goodCostVsPrice, computeProfit, referralRateFor, taxForSite, normBrandName, sameBrand, mergePanelInto, cdpBrandBatch, parseShopLinkMeta, hcFetchListPages, hcCollectMode, hcStreamCollectAndPersist, hcFetchViaChromeTab, hcTabPool, hcCdpCircuitUntil, HC_CDP_EVAL_TIMEOUT_MS, hcNodeHttpGet, hcHttpsAgent, hcHttpAgent, destroyHttpAgents, isSpriteModeEnabled, updateRateState, hcRateState, getOrInitRateState, withSiteHttpSlot, hcSiteLocks, shouldClearCollectProgressOnSend, classifyBgSkipReason, buildBgSummary, linkJobs, cdpConnect, fetchAndParseDetailHttp, hcDetailCache, hcProtectedTabIds, checkAndCleanStaleCollect, closeProductsDb: () => { destroyHttpAgents(); try { productsDb.close(); } catch (_) {} } };
 }
+
