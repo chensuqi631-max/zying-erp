@@ -116,8 +116,37 @@
     } catch (e9) {}
     return fallback;
   }
+  /* ★ 2026-12-19 1688 规格列表页（每行：型号 + 单价 + 库存 + 数量步进器）→ 读已选行（数量>0）的型号/数量/单价 */
+  function grab1688SkuList() {
+    var rows = [];
+    try {
+      var items = document.querySelectorAll('.expand-view-item');
+      for (var i = 0; i < items.length; i++) {
+        var row = items[i];
+        var inp = row.querySelector('input.ant-input-number-input') || row.querySelector('input');
+        var qty = inp ? parseInt(String(inp.value || '0'), 10) : 0;
+        if (!(qty > 0)) continue;
+        var nameEl = row.querySelector('.item-label');
+        var priceEl = row.querySelector('.item-price-stock');
+        rows.push({ name: nameEl ? String(nameEl.textContent || '').trim() : '', price: priceEl ? String(priceEl.textContent || '').trim() : '', qty: qty });
+      }
+    } catch (e) {}
+    return rows;
+  }
+  /* ★ 2026-12-19 1688 底部汇总：「已选N款N件 商品金额：¥xx 另需运费：¥x」（用户选完数量后出现） */
+  function parse1688Summary() {
+    var body = document.body ? String(document.body.innerText || '') : '';
+    var out = { amount: '', ship: '', count: 0, kinds: 0 };
+    var m1 = body.match(/商品金额\s*[：:]\s*[¥￥]?\s*(\d+(?:\.\d+)?)/);
+    if (m1) out.amount = m1[1];
+    var m2 = body.match(/另需运费\s*[：:]\s*[¥￥]?\s*(\d+(?:\.\d+)?)/);
+    if (m2) out.ship = m2[1];
+    var m3 = body.match(/已选\s*(\d+)\s*款\s*(\d+)\s*件/);
+    if (m3) { out.kinds = Number(m3[1]); out.count = Number(m3[2]); }
+    return out;
+  }
   function grab() {
-    var out = { title: '', price: '', image: '', model: '', freight: '' };
+    var out = { title: '', price: '', image: '', model: '', freight: '', qty: '' };
     var ogi = document.querySelector('meta[property="og:image"]');
     out.title = grabTitle();
     var imgEl = document.querySelector('#J_ImgBooth, img[class*="preview"], img[class*="main"], img[class*="goods-img"], img[class*="mainPic"]');
@@ -125,6 +154,35 @@
     out.price = grabPrice();
     out.model = grabModel();
     out.freight = parseFreight(document.body ? document.body.innerText : '');
+    /* ★ 2026-12-19 1688 规格列表页：以「我选的型号 / 已选N款N件 / 商品金额 / 另需运费」为准 */
+    if (platform() === '1688') {
+      try {
+        var rows = grab1688SkuList();
+        if (rows.length) {
+          var names = [];
+          var tq = 0;
+          var sumP = 0;
+          for (var ri = 0; ri < rows.length; ri++) {
+            if (rows[ri].name) names.push(rows[ri].name);
+            tq += rows[ri].qty;
+            var pm = String(rows[ri].price || '').match(/(\d+(?:\.\d+)?)/);
+            if (pm) sumP += Number(pm[1]) * rows[ri].qty;
+          }
+          if (names.length) out.model = names.slice(0, 4).join(' / ').slice(0, 120);
+          var sm = parse1688Summary();
+          if (sm.count) tq = sm.count;
+          if (tq) out.qty = String(tq);
+          if (sm.amount) out.price = '¥' + sm.amount;
+          else if (sumP > 0) out.price = '¥' + (Math.round(sumP * 100) / 100);
+          if (sm.ship !== '') out.freight = sm.ship;
+        } else {
+          var sm2 = parse1688Summary();
+          if (sm2.count) out.qty = String(sm2.count);
+          if (sm2.amount) out.price = '¥' + sm2.amount;
+          if (sm2.ship !== '') out.freight = sm2.ship;
+        }
+      } catch (e1688) {}
+    }
     return out;
   }
 
@@ -184,7 +242,7 @@
       + field('标题', 'title', info.title, '货源标题')
       + field('型号/规格', 'model', info.model, '未读到可手填：如 A款-黑色 / 30x40cm')
       + field('价格', 'price', info.price, '如 ¥35-42')
-      + field('数量', 'qty', '1', '1')
+      + field('数量', 'qty', info.qty || '1', '1')
       + field('运费¥', 'ship', info.freight, '未读到可手填，如 8')
       + field('备注', 'note', '', '时效/起订量/账期…')
       + field('关联ASIN', 'asin', '', '可选：对应 Amazon 商品 ASIN')
@@ -196,13 +254,13 @@
       + '</div>';
     document.body.appendChild(p);
     /* ★ 2026-12-19 面板开着时，用户切换 SKU / 改数量导致价格·型号·运费变化 → 自动跟随刷新（用户手改过的字段不动） */
-    var lastAuto = { model: info.model || '', price: info.price || '', freight: info.freight || '' };
+    var lastAuto = { model: info.model || '', price: info.price || '', freight: info.freight || '', qty: info.qty || '1' };
     var reTick = 0;
     var reTimer = setInterval(function () {
       if (!document.getElementById(PANEL_ID)) { clearInterval(reTimer); return; }
       if (++reTick % 2) return;
       var g2 = grab();
-      var pairs = [['model', 'model'], ['price', 'price'], ['ship', 'freight']];
+      var pairs = [['model', 'model'], ['price', 'price'], ['ship', 'freight'], ['qty', 'qty']];
       for (var pi = 0; pi < pairs.length; pi++) {
         var fid = pairs[pi][0], key = pairs[pi][1];
         var el = document.getElementById(PANEL_ID + '_' + fid);
@@ -217,8 +275,8 @@
     p.querySelector('#' + PANEL_ID + '_re').onclick = function () {
       var g3 = grab();
       function setv(id, val) { var el = document.getElementById(PANEL_ID + '_' + id); if (el != null && val) el.value = val; }
-      setv('model', g3.model); setv('price', g3.price); setv('ship', g3.freight);
-      lastAuto = { model: g3.model || '', price: g3.price || '', freight: g3.freight || '' };
+      setv('model', g3.model); setv('price', g3.price); setv('ship', g3.freight); setv('qty', g3.qty);
+      lastAuto = { model: g3.model || '', price: g3.price || '', freight: g3.freight || '', qty: g3.qty || '1' };
       toast('⟳ 已重新读取页面上的型号/价格/运费', '#2f6feb');
     };
     p.querySelector('#' + PANEL_ID + '_x').onclick = closePanel;
