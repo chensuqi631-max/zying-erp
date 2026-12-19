@@ -9363,7 +9363,6 @@ const DC_TRACK = {
   brand: 'brand', bsrShop: 'bsr', price: 'price', firstAvailable: 'first_available',
   monthlySales: 'monthly_sales', followCount: 'offers', brandHasRecord: 'brand_record' };
 
-let bgJob = null;
 /** 拉授权账号列表（flag=9 = 已被禁用，实测后端会明确回"亚马逊帐户 X 已被禁用！"）
  *  ★ 2026-11-08 加 60s 缓存: 智赢接口有频率限制，实测连续调用会回「请求过于频繁，请稍后重试」。
  *    账号列表变化很慢(只有重新授权才变)，缓存 60s 足够；传 force 可强刷。 */

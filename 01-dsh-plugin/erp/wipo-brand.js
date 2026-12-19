@@ -30,7 +30,6 @@ const CryptoJS = require('./vendor/crypto-js.js');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
 const API = 'https://api.branddb.wipo.int';
 const ORIGIN = 'https://branddb.wipo.int';
-const KEY_PREFIX = '8?)i_~Nk6qv0IX;2';       // 16 字符固定前缀，后面拼 HashSearch 的 guid
 const MIN_INTERVAL_MS = Number(process.env.ZY_WIPO_MIN_GAP || 2000);
 const REQ_TIMEOUT_MS = Number(process.env.ZY_WIPO_TIMEOUT || 20000);
 const MAX_CALLS_PER_SESSION = 10;            // 实测约 10~15 次后会话失效

@@ -513,14 +513,6 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
   /** 按钮已移除（用户要求删掉「填入跟卖」）：保留空实现，调用点无需改动 */
   function syncFillBtn() {}
 
-  async function copy(text, what) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setMsg('✓ 已复制' + what + ' (' + text.length + ' 字符) — 可直接粘贴到上品工具', true);
-    } catch (e) {
-      setMsg('⚠ 无法写剪贴板 (' + e.message + '), 请改用页面里的 #zying-listing-records 数据块', false);
-    }
-  }
   /** 填表徽标 —— 2026-09-27 状态简化: 只按【上传结果】显示(已上架 / 失败)。
    *  后端不再存 fillStatus, 改由上传记录推导(fillState: pending 待填 / failed 可重传 / done 完成)。
    *  这里的"待填"只是本面板的队列提示(哪些还没填), 不再是记录的状态。 */

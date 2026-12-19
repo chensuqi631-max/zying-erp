@@ -1018,7 +1018,6 @@ styles.insert('.zywb{display:flex;flex-direction:column;height:100%;min-height:0
           '报告落盘在 data/collect-reports.json · 接口 GET /api/collect/report?from=&to= · 列表 GET /api/collect/reports'));
         return out;
       };
-      const upd = function (k) { return function (e) { setF(function (o) { return Object.assign({}, o, { [k]: e.target.value }); }); }; };
       // 采集过滤条件 = 统一 filter 对象 (后端 buildCollectFilter 直接读 j.filter)
       const cfValues = function () {
         const custom = f.customSites ? f.customSites.split(/[,， ]+/).filter(Boolean).map(function (x) { return x.toLowerCase(); }) : [];
@@ -1044,7 +1043,6 @@ styles.insert('.zywb{display:flex;flex-direction:column;height:100%;min-height:0
         }
         return base || '无过滤';
       };
-      const toggleSite = function (s) { setF(function (o) { const arr = o.sites.indexOf(s) >= 0 ? o.sites.filter(function (x) { return x !== s; }) : o.sites.concat([s]); return Object.assign({}, o, { sites: arr }); }); };
       const clearAll = function () { setF(F0()); setCat2List([]); };
       const reloadRules = function () { return props.api('/api/collect-rules', 'GET', null).then(function (r) { if (r && r.ok && r.json && Array.isArray(r.json.rules)) { try { window.__zyRules = r.json.rules.slice(); } catch (eW) {} setRules(r.json.rules); return r.json.rules; } return []; }).catch(function () { return []; }); };
       const loadRuleToUI = function (rule) {
@@ -1853,7 +1851,6 @@ function openExternal(url, title) {      if (!url) return;
        *   (后端 /api/filter/spec 的 groups.collectOnly 已经登记了它们, 只是前端一直没按 mode 过滤)。
        * 用户明确要求: 「品牌店铺的剔除他牌这个选项不需要在商品管理里呈现，删掉」。
        * 所以这里按 mode 收口: 商品管理(product)不渲染采集专有字段; 采集(collect)照常显示。 */
-      const fldC = function (label, node) { return mode === 'product' ? null : fld(label + ' *', node); };
       /* ★ 2026-10-02 「排除商标国家」= 真·多选下拉框 (用户要求: "点击后才会出现我勾选的国家, 不是直接显示")。
        * 值仍以逗号分隔存进 tmCountries, 后端 /api/products 与 applyCollectFilter 都不用改。
        * 选项 = 常用商标局 ∪ 库内实际出现过的国家(由 props.tmCountryOpts 传入), 保证能勾的都真有数据。
@@ -2412,10 +2409,6 @@ function openExternal(url, title) {      if (!url) return;
           setRatesTxt('汇率接口无 ' + cur + ', 请手填'); return null;
         }).catch(function () { setRatesTxt('汇率获取失败, 请手填'); return null; });
       };
-      const saveTaxOverride = function (site, val, includesTax) {
-        if (val === '' || val == null) return Promise.resolve();
-        return api('/api/tax/rates', 'POST', { site: site, rate: val, includesTax: includesTax }).catch(function () {});
-      };
       const doCalc = function () {
         setBusy('calc'); setMsg('测算中…');
         return loadTax().then(function (tx) {
@@ -2486,9 +2479,6 @@ function openExternal(url, title) {      if (!url) return;
           return j;
         }).catch(function (e) { notify('✗ 保存货源失败: ' + String(e && e.message || e)); return null; });
       };
-      const add1688Item = function (it) {
-        addGood({ platform: '1688', url: it.url, title: it.title, priceRaw: it.priceRaw || it.price, img: it.img, supplier: it.company || null }, String(it.title || '').slice(0, 40));
-      };
       const delGood = function (g) {
         api('/api/products/goods/delete', 'POST', { asin: p.asin, id: g.id, urlKey: g.urlKey }).then(function () { reloadGoods(); notify('🗑 已删除该货源'); })
           .catch(function (e) { notify('✗ ' + String(e && e.message || e)); });
@@ -2541,14 +2531,6 @@ function openExternal(url, title) {      if (!url) return;
             reloadGoods();
             notify(j.role === 'primary' ? '⭐ 已设为现阶段最优供货' : j.role === 'backup' ? '已设为备选' : '已取消标记');
           }).catch(function (e) { notify('✗ ' + String(e && e.message || e)); });
-      };
-      const diffBadge = function (g) {
-        const r = goodRatio(g);
-        if (!r) return g.priceRaw ? h('span', { className: 'zyp-note', style: { fontSize: 10.5 } }, g.priceRaw) : null;
-        const pct = r.ratioPct;
-        const cls = pct <= 15 ? 'zyp-bg' : pct <= 30 ? 'zyp-bm' : 'zyp-br';
-        return h('span', { className: 'zyp-badge ' + cls, title: '货源 ¥' + r.cny + ' ÷ 汇率 ' + (rate || '?') + ' = ' + (Math.round(r.inSell * 100) / 100) + ' ' + cur + ', 占售价 ' + (Math.round(pct * 10) / 10) + '%' },
-          '货源占售价 ' + (Math.round(pct * 10) / 10) + '%  (¥' + r.cny + ' ≈ ' + CURR_SYM2[cur] + (Math.round(r.inSell * 100) / 100) + ')');
       };
       // 打开详情时重读一次货源 (补齐 id/结构化价格)
       React.useEffect(function () { if (!goods.length) reloadGoods(); }, []);
@@ -3259,15 +3241,6 @@ comp ? h('div', { className: 'zyp-card' },
           if (r && r.ok && r.json && r.json.tree) setCatTree(r.json);
         }).catch(function () {});
       };
-      const deriveCat = function () {
-        setTask('推算类目中…');
-        api('/api/products/derive-cat', 'POST', {}).then(function (r) {
-          setTask('');
-          const j = (r && r.json) || {};
-          setMsg('🧭 已用榜单类目推算出 ' + (j.derived || 0) + ' 个商品的一级/二级类目 (跳过 ' + (j.noBsr || 0) + ' 个无榜单数据的)');
-          loadCatTree();
-        }).catch(function (e) { setTask(''); setMsg('✗ 推算失败: ' + String(e && e.message || e)); });
-      };
       /**
        * 拉列表。keepPage=false 才回到第 1 页（用于「应用筛选/搜索/清除」这类结果集变了的动作）；
        * 默认保留当前页 —— 保存、删除、批量操作、看详情返回、刷新按钮都不该把人踢回顶部。
@@ -3361,7 +3334,6 @@ comp ? h('div', { className: 'zyp-card' },
       }, [page, size]);
       React.useEffect(function () { loadCatTree(); load(true); }, []);
       // 「只看勾选品牌」= 直接筛整个结果集(不是只筛当前页), 这样翻页看到的也都是勾选品牌
-      const brandKeyOf = function (p) { return String((p && p.brand) || '(无品牌)').trim() || '(无品牌)'; };
       const shownItems = items || [];
       const pages = Math.max(1, Math.ceil((total || 0) / size));   // 服务端分页: 用 total 算页数
       // 显示用页码: 空列表/暂时越界时只影响这一屏的显示, 不改记忆里的 page(改了就等于把"保持当前页"冲掉)
@@ -3404,7 +3376,6 @@ comp ? h('div', { className: 'zyp-card' },
       const needSel = function () { const a = selArr(); if (!a.length) { setMsg('请先勾选商品'); return null; } return a; };
       const after = function () { setSel({}); load(); };
       const batchSave = function () { const a = needSel(); if (!a) return; api('/api/products/save', 'POST', { asins: a, saved: true }).then(function (r) { setMsg('✔ 已保存 ' + a.length + ' 个商品到产品库'); load(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); };
-      const batchClaim = function () { const a = needSel(); if (!a) return; let ok = 0; const next = function (i) { if (i >= a.length) { setMsg('✔ 已认领 ' + ok + '/' + a.length + ' 个到草稿箱'); return; } api('/api/claims', 'POST', { asin: a[i] }).then(function () { ok++; next(i + 1); }).catch(function () { next(i + 1); }); }; next(0); };
       const batchSync = function () {
         const a = needSel(); if (!a) return;
         setMsg('⏳ 正在刷新 ' + a.length + ' 个商品…');
@@ -3674,12 +3645,6 @@ comp ? h('div', { className: 'zyp-card' },
       };
       const th = function (t, k) { return h('th', { key: k }, t); };
       const badge = function (t, cls) { return h('span', { className: 'zyp-badge ' + (cls || 'zyp-bg') }, t); };
-      const tmBadge = function (p) {
-        if (p.brandStatus === 'registered') return badge('已备案', 'zyp-br');
-        if (p.brandStatus === 'unchecked') return badge('有商标', 'zyp-bm');
-        if (p.trademarkCount > 0) return badge(p.trademarkCount + '商标', 'zyp-bm');
-        return badge('未查到', 'zyp-bg');
-      };
       const openTm = function (p) {
         api('/api/products/detail?asin=' + encodeURIComponent(p.asin), 'GET', null).then(function (r) {
           const d = r && r.json ? (r.json.product || r.json) : null;
@@ -3717,18 +3682,6 @@ comp ? h('div', { className: 'zyp-card' },
             h('span', { style: st, title: title }, value));
         };
         // 排名数字: 带可自定义底色的色块(点它改配色; 越靠前越醒目)
-        const rankChip = function (val, notListed) {
-          if (val == null) {
-            if (notListed) return h('span', { className: 'zyp-note', style: { fontSize: px(13), color: '#e0b25c', fontWeight: 600 }, title: '未上榜: 插件面板已分析完, 该商品没有根类目排名行(不是没采到)' }, '未上榜');
-            return h('span', { className: 'zyp-note', style: Object.assign({ fontSize: px(13), opacity: 0.45 }, cardInk ? { color: cardInk.secondary } : {}) }, '未采到');
-          }
-          const tier = rankTierOf(val, rankCfg);
-          const bg = (tier && tier.color) || '#4a4a55';
-          return h('span', {
-            title: '排名 #' + val + ' · 点这里自定义排名底色',
-            style: { display: 'inline-block', padding: '0 ' + px(8) + 'px', borderRadius: 6, background: bg, color: rankTextColor(bg), fontWeight: 700, cursor: 'pointer', lineHeight: px(21) + 'px' },
-            onClick: function (e) { e.stopPropagation(); setRankCfgOpen(true); } }, '#' + FmtNum(val));
-        };
         const img = p.mainImage ? h('img', {
           src: thumbImg(p.mainImage, 220), loading: 'lazy', decoding: 'async',
           style: { width: '100%', height: '100%', objectFit: 'contain', cursor: 'pointer' },
