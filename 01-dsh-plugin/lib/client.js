@@ -2768,8 +2768,8 @@ h('div', { className: 'zyp-card' },
         (function () {
           const imgU = enc(mainImg);
           const kwU = enc((p.title || '').slice(0, 60));
-          const tbUrl = mainImg ? ('https://s.taobao.com/search?tab=imageSearch&imgUrl=' + imgU + '&q=' + kwU) : ('https://s.taobao.com/search?q=' + kwU);
-          const aliUrl = mainImg ? ('https://s.1688.com/youyuan/index.htm?tab=imageSearch&imageAddress=' + imgU) : ('https://www.1688.com/offer_search/-6D6732.html?keywords=' + kwU);
+          /* ★ 2026-12-19 淘宝网页图搜参数是 imgSearchUrl（旧的 tab=imageSearch&imgUrl= 会被改写成文本搜索） */
+          const tbUrl = mainImg ? ('https://s.taobao.com/search?imgSearchUrl=' + imgU) : ('https://s.taobao.com/search?q=' + kwU);
           const pddUrl = 'https://mobile.yangkeduo.com/search_result.html?search_key=' + kwU;
           const moreImg = ((srcList && srcList.group && srcList.group.imgUrl) || []).filter(function (x) { return x.k !== '1688'; });
           const addFrom1688 = function (it) {
@@ -2778,12 +2778,11 @@ h('div', { className: 'zyp-card' },
           return h('div', { className: 'zyp-card' },
             h('div', { className: 'zyp-h' }, '🛍 找货源 · 淘宝 / 拼多多 / 1688 一键以图搜图'),
             h('div', { className: 'zyp-note', style: { marginBottom: 6 } },
-              mainImg ? '用本商品主图去平台搜同款；点按钮在本机浏览器打开结果页（淘宝 / 1688 直接带图搜，拼多多为关键词同款）。' : '⚠ 该商品无主图，只能用关键词搜同款。'),
+              mainImg ? '用本商品主图去平台搜同款：淘宝 = 直接带图打开图搜结果页；1688 = 自动上传主图并解析结果；拼多多 = 关键词同款。' : '⚠ 该商品无主图，只能用关键词搜同款。'),
             h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 } },
               h('button', { className: 'zyp-btn', style: { background: '#ff5000', borderColor: '#ff5000', color: '#fff' }, title: tbUrl, onClick: function () { openExternal(tbUrl, '淘宝 以图搜图'); } }, '淘宝 图搜 ↗'),
               h('button', { className: 'zyp-btn', style: { background: '#e02e24', borderColor: '#e02e24', color: '#fff' }, title: pddUrl, onClick: function () { openExternal(pddUrl, '拼多多 找同款'); } }, '拼多多 找同款 ↗'),
-              h('button', { className: 'zyp-btn', style: { background: '#ff6a00', borderColor: '#ff6a00', color: '#fff' }, title: aliUrl, onClick: function () { openExternal(aliUrl, '1688 以图搜图'); } }, '1688 图搜 ↗'),
-              btn(gBusy ? '1688 搜图中…' : '1688 图搜并解析结果', do1688, gBusy ? { disabled: true } : {})),
+              h('button', { className: 'zyp-btn', style: { background: '#ff6a00', borderColor: '#ff6a00', color: '#fff' }, title: '用采集浏览器自动上传主图到 1688 图搜并解析结果', onClick: function () { do1688(); }, disabled: gBusy }, gBusy ? '1688 搜图中…' : '1688 图搜（自动上传）')),
             (moreImg.length ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 } },
               h('span', { className: 'zyp-note' }, '更多平台:'),
               moreImg.map(function (x) { return h('button', { key: x.k, className: 'zyp-btn', style: { fontSize: 11.5, opacity: x.ready ? 1 : .45 }, title: x.verified + (x.note ? ' · ' + x.note : ''), onClick: function () { goImageSearch(x); } }, x.name + ' 图搜 ↗'); }),

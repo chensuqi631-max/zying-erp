@@ -324,14 +324,23 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
       var kw = String(p2.title || '').slice(0, 60);
       if (plat === 'taobao') {
         if (!img) { try { ft.textContent = '该商品无主图，无法以图搜图'; } catch (e3) {} return; }
-        window.open('https://s.taobao.com/search?tab=imageSearch&imgUrl=' + encodeURIComponent(img) + '&q=' + encodeURIComponent(kw), '_blank', 'noopener');
+        /* ★ 2026-12-19 淘宝网页图搜参数是 imgSearchUrl（旧的 tab=imageSearch&imgUrl= 会被改写成文本搜索） */
+        window.open('https://s.taobao.com/search?imgSearchUrl=' + encodeURIComponent(img), '_blank', 'noopener');
         try { ft.textContent = '已打开淘宝以图搜图结果页'; } catch (e3) {}
         return;
       }
       if (plat === '1688') {
-        if (!img) { try { ft.textContent = '该商品无主图，无法以图搜图'; } catch (e3) {} return; }
-        window.open('https://s.1688.com/youyuan/index.htm?tab=imageSearch&imageAddress=' + encodeURIComponent(img), '_blank', 'noopener');
-        try { ft.textContent = '已打开 1688 以图搜图结果页'; } catch (e3) {}
+        /* ★ 2026-12-19 1688 imageAddress URL 已失效 → 打开 1688 图搜页，由页面助手自动上传主图并点「搜索图片」 */
+        if (!img) {
+          window.open('https://s.1688.com/youyuan/index.htm?tab=imageSearch', '_blank', 'noopener');
+          try { ft.textContent = '无主图：已打开 1688 图搜页，请手动上传'; } catch (e3) {}
+          return;
+        }
+        try {
+          chrome.runtime.sendMessage({ type: 'IMAGE_SEARCH', platform: 'alibaba', imgUrl: img, title: kw, host: location.hostname }, function (res) {
+            try { ft.textContent = (res && res.ok) ? '已打开 1688 并自动以图搜图' : ('找货失败: ' + ((res && res.error) || '未知')); } catch (e4) {}
+          });
+        } catch (e5) { try { ft.textContent = '找货失败: ' + e5.message; } catch (e6) {} }
         return;
       }
       /* 拼多多：网页端没有 URL 图搜 → 没主图就关键词搜，有主图走 background + 页面助手自动上传 */

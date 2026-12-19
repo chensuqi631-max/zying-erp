@@ -116,6 +116,33 @@
           tries++;
           var inp = findFileInput();
           if (inp && injectFile(inp, file)) {
+            /* ★ 2026-12-19 1688：上传完还有一步「搜索图片」按钮（.search-btn），自动点它才会出结果页 */
+            if (curPlat === 'alibaba') {
+              showToast('搞薯条：✓ 已上传主图，正在提交 1688 以图搜图…', '#237804');
+              var t2 = 0;
+              var timer2 = setInterval(function () {
+                t2++;
+                var bodyTxt = (document.body && document.body.innerText) || '';
+                var uploaded = /已上传\s*\d+\s*张图片/.test(bodyTxt);
+                var btn = document.querySelector('.search-btn');
+                if (!btn) {
+                  var cands = document.querySelectorAll('button,div,span,a');
+                  for (var ci = 0; ci < cands.length; ci++) {
+                    if ((cands[ci].textContent || '').trim() === '搜索图片') { btn = cands[ci]; break; }
+                  }
+                }
+                if (btn && uploaded && t2 >= 2) {
+                  clearInterval(timer2); clearInterval(timer);
+                  try { btn.click(); showToast('搞薯条：✓ 已自动提交 1688 以图搜图', '#237804'); } catch (e) {}
+                  hideToast(3000);
+                } else if (t2 >= 30) {
+                  clearInterval(timer2); clearInterval(timer);
+                  showToast('搞薯条：已上传图片，请手动点「搜索图片」', '#d46b08');
+                  hideToast(4500);
+                }
+              }, 500);
+              return;
+            }
             clearInterval(timer);
             showToast('搞薯条：✓ 已自动填入商品主图', '#237804');
             hideToast(3200);

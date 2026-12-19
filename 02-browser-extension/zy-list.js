@@ -197,14 +197,12 @@
     var host = location.origin || ('https://www.amazon.' + (siteOf() === 'uk' ? 'co.uk' : siteOf()));
     return {
       taobao: img
-        ? ('https://s.taobao.com/search?tab=imageSearch&imgUrl=' + encodeURIComponent(img) + '&q=' + encodeURIComponent(kw))
+        ? ('https://s.taobao.com/search?imgSearchUrl=' + encodeURIComponent(img))
         : ('https://s.taobao.com/search?q=' + encodeURIComponent(kw)),
       amazon: img
         ? ('https://www.amazon.com/stylesnap?q=' + encodeURIComponent(img))
         : (host + '/s?k=' + encodeURIComponent(kw)),
-      alibaba: img
-        ? ('https://s.1688.com/youyuan/index.htm?tab=imageSearch&imageAddress=' + encodeURIComponent(img))
-        : ('https://www.alibaba.com/trade/search?SearchText=' + encodeURIComponent(kw)),
+      alibaba: 'https://s.1688.com/youyuan/index.htm?tab=imageSearch',
       pdd: 'https://mobile.yangkeduo.com/search_result.html?search_key=' + encodeURIComponent(kw),
       keyword: host + '/s?k=' + encodeURIComponent(kw),
     };
@@ -337,9 +335,9 @@
       lnk.addEventListener('click', function (ev) {
         var plat = lnk.getAttribute('data-img-search');
         if (!meta.img) return;
-        /* ★ 2026-12-19 淘宝/1688/Amazon 的 href 已是带主图 URL → 直接打开图搜结果页（打开即已按图搜索）；
-           拼多多网页无 URL 图搜 → 走 background IMAGE_SEARCH 自动填图上传 */
-        if (plat !== 'pdd') return;
+        /* ★ 2026-12-19 淘宝/Amazon 的 href 已是带主图 URL → 直接打开图搜结果页（淘宝用 imgSearchUrl，打开即已按图搜索）；
+           1688（alibaba）与拼多多网页无可用 URL 图搜 → 走 background IMAGE_SEARCH 自动上传/填图 */
+        if (plat !== 'pdd' && plat !== 'alibaba') return;
         ev.preventDefault(); ev.stopPropagation();
         var oldTxt = lnk.textContent;
         lnk.textContent = '搜图中…';

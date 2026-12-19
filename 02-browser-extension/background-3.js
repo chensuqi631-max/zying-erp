@@ -291,6 +291,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true, url: targetUrl });
           return;
         }
+        /* ★ 2026-12-19 淘宝：新版网页端图搜参数是 imgSearchUrl（旧的 tab=imageSearch&imgUrl= 会被改写成文本搜索）→ 直接带图开结果页 */
+        if (plat === 'taobao' && imgUrl) {
+          targetUrl = 'https://s.taobao.com/search?imgSearchUrl=' + encodeURIComponent(imgUrl);
+          await chrome.tabs.create({ url: targetUrl });
+          sendResponse({ ok: true, hasImage: true, url: targetUrl });
+          return;
+        }
+        /* ★ 2026-12-19 1688：imageAddress 参数已失效（页面只显示上传框 0/6）→ 打开 1688 图搜页 + 页面助手自动上传并点「搜索图片」 */
+        if (plat === 'alibaba') targetUrl = 'https://s.1688.com/youyuan/index.htm?tab=imageSearch';
         let dataUrl = '';
         if (imgUrl) {
           try {
