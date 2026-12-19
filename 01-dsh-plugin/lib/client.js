@@ -98,7 +98,6 @@ function thumbImg(url, size) {
   } catch (e) {}
   return u;
 }
-function fmtNum(n) { return n == null ? '-' : Number(n).toLocaleString(); }
 const SITE_GROUPS = [
   { region: '欧洲', sites: [['de','🇩🇪德国'],['uk','🇬🇧英国'],['fr','🇫🇷法国'],['it','🇮🇹意大利'],['es','🇪🇸西班牙'],['nl','🇳🇱荷兰'],['se','🇸🇪瑞典'],['pl','🇵🇱波兰']] },
   { region: '美洲', sites: [['us','🇺🇸美国'],['ca','🇨🇦加拿大'],['mx','🇲🇽墨西哥'],['br','🇧🇷巴西']] },
@@ -106,7 +105,6 @@ const SITE_GROUPS = [
   { region: '中东', sites: [['ae','🇦🇪阿联酋'],['sa','🇸🇦沙特']] }
 ];
 const ALL_SITES = [].concat(...SITE_GROUPS.map(function (g) { return g.sites.map(function (s) { return s[0]; }); }));
-const SITE_SHORT = { de: '德', uk: '英', us: '美', fr: '法', it: '意', es: '西', nl: '荷', se: '瑞典', pl: '波兰', jp: '日', ca: '加', mx: '墨', br: '巴西', au: '澳', in: '印度', sg: '新', ae: '阿联酋', sa: '沙特' };
 const CATEGORY_TREE = [
   { v: 'Electronics', l: '电子', children: [['Cell Phones & Accessories','手机及配件'],['Computers & Accessories','电脑及配件'],['TV','电视影音'],['Camera & Photo','相机摄影'],['Headphones','耳机音响'],['Wearable Technology','智能穿戴'],['Video Games','游戏主机']] },
   { v: 'Automotive', l: '汽车', children: [['Automotive Parts','汽车配件'],['Car Electronics','车载电子'],['Car Care','汽车护理'],['Tires & Wheels','轮胎轮毂'],['Motorcycle','摩托车配件']] },
@@ -129,10 +127,6 @@ const CAT_CN_CHILD = (function () {
   return m;
 })();
 const cnOfChild = function (name) { return CAT_CN_CHILD[String(name || '').toLowerCase()] || name; };
-const BADGE_SUGGEST = ['aplus','choice','bestseller','bestseller1','newrelease','deal','dealday','overallpick','editorspick','toprated','climate','smallbusiness'];
-const Q_SUGGEST = ['anker','usb','phone','case','holder','adapter','charger','cable','watch','gaming'];
-const BRAND_SUGGEST = ['Anker','Samsung','Apple','Xiaomi','Sony','Philips','Bosch','Logitech','! 排除所有品牌店链接'];
-const TM_COUNTRY_SUGGEST = ['欧盟','英国','美国','德国','日本','中国','法国','意大利','西班牙','马德里'];
 const FULL_FLOW_FIELDS = [
   { f: 'fullFlow', label: '全流程采集', type: 'check', checkLabel: '网页采集 → 数据源基础信息 → 规则过滤 → 全店 BG → 可售入库' },
   { f: 'ruleName', label: '全流程过滤规则（已保存规则，可下拉选）', type: 'ruleName', ph: '如: FBA筛选常规' },
@@ -389,11 +383,6 @@ function writeCardBg(cfg) {
  *   unknown(或字段缺失): 这一轮没采到 → 未采到(还能靠补采救)
  *   旧数据没有 rankParentState 字段 → 一律按"未采到"显示, 不冒充未上榜 */
 function rankParentIsNotListed(p) { return !!(p && p.rankParent == null && p.rankParentState === 'not_listed'); }
-function rankParentCellText(p) {
-  if (!p) return '无排名';
-  if (p.rankParent != null) return null;                 // 有排名 → 交给调用方按原样式显示
-  return '无排名';
-}
 function rankParentNote(p) {
   if (!p) return '未采到';
   if (p.rankParent != null) return null;
@@ -456,7 +445,6 @@ function hiResImg(url, px) {
   return u;
 }
 function FmtNum(n) { return n == null ? '-' : Number(n).toLocaleString(); }
-function Fq() { return { q: '', fba: '', sell: '', aplus: '', badge: '', open: true, priceRange: '', salesRange: '', rankMax: '', rating: '', fAplus: '', tmMax: '', china: '', sites: [], catNot: [], catKw: '', collectedFrom: '', collectedTo: '' }; }
 return {
   inject: ['slots', 'timer'],
   apply(ctx) {
@@ -1724,20 +1712,6 @@ function openExternal(url, title) {      if (!url) return;
       } catch (e) { /* ignore */ }
     }
 
-const SITES9 = [['de', '🇩🇪德国'], ['uk', '🇬🇧英国'], ['us', '🇺🇸美国'], ['fr', '🇫🇷法国'], ['it', '🇮🇹意大利'], ['es', '🇪🇸西班牙'], ['jp', '🇯🇵日本'], ['ca', '🇨🇦加拿大'], ['au', '🇦🇺澳大利亚'], ['in', '🇮🇳印度']];
-    const CAT9 = [
-      { v: 'Electronics', l: '电子', children: [['Cell Phones & Accessories', '手机及配件'], ['Computers & Accessories', '电脑及配件'], ['Headphones', '耳机音响'], ['Camera & Photo', '相机摄影'], ['TV', '电视影音'], ['Video Games', '游戏主机']] },
-      { v: 'Automotive', l: '汽车', children: [['Automotive Parts', '汽车配件'], ['Car Electronics', '车载电子'], ['Car Care', '汽车护理'], ['Tires & Wheels', '轮胎轮毂']] },
-      { v: 'Home & Kitchen', l: '家居厨房', children: [['Kitchen', '厨房用品'], ['Storage & Organization', '收纳整理'], ['Furniture', '家具'], ['Cleaning', '清洁用品'], ['Bedding', '床上用品']] },
-      { v: 'Toys & Games', l: '玩具游戏', children: [['Toys', '儿童玩具'], ['Board Games', '桌游卡牌'], ['Action Figures', '模型手办'], ['Puzzles', '拼图积木']] },
-      { v: 'Sports & Outdoors', l: '运动户外', children: [['Fitness', '健身器材'], ['Camping & Hiking', '露营野餐'], ['Cycling', '骑行装备'], ['Water Sports', '水上运动']] },
-      { v: 'Beauty', l: '美妆个护', children: [['Skin Care', '护肤'], ['Makeup', '彩妆'], ['Hair Care', '美发'], ['Fragrance', '香水']] },
-      { v: 'Clothing', l: '服装鞋靴', children: [['Men', '男装'], ['Women', '女装'], ['Shoes', '鞋靴'], ['Accessories', '服饰配件']] },
-      { v: 'Tools', l: '工具五金', children: [['Hand Tools', '手动工具'], ['Power Tools', '电动工具'], ['Hardware', '五金配件']] },
-      { v: 'Office Products', l: '办公用品', children: [['Office Supplies', '办公文具'], ['Ink & Toner', '打印耗材']] },
-      { v: 'Garden', l: '花园', children: [['Garden Tools', '园艺工具'], ['Lawn Care', '草坪护理'], ['Patio', '户外装饰']] },
-      { v: 'Pet Supplies', l: '宠物用品', children: [['Dog Supplies', '狗狗用品'], ['Cat Supplies', '猫咪用品'], ['Pet Food', '宠物食品']] }
-    ];
     // 导出可勾选列 (与后端 EXPORT_FIELDS 对应; 第三项 true=默认"重要信息"列)
     const EXPORT_COLS = [
       ['asin', 'ASIN', true], ['site', '站点', true], ['title', '标题', true], ['price', '价格', true], ['currency', '币种', true],
@@ -1879,7 +1853,6 @@ const SITES9 = [['de', '🇩🇪德国'], ['uk', '🇬🇧英国'], ['us', '🇺
        *   (后端 /api/filter/spec 的 groups.collectOnly 已经登记了它们, 只是前端一直没按 mode 过滤)。
        * 用户明确要求: 「品牌店铺的剔除他牌这个选项不需要在商品管理里呈现，删掉」。
        * 所以这里按 mode 收口: 商品管理(product)不渲染采集专有字段; 采集(collect)照常显示。 */
-      const COLLECT_ONLY = { shopAplus: 1, brandShop: 1, brandStore: 1 };
       const fldC = function (label, node) { return mode === 'product' ? null : fld(label + ' *', node); };
       /* ★ 2026-10-02 「排除商标国家」= 真·多选下拉框 (用户要求: "点击后才会出现我勾选的国家, 不是直接显示")。
        * 值仍以逗号分隔存进 tmCountries, 后端 /api/products 与 applyCollectFilter 都不用改。

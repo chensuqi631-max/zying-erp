@@ -774,20 +774,6 @@ async function realClick(sess, x, y) {
 // ══════════════════════════════════════════════════════════════════
 
 /** 并行执行 + 并发上限（输出保持输入顺序；单个任务抛错只影响它自己） */
-async function parallelMap(items, limit, fn) {
-  const out = new Array(items.length);
-  const n = Math.max(1, Math.min(Number(limit) || 1, items.length));
-  let next = 0;
-  await Promise.all(Array.from({ length: n }, async () => {
-    for (;;) {
-      const i = next++;
-      if (i >= items.length) return;
-      try { out[i] = await fn(items[i], i); }
-      catch (e) { out[i] = { __err: (e && e.message) || String(e) }; }
-    }
-  }));
-  return out;
-}
 
 /**
  * 开一个新标签页, 并返回它的 CDP 会话。
@@ -795,25 +781,8 @@ async function parallelMap(items, limit, fn) {
  *   新标签页随后会出现在 /json 列表里（带自己的 webSocketDebuggerUrl）。
  * 对应文档坑 #10：有几个链接就开几个网页, 全程不关, 跑完统一关。
  */
-async function openTab(ctrlSess, opts) {
-  const r = await ctrlSess.send('Target.createTarget', { url: 'about:blank' });
-  const targetId = r && r.result && r.result.targetId;
-  if (!targetId) throw new Error('Target.createTarget 未返回 targetId: ' + JSON.stringify(r).slice(0, 150));
-  for (let i = 0; i < 25; i++) {                       // 新标签页出现在 /json 需要一点时间
-    const tabs = await opts.cdpGetTabs();
-    const t = (tabs || []).find((x) => x.id === targetId);
-    if (t && t.webSocketDebuggerUrl) {
-      return { targetId, sess: await openSession(t.webSocketDebuggerUrl, opts.evalTimeoutMs || 30000) };
-    }
-    await sleep(300);
-  }
-  throw new Error('新标签页未出现在 /json 列表中 (targetId=' + targetId + ')');
-}
 
 /** 关掉本模块开出来的标签页（失败不抛，收尾用） */
-async function closeTab(ctrlSess, targetId) {
-  try { await ctrlSess.send('Target.closeTarget', { targetId }); } catch (e) { /* 忽略 */ }
-}
 
 /**
  * 阶段 1：商品详情页 → 插件数据（含"插件没出来就刷新重试"）

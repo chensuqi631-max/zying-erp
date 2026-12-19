@@ -437,7 +437,6 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
     msgEl.textContent = t; msgEl.style.color = ok ? ZV.green : ZV.red;
   }
   /* 动作开始时解除消息锁: 否则上一次 setMsgLock(例如「已连上…」30 秒)会把这次的进度/失败提示挡住 */
-  function zvMsgUnlock() { msgLockUntil = 0; }
   function setMsgLock(t, ok, ms) { msgLockUntil = Date.now() + (ms || 15000); setMsg(t, ok, true); }
 
   /* ══════════════ 面板位置/大小(可拖动 · 可缩放 · 记忆) ══════════════
@@ -1568,15 +1567,6 @@ let todoN = 0, lastFilledId = null;    // 待填任务数 / 最近一次填过�
    * 每 200 条推一次(推给 background 再转 127.0.0.1:3088, 绕开页面 CORS), 最后 final:true 出概要。
    */
   let zvSyncBusy = false;
-  async function zvIfastGet(path) {
-    try {
-      const res = await fetch(path, { credentials: 'include', headers: IFAPI.XRW });
-      const j = await res.json();
-      /* ★ 注意: item_list.json 返回的 code 是 ""(空串) 而不是 0, 不能只按 code===0 判成功 */
-      const okLike = !!(j && (j.code === 0 || j.code === '' || j.code == null));
-      return { ok: okLike && !!(j && (j.data || j.count != null)), code: j && j.code, msg: j && j.msg, count: j && j.count, data: (j && j.data) || [] };
-    } catch (e) { return { ok: false, err: String((e && e.message) || e), data: [] } }
-  }
   async function zvSyncIfastGoods() {
     if (zvSyncBusy) { setMsg('· 同步正在跑, 等它结束就好', false); return { ok: false, why: 'busy' } }
     zvSyncBusy = true;

@@ -357,14 +357,6 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     var fx = Number(S.fx) || 7.8;
     return r2(cnyPrice / k / fx);
   }
-  function bearRow(v) {
-    /* 手填承受价优先（含持久化值） */
-    var mv = null;
-    if (v && v.manualPrice != null && isFinite(Number(v.manualPrice))) mv = Number(v.manualPrice);
-    else if (v && SET.manualBearByAsin && SET.manualBearByAsin[String(v.asin)] != null && isFinite(Number(SET.manualBearByAsin[String(v.asin)]))) mv = Number(SET.manualBearByAsin[String(v.asin)]);
-    if (mv != null) return r2(mv);
-    return r2(bearBase() + (Number(S.adj) || 0));
-  }
 
   /* ---------- 数据加载 ---------- */
   /* 底部状态: 第一行 ERP 直连时间, 第二行 ifast 直连状态 */
@@ -673,10 +665,6 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
   }
 
   /* ---------- 渲染 ---------- */
-  function bgTag(st, abbr) {
-    var m = BG[st] || { t: st || '-', c: '#8c8c8c', bg: '#1f1f26', b: '#444' };
-    return '<span class="bg" style="color:' + m.c + ';background:' + m.bg + ';border-color:' + m.b + '" title="店铺 ' + esc(abbr || '') + '">' + esc(m.t) + '</span>';
-  }
 
   /* 页面采集: 重量 / 尺寸 / 价格（不经过智赢数据库） */
   /* 在【当前页面所属浏览器】里改邮编/货币：面板显示的是这个浏览器，必须就地改 */

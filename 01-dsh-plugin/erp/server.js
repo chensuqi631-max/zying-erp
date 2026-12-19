@@ -42,7 +42,6 @@ const ROOT = __dirname;
 // 数据目录可用环境变量覆盖: 插件市场安装时程序在 node_modules 里 (pnpm 升级会整体替换),
 // 数据必须放到 node_modules 之外 —— 由插件启动器设置 ZYING_DATA 指向 ~/.zying-erp/data
 const DATA = process.env.ZYING_DATA ? path.resolve(process.env.ZYING_DATA) : path.join(ROOT, 'data');
-const PUBLIC = path.join(ROOT, 'public');
 const PORT = parseInt(process.argv[2] || '3088', 10);
 /* ★ 2026-11-12 安全修复（市场评审指出）: 默认只监听本机回环, 不再监听所有网卡。
  *   原来 listen(PORT) 不带 host → 局域网内任何设备都能连; 而文档写的是 127.0.0.1。
@@ -2525,40 +2524,11 @@ const ZYING_TOKEN = String(process.env.ZYING_TOKEN || '').trim();
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const SITE_DOMAIN = { uk: 'co.uk', us: 'com', de: 'de', fr: 'fr', it: 'it', es: 'es', jp: 'co.jp', ca: 'ca', in: 'in', mx: 'com.mx', au: 'com.au', nl: 'nl', pl: 'pl', se: 'se', sa: 'sa', sg: 'sg', br: 'com.br' };
 
-function fetchGet(url, timeout = 25) {
-  return fetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'en-GB,en;q=0.9' }, signal: AbortSignal.timeout(timeout * 1000) })
-    .then((r) => r.text())
-    .catch((e) => { throw new Error('fetch失败: ' + e.message); });
-}
 
-function fetchPostJson(url, body, headers = {}) {
-  return fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...headers },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000) }).then(async (r) => {
-    if (r.status === 404 || r.status === 401) throw new Error('智赢API(' + r.status + ')');
-    return r.json();
-  }).catch((e) => { if (e.message.startsWith('智赢API')) throw e; throw new Error('fetch失败: ' + e.message); });
-}
 
 // 解析榜单页: ASIN/排名/标题
-function parseBestsellersHtml(html) {
-  const items = [];
-  const re = /<div data-asin="([A-Z0-9]{10})"[\s\S]*?zg-bdg-text">#(\d+)<[\s\S]*?p13n-sc-css-line-clamp[^>]*>([^<]+)/g;
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    items.push({ asin: m[1], rank: parseInt(m[2], 10), title: m[3].trim() });
-  }
-  return items;
-}
 
 // 历史真实数据 (此前智赢插件采集验证过的), 用于 API 降级补全
-const HIST_FILE = path.join(ROOT, '_tools', '_bestsellers_50_full.json');
-function loadHistory() {
-  try { return JSON.parse(fs.readFileSync(HIST_FILE, 'utf8')); } catch { return []; }
-}
-const HISTORY = loadHistory();
 
 // ===== CDP 驱动 (浏览器: 本地无头服务 或 用户的采集浏览器) =====
 // ★ 2026-09-26 第四期: 采集不再绑死"用户那个采集浏览器"。
@@ -3138,77 +3108,6 @@ async function cdpShopListCollect(url, opts = {}) {
 }
 
 // 店铺 ASIN → 详情页插件面板采集 (复用 cdp 连接, 逐条导航详情页读面板)
-async function cdpPanelCollect(url, maxItems = 5) {
-  const tabs = await cdpGetTabs();
-  const page = tabs.find((t) => t.type === 'page');
-  if (!page) throw new Error('Edge 无可用页面标签, 请确认 Edge 以 --remote-debugging-port=9222 启动');
-  const { send } = await cdpConnect(page.webSocketDebuggerUrl);
-  const siteMatch = url.match(/amazon\.(com\.au|co\.uk|com|com\.mx|com\.br|de|fr|it|es|co\.jp|ca|in|nl|se|pl)/);
-  const site = siteMatch && CDP_SITE_CODE[siteMatch[1]] ? CDP_SITE_CODE[siteMatch[1]] : 'uk';
-  const domain = site === 'uk' ? 'co.uk' : site === 'us' ? 'com' : site;
-
-  // 1. 店铺页提取 ASIN
-    /* ★ 站点一致性校验(2026-10-04, 按《优化文档.md》§5.2): 本函数自己 Page.navigate,
-     *   不经过 cdpSetGlowAddress 主挂载点 → 这里补一次(并行采集靠 cdpCheckSiteLocale 内部去重) */
-    try { await cdpCheckSiteLocale(send, url, site); } catch (e) { console.error('[locale]', '站点一致性校验异常(已忽略):', e && e.message); }
-  await send('Page.navigate', { url });
-  await new Promise((r) => setTimeout(r, 8000));
-  for (let i = 0; i < 6; i++) {
-    await send('Runtime.evaluate', { expression: `window.scrollTo(0, ${(i + 1) * 4000})` });
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  await new Promise((r) => setTimeout(r, 1500));
-  const r1 = await send('Runtime.evaluate', {
-    expression: `(() => {
-      const seen = new Set(); const out = [];
-      document.querySelectorAll('div[data-asin]').forEach(el => {
-        const asin = el.getAttribute('data-asin');
-        if (!asin || !/^[A-Z0-9]{10}$/.test(asin) || seen.has(asin)) return;
-        /* ★ 2026-11-16 关键修复：搞薯条徽标 div(.zyl-b) 也带 data-asin，原来先被记入 seen → 真商品卡片被当重复跳过（标题/评分/评论全空） */
-        if (String(el.className || '').indexOf('zyl') >= 0) return;
-        if (!el.querySelector('a[href*="/dp/"]')) return;
-        seen.add(asin);
-        const t = el.querySelector('h2 span, h2, .a-color-base.a-text-normal');
-        out.push({ asin, title: t ? t.textContent.trim().slice(0, 150) : '' });
-      });
-      return JSON.stringify(out);
-    })()`, returnByValue: true });
-  let asins = [];
-  try { asins = JSON.parse(r1.result.value); } catch {}
-  asins = asins.slice(0, maxItems);
-  if (!asins.length) throw new Error('店铺页未提取到 ASIN');
-
-  // 2. 逐条导航详情页读面板
-  const results = [];
-  for (const it of asins) {
-    if (collectStopRequested()) break;
-    await send('Page.navigate', { url: `https://www.amazon.${domain}/dp/${it.asin}` });
-    await new Promise((r) => setTimeout(r, 9000));
-    for (let i = 0; i < 3; i++) {
-      await send('Runtime.evaluate', { expression: `window.scrollTo(0, ${(i + 1) * 2000})` });
-      await new Promise((r) => setTimeout(r, 800));
-    }
-    await new Promise((r) => setTimeout(r, 1200));
-    // 面板加载重试
-    let panelTxt = null, analyzing = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const r2 = await send('Runtime.evaluate', {
-        expression: `(() => {
-          const p = document.querySelector('.zy-tool-detail') || document.querySelector('.zying-shadow-root');
-          if (!p) return JSON.stringify({ ok: false });
-          const txt = (p.textContent || '').replace(/\\s+/g, ' ').trim();
-          return JSON.stringify({ ok: true, analyzing: /正在分析/.test(txt), txt: txt.slice(0, 3000) });
-        })()`, returnByValue: true });
-      const st = JSON.parse(r2.result.value);
-      if (st.ok && !st.analyzing) { panelTxt = st.txt; break; }
-      analyzing = st.ok && st.analyzing;
-      await new Promise((r) => setTimeout(r, 2500));
-    }
-    if (!panelTxt) { results.push({ ...it, error: analyzing ? '插件仍在分析中' : '插件面板未加载' }); continue; }
-    results.push(parsePanelText(panelTxt, it.asin, it.title));
-  }
-  return { site, results };
-}
 
 // 面板文本 → 结构化字段 (与 zying-panel-collect.js 相同逻辑)
 function parsePanelText(t, asinFallback, title, flagInfo) {
@@ -3305,71 +3204,6 @@ function parsePanelText(t, asinFallback, title, flagInfo) {
 }
 
 // 详情页品牌跳转采集: 商品详情页 → 品牌链接(field-keywords) → 品牌全部商品 (全程 CDP)
-async function cdpDpBrand(url, maxPages = 5) {
-  const tabs = await cdpGetTabs();
-  const page = tabs.find((t) => t.type === 'page');
-  if (!page) throw new Error('Edge 无可用页面标签, 请确认 Edge 以 --remote-debugging-port=9222 启动');
-  const { send } = await cdpConnect(page.webSocketDebuggerUrl);
-  const siteMatch = url.match(/amazon\.(com\.au|co\.uk|com|com\.mx|com\.br|de|fr|it|es|co\.jp|ca|in|nl|se|pl)/);
-  const site = siteMatch && CDP_SITE_CODE[siteMatch[1]] ? CDP_SITE_CODE[siteMatch[1]] : 'uk';
-  const host = 'www.amazon.' + siteToHostSuffix(site);
-
-  // 1. 详情页提取品牌链接
-    /* ★ 站点一致性校验(2026-10-04, 按《优化文档.md》§5.2): 本函数自己 Page.navigate,
-     *   不经过 cdpSetGlowAddress 主挂载点 → 这里补一次(并行采集靠 cdpCheckSiteLocale 内部去重) */
-    try { await cdpCheckSiteLocale(send, url, site); } catch (e) { console.error('[locale]', '站点一致性校验异常(已忽略):', e && e.message); }
-  await send('Page.navigate', { url });
-  await new Promise((r) => setTimeout(r, 10000));
-  const r1 = await send('Runtime.evaluate', {
-    expression: `(() => {
-      let brandLink = null, brandName = null;
-      document.querySelectorAll('#bylineInfo a, #bylineInfo_feature_div a, a[href*="field-keywords"]').forEach(a => {
-        const h = a.getAttribute('href') || '';
-        const t = (a.textContent || '').trim().replace(/\\s+/g, ' ');
-        if (h.includes('field-keywords') && t && !brandLink) {
-          brandLink = h;
-          const m = t.match(/Brand:?\s*(.+)/i);
-          brandName = m ? m[1].trim() : t;
-        }
-      });
-      return JSON.stringify({ brandLink, brandName });
-    })()`, returnByValue: true });
-  const br = JSON.parse(r1.result.value);
-  if (!br.brandLink) throw new Error('详情页未找到品牌链接 (Brand: XXX → field-keywords)');
-  const listUrl = br.brandLink.startsWith('http') ? br.brandLink : `https://${host}` + br.brandLink;
-
-  // 2. 品牌搜索页翻页采集
-  const products = [];
-  const seen = new Set();
-  for (let pg = 1; pg <= maxPages; pg++) {
-    if (collectStopRequested()) break;
-    const pgUrl = pg === 1 ? listUrl : listUrl.includes('page=') ? listUrl.replace(/page=\d+/, 'page=' + pg) : listUrl + (listUrl.includes('?') ? '&' : '?') + 'page=' + pg;
-    await send('Page.navigate', { url: pgUrl });
-    await new Promise((r) => setTimeout(r, 8000));
-    for (let i = 0; i < 4; i++) { await send('Runtime.evaluate', { expression: `window.scrollTo(0, ${(i + 1) * 4000})` }); await new Promise((r) => setTimeout(r, 900)); }
-    await new Promise((r) => setTimeout(r, 1200));
-    const r2 = await send('Runtime.evaluate', {
-      expression: `(() => {
-        const out = [];
-        document.querySelectorAll('div[data-asin]').forEach(el => {
-          const asin = el.getAttribute('data-asin');
-          if (!asin || !/^[A-Z0-9]{10}$/.test(asin) || !el.querySelector('a[href*="/dp/"]')) return;
-          const t = el.querySelector('h2 span, h2');
-          const pr = el.querySelector('.a-price .a-offscreen');
-          const lk = el.querySelector('a[href*="/dp/"]');
-          out.push({ asin, title: t ? t.textContent.trim().slice(0, 150) : '', price: pr ? pr.textContent.trim() : '', link: lk ? lk.href : '' });
-        });
-        return JSON.stringify(out);
-      })()`, returnByValue: true });
-    let items = [];
-    try { items = JSON.parse(r2.result.value); } catch {}
-    const fresh = items.filter((x) => !seen.has(x.asin));
-    fresh.forEach((x) => seen.add(x.asin));
-    products.push(...fresh.map(applyRankFields));
-    if (items.length < 16) break;
-  }
-  return { brandName: br.brandName, brandLink: listUrl, detailUrl: url, site, products };
-}
 
 /* ===== 知产查重: 链接 → 品牌 + 站点 (独立标签页, 不打断正在跑的采集) ===== */
 
@@ -4329,15 +4163,6 @@ function mergeZyApiRecord(it, rec) {
 
 /* API 采集任务状态 (长任务: 全库回填要十几分钟, 同步 HTTP 会超时 —— 与 brand-batch 同一教训) */
 let zyApiJob = null;
-function apiJobPublic() {  if (!zyApiJob) return { running: false, total: 0 };
-  const j = zyApiJob;
-  return {
-    running: j.running, startedAt: j.startedAt, finishedAt: j.finishedAt || null,
-    site: j.site, mode: j.mode, dryRun: j.dryRun, total: j.total, done: j.done, got: j.got,
-    merged: j.merged, failed: j.failed, rateLimited: j.rateLimited,
-    ms: j.ms, perItemMs: j.perItemMs, fieldHits: j.fieldHits, samples: j.samples,
-    stopped: j.stopped, error: j.error, lastLog: j.lastLog || null };
-}
 
 /* ══════════════════════════════════════════════════════════════════════════
  * BG 检测（Brand Gating）辅助函数 —— 接口语义见 /api/bg/check 路由处的大段注释
@@ -5481,9 +5306,6 @@ async function fetchAndParseDetailHttp(asin, site, opts) {
   return null;
 }
 const hcCardCache = new Map();
-function hcDecodeHtml(s) {
-  return String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#x27;/g, "'").trim();
-}
 function hcCacheCardsFromHtml(html, site) {
   const st = String(site || 'de').toLowerCase();
   const cards = amazonListParser.extractListCards(html, st);
@@ -6818,63 +6640,6 @@ function siteOfAbbrCode(abbr) {
 
 /** 把一次 智赢 Raw 记录 写成该站点的 siteStats, 并同步同站点商品记录的基础字段
  *  (与 /api/zy/enrich-filtered「获取BG」完全同一口径, 保证两处结果一致) */
-function applySiteStatFromRaw(asin, st, rec) {
-  if (!rec || typeof rec !== 'object') return null;
-  const offers = Array.isArray(rec.Offers) ? rec.Offers.filter((x) => x && (x.SellerId || x.SellerName)) : [];
-  const bb = offers.find((x) => x.IsBuyBoxWinner === true) || offers[0] || null;
-  const bs = (Array.isArray(rec.BSR) ? rec.BSR : []).filter((b) => b && b.Rank != null && Number(b.Rank) > 0);
-  const ranks = bs.map((b) => Number(b.Rank)).sort((a, b) => b - a);
-  const cc = rec.SellerCountry ? String(rec.SellerCountry).trim().toUpperCase() : '';
-  let china = null;
-  try { china = cc ? linksCollector.isChinaRegionCode(cc) : null; } catch (e) { china = null; }
-  const statAsell = rec.ShipByAmazon === true || offers.some((x) => String(x.ShipsFrom || '').toLowerCase().indexOf('amazon') >= 0);
-  const stat = {
-    asin: asin, site: st,
-    rankParent: ranks.length ? ranks[0] : null,
-    rankChild: ranks.length > 1 ? ranks[1] : null,
-    bsr: bs.slice(0, 5).map((b) => ({ rank: Number(b.Rank), cat: b.Title || null })),
-    /* ★ 2026-12-18 审查 P2：自营统一 fulfill='AMZ'（原来与 amazonSell=true 同时写 FBA） */
-    fulfill: statAsell ? 'AMZ' : (bb ? (bb.IsFba === true ? 'FBA' : 'FBM') : (rec.isFba === true ? 'FBA' : (rec.isFba === false ? 'FBM' : null))),
-    amazonSell: statAsell,
-    sellers: offers.length || (rec.offerCount == null ? null : Number(rec.offerCount)) || null,
-    sellerId: rec.SellerId || (bb && bb.SellerId) || null,
-    chinaSeller: china,
-    brand: rec.Brand || rec.brand || null,
-    price: bb && bb.Listing != null ? Number(bb.Listing) : (rec.price == null ? null : Number(rec.price)),
-    currency: bb && bb.Currency ? String(bb.Currency) : (rec.currency || null),
-    at: now(), src: 'post-collect' };
-  const matched = productsByAsin.get(String(asin || '').toUpperCase()) || [];
-  for (const it of matched) {
-    const prevSt = (it.siteStats && it.siteStats[st]) || {};
-    const mergedSt = Object.assign({}, prevSt);
-    for (const [k, val] of Object.entries(stat)) {
-      if (val != null && val !== '' && !(Array.isArray(val) && !val.length && Array.isArray(prevSt[k]) && prevSt[k].length)) {
-        mergedSt[k] = val;
-      } else if (mergedSt[k] === undefined) {
-        mergedSt[k] = val;
-      }
-    }
-    if (String(it.site || '').toLowerCase() === st) {
-      if (mergedSt.rankParent == null && (it.rankParent != null || it.rank != null)) mergedSt.rankParent = it.rankParent != null ? it.rankParent : it.rank;
-      if (!mergedSt.fulfill && it.fulfill) mergedSt.fulfill = it.fulfill;
-      if (mergedSt.price == null && it.price != null) mergedSt.price = it.price;
-      if (!mergedSt.currency && it.currency) mergedSt.currency = it.currency;
-    }
-    it.siteStats = Object.assign({}, it.siteStats || {}, { [st]: mergedSt });
-    if (String(it.site || '').toLowerCase() !== st) continue;   // 只回写同站点记录, 其它站点只留 siteStats 快照
-    try { mergeZyApiRecord(it, rec); applyRankFields(it); } catch (e) {}
-    if (stat.rankParent != null) it.rank = stat.rankParent;
-    if (stat.rankChild != null) it.rankChild = stat.rankChild;
-    if (stat.fulfill) it.fulfill = stat.fulfill;
-    if (stat.sellers != null) { it.sellerCount = stat.sellers; it.followCount = stat.sellers; }
-    if (stat.chinaSeller != null) it.chinaSeller = stat.chinaSeller;
-    if (stat.price != null) { it.price = stat.price; it.currency = stat.currency || it.currency; }
-    if (stat.brand && !it.brand) it.brand = stat.brand;
-    it.amazonSell = stat.amazonSell === true;
-    it.siteStatsAt = now();
-  }
-  return stat;
-}
 
 /** 采集后流水线主体 —— 串行排队执行, 不阻塞采集接口的返回 */
 async function runPostCollect(rawAsins, opts) {
@@ -9599,16 +9364,6 @@ const DC_TRACK = {
   monthlySales: 'monthly_sales', followCount: 'offers', brandHasRecord: 'brand_record' };
 
 let bgJob = null;
-function bgJobPublic() {
-  if (!bgJob) return { running: false, total: 0 };
-  const j = bgJob;
-  return {
-    running: j.running, startedAt: j.startedAt, finishedAt: j.finishedAt || null,
-    aid: j.aid, abbr: j.abbr || null, accountName: j.accountName || null, mode: j.mode,
-    total: j.total, done: j.done, got: j.got, failed: j.failed,
-    byStatus: j.byStatus || {}, skippedFresh: j.skippedFresh || 0,
-    stopped: j.stopped, error: j.error, lastError: j.lastError || null, samples: j.samples || [] };
-}
 /** 拉授权账号列表（flag=9 = 已被禁用，实测后端会明确回"亚马逊帐户 X 已被禁用！"）
  *  ★ 2026-11-08 加 60s 缓存: 智赢接口有频率限制，实测连续调用会回「请求过于频繁，请稍后重试」。
  *    账号列表变化很慢(只有重新授权才变)，缓存 60s 足够；传 force 可强刷。 */
@@ -9663,28 +9418,11 @@ function bgParseStatus(resp, asin) {
   if (d && typeof d === 'object' && d.restricted !== undefined) return d.restricted ? 'NOT_ELIGIBLE' : 'OK';
   return 'ERROR';
 }
-async function bgCheckOne(aid, asin) {
-  if (isSpApiAid(String(aid == null ? '' : aid))) {
-    const r = await bgCheckUnified(aid, asin);
-    return r.ok ? r.status : 'ERROR';
-  }
-  return bgParseStatus(await bgRawRestriction(aid, asin), asin);
-}
 
 /**
  * 预演版: 用【与真实合并完全相同的实现】跑一遍, 再 diff 出会变的字段名。
  * 为什么不另写一份"预演逻辑": 两份实现必然随时间漂移, 预演就会撒谎。
  */
-function zyApiWouldChange(it, rec) {
-  const before = JSON.stringify(it);
-  const clone = JSON.parse(before);
-  if (!mergeZyApiRecord(clone, rec)) return false;
-  const changedKeys = [];
-  const keys = new Set(Object.keys(JSON.parse(before)).concat(Object.keys(clone)));
-  const b0 = JSON.parse(before);
-  for (const k of keys) if (JSON.stringify(b0[k]) !== JSON.stringify(clone[k])) changedKeys.push(k);
-  return { keys: changedKeys };
-}
 
 // ===== 变体族(SPU)识别 (2026-09) =====
 // 背景(实测): 8.9 万条里约 41% 的商品其实是"同一商品的变体"(颜色/尺寸/数量不同, ASIN 不同),
@@ -10046,16 +9784,6 @@ function explainCollectFilterReject(item, filter) {
 
 // 过滤条件是否需要读详情页才能判断 (配送/A+/排名/评分/评论/销量/商标/上架/标识/类目)
 // 列表页可判的只有: 价格/关键词/1688/站点 (及 bulk/catmenu 提取的 badge)
-function filterNeedsDetail(filter) {
-  if (!filter) return false;
-  return !!(filter.fulfill || filter.aplus || filter.rankMin != null || filter.rankMax != null
-    || filter.ratingMin != null || filter.ratingMax != null || filter.reviewsMin != null || filter.reviewsMax != null
-    || filter.salesMin != null || filter.salesMax != null || filter.tmMin != null || filter.tmMax != null
-    || filter.newDaysMin != null || filter.newDaysMax != null || filter.newDays != null
-    || (filter.badges && filter.badges.length) || filter.category
-    || (filter.badgeNot && filter.badgeNot.length)                     // ★ 页面标识排除: 需要徽章/A+ 数据
-    || filter.hasRankOnly === true);                                   // ★ 只看有排名: 需要排名数据
-}
 
 // ===== 统一过滤条件 (单一 schema) =====
 // 商品管理筛选 与 采集过滤 共用这一套字段: 一个面板、一份序列化、两个后端适配器。
@@ -10776,23 +10504,6 @@ async function localeFixHttp(site, opts) {
 }
 
 /* 按站点修正采集浏览器: 配送邮编 → 国家 → 货币（供直连采集与面板手动修正复用） */
-async function localeFixForSite(site, zip, force) {
-  const st = String(site || 'de').toLowerCase();
-  const z = zip ? String(zip) : '';
-  const tabs = await cdpGetTabs();
-  const page = tabs.find((t) => t.type === 'page' && /amazon\./i.test(String(t.url))) || tabs.find((t) => t.type === 'page');
-  if (!page) return { ok: false, error: '没有可用的采集浏览器标签（需 9222/9333 且打开着 amazon 页）' };
-  const { send: send2 } = await cdpConnect(page.webSocketDebuggerUrl);
-  const home = 'https://www.amazon.' + siteToHostSuffix(st) + '/';
-  let glow = false;
-  try { glow = await cdpSetGlowAddress(send2, home, st, z); } catch (e) { }
-  if (force) { try { localeCheckedAt.delete(st); } catch (e) { } }
-  let chk = null;
-  try { chk = await cdpCheckSiteLocaleRun(send2, home, st, { zip: z }); } catch (e) { }
-  return {
-    ok: true, site: st, glowChanged: !!glow,
-    check: chk ? { ok: chk.ok, country: chk.country, cur: chk.cur, fixes: chk.fixes || [], warns: chk.warns || [] } : null };
-}
 
 // ===== 列表页公共工具: glow 地址设置 + 卡片提取 JS (list-direct / list-filtered 共用) =====
 const SITE_ZIP = { uk: ['GB', 'SW1A1AA'], us: ['US', '10001'], de: ['DE', '10115'], fr: ['FR', '75001'], it: ['IT', '00100'], es: ['ES', '28001'], jp: ['JP', '100-0001'], ca: ['CA', 'M5V2T6'], in: ['IN', '110001'], au: ['AU', '2000'], mx: ['MX', '06600'], br: ['BR', '01310-100'], nl: ['NL', '1011'], se: ['SE', '11157'], pl: ['PL', '00-001'], cn: ['CN', '100000'] };
@@ -11982,268 +11693,9 @@ async function cdpListFilteredCollect(url, opts = {}) {
     products: imported };
 }
 
-async function cdpCategoryCollect(opts) {
-  const site = opts.site || 'de';
-  const keyword = (opts.keyword || '').trim();
-  const category = (opts.category || '').trim();
-  const maxPages = Math.min(10, Math.max(1, opts.maxPages || 2));
-  const host = 'www.amazon.' + siteToHostSuffix(site);
-  // 搜索 URL: 关键词搜索 或 类目浏览
-  let url;
-  if (keyword) {
-    url = `https://${host}/s?k=${encodeURIComponent(keyword)}&i=${encodeURIComponent(category)}`;
-  } else if (category) {
-    const slug = category.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-    url = `https://${host}/s?k=${encodeURIComponent(slug)}`;
-  } else {
-    throw new Error('请输入关键词或类目');
-  }
-  const tabs = await cdpGetTabs();
-  const page = tabs.find((t) => t.type === 'page' && t.url.includes('amazon')) || tabs.find((t) => t.type === 'page');
-  if (!page) throw new Error('Edge 无可用页面标签, 请确认 Edge 以 --remote-debugging-port=9222 启动');
-  const { send } = await cdpConnect(page.webSocketDebuggerUrl);
-  await send('Runtime.enable');
-
-  const products = [];
-  const seen = new Set();
-  for (let pg = 1; pg <= maxPages; pg++) {
-    if (collectStopRequested()) break;
-    const pgUrl = pg === 1 ? url : url + (url.includes('?') ? '&' : '?') + 'page=' + pg;
-    /* ★ 站点一致性校验(2026-10-04, 按《优化文档.md》§5.2): 本函数自己 Page.navigate,
-     *   不经过 cdpSetGlowAddress 主挂载点 → 这里补一次(并行采集靠 cdpCheckSiteLocale 内部去重) */
-    try { await cdpCheckSiteLocale(send, pgUrl, site); } catch (e) { console.error('[locale]', '站点一致性校验异常(已忽略):', e && e.message); }
-    await send('Page.navigate', { url: pgUrl });
-    await new Promise((r) => setTimeout(r, 8000));
-    for (let i = 0; i < 4; i++) { await send('Runtime.evaluate', { expression: `window.scrollTo(0, ${(i + 1) * 4000})` }); await new Promise((r) => setTimeout(r, 900)); }
-    await new Promise((r) => setTimeout(r, 1200));
-    const r = await send('Runtime.evaluate', {
-      expression: `(() => {
-        const out = [];
-        document.querySelectorAll('div[data-asin]').forEach(el => {
-          const asin = el.getAttribute('data-asin');
-          if (!asin || !/^[A-Z0-9]{10}$/.test(asin) || !el.querySelector('a[href*="/dp/"]')) return;
-          const t = el.querySelector('h2 span, h2');
-          const pr = el.querySelector('.a-price .a-offscreen');
-          const lk = el.querySelector('a[href*="/dp/"]');
-          let badge = null;
-          const detectBadge = (tb) => {
-            if (/Amazon's Choice/i.test(tb)) return 'choice';
-            if (/#1 Best Seller/i.test(tb)) return 'bestseller1';
-            if (/^Best Seller/i.test(tb) || /Best Seller in/i.test(tb)) return 'bestseller';
-            if (/New Release/i.test(tb)) return 'newrelease';
-            if (/Deal of the Day/i.test(tb)) return 'dealday';
-            if (/Limited time deal/i.test(tb)) return 'deal';
-            if (/Overall Pick/i.test(tb)) return 'overallpick';
-            if (/Editor'?s Pick/i.test(tb)) return 'editorspick';
-            if (/Top Rated/i.test(tb)) return 'toprated';
-            if (/Climate Pledge Friendly/i.test(tb)) return 'climate';
-            if (/Small Business/i.test(tb)) return 'smallbusiness';
-            return null;
-          };
-          const bEl = el.querySelector('[id*="acBadge"], .ac-badge, [class*="badge"], img[alt*="Choice"], img[alt*="Bestseller"], [id*="bestseller"]');
-          if (bEl) badge = detectBadge((bEl.textContent || bEl.getAttribute('alt') || '').trim().replace(/\\s+/g, ' '));
-          if (!badge) badge = detectBadge((el.textContent || '').slice(0, 800));
-          // 插件排名标签 (#13 / #1 / #28 ...)
-          const rankList = [...el.querySelectorAll('.ranktag')]
-            .map(x => (x.textContent || '').trim())
-            .map(x => { const rm = x.match(/#?([\\d.,]+)/); return rm ? parseInt(rm[1].replace(/[.,]/g, ''), 10) : null; })
-            .filter(x => x != null);
-          out.push({ asin, title: t ? t.textContent.trim().slice(0, 150) : '', price: pr ? pr.textContent.trim() : '', link: lk ? lk.href : '', badge, bsr: rankList });
-        });
-        return JSON.stringify(out);
-      })()`, returnByValue: true });
-    let items = [];
-    try { items = JSON.parse(r.result.value); } catch {}
-    normalizeListCards(items);   // ★ 统一不跳转: 评分/评论归一化 + 卡片插件面板就地解析 (商标/月销/排名)
-    const fresh = items.filter((x) => !seen.has(x.asin));
-    fresh.forEach((x) => seen.add(x.asin));
-    products.push(...fresh.map(applyRankFields));
-    bumpCollectProgress({ step: '翻页采集', items: products.length, page: pg, pages: maxPages });
-    if (items.length < 16) break;
-  }
-  // ===== 采集过滤: 与自定义筛选同条件, 被筛除的商品直接跳过不采集 =====
-  const filter = opts.filter || {};
-  const before = products.length;
-  const hasFilter = Object.keys(filter).length > 0;
-  // 关键: 没有过滤条件时也要读详情页 —— 否则主图/真实类目/配送/自营/评分/币种全缺 (旧逻辑只在有过滤条件时才补全)
-  // ★ 2026-09 改造(统一不跳转): 旧行为 `filterNeedsDetail(filter) || !hasFilter` 里那个 `!hasFilter`
-  //   意味着"没设筛选条件时也要逐个商品跳详情页", 是最容易被忽略的一条跳转路径。
-  //   现在这些字段由「补采」按需补, 所以默认不跳; 需要旧行为时显式传 detail=1。
-  if (products.length) {
-    const needDetail = opts.detail === true && (filterNeedsDetail(filter) || !hasFilter);
-    if (needDetail) {
-      // 预筛: 先判不需要详情的条件 (价格/关键词/标签/1688), 只对幸存者读详情, 减少耗时
-      const pre = {};
-      if (filter.q) pre.q = filter.q;
-      if (filter.badges && filter.badges.length) pre.badges = filter.badges;
-      if (filter.is1688 != null) pre.is1688 = filter.is1688;
-      if (filter.priceMin != null) pre.priceMin = filter.priceMin;
-      if (filter.priceMax != null) pre.priceMax = filter.priceMax;
-      products.forEach((it) => { it.__skip = !applyCollectFilter(it, pre); });
-      const ENRICH_CAP = 80;                       // 单次上限: 详情页约 8 秒/个, 防止一轮跑太久
-      let enriched = 0;
-      for (const it of products) {
-        if (it.__skip) continue;
-        if (collectStopRequested()) break;
-        if (enriched >= ENRICH_CAP) break;
-        bumpCollectProgress({ step: '详情页补全 ' + it.asin + ' (' + (enriched + 1) + '/' + Math.min(products.length, ENRICH_CAP) + ')', items: products.length });
-        await cdpEnrichOne(send, host, it, filter);
-        enriched++;
-      }
-      // 详情补全后按完整条件重新判定 (列表页缺字段时无法判的条件此时才有数据)
-      if (hasFilter) products.forEach((it) => { if (!it.__skip) it.__skip = !applyCollectFilter(it, filter); });
-    } else {
-      products.forEach((it) => { it.__skip = !applyCollectFilter(it, filter); });
-    }
-    const kept = products.filter((x) => !x.__skip);
-    products.length = 0;
-    products.push(...kept.map(applyRankFields));
-  }
-  return { site, url, products, skipped: before - products.length };
-}
 
 // ===== 并行整站采集: 一次并行打开 N 个搜索页, 每页抓一页, 聚合去重 (不翻页, 耗时≈单页加载) =====
 // 输入: keyword 关键词 或 category 类目; pages 并行页数 (每页约16-48个); 可对每个商品快速读详情价/品牌
-async function cdpSiteBulkCollect(opts = {}) {
-  const site = opts.site || 'de';
-  const keyword = (opts.keyword || '').trim();
-  const category = (opts.category || '').trim();
-  const pages = Math.min(10, Math.max(1, opts.pages || 5));     // 并行打开页数 (第1页 ~ 第N页)
-  const maxItems = Math.min(100, Math.max(1, opts.maxItems || 50));
-  const filter = opts.filter || {};                             // 采集过滤: 与自定义筛选同条件
-  // 过滤条件需要详情字段(配送/A+/排名/评分/类目等)时强制开详情, 否则无法判断是否满足
-  const needDetail = filterNeedsDetail(filter);
-  // ★ 2026-09 改造(统一不跳转): 旧写法 `opts.detail !== false || needDetail` 默认开, 且筛选含详情字段时强制开。
-  //   现在默认关(含详情字段的筛选改由「补采」后判定), 需要旧行为时显式传 detail=1。
-  const withDetail = opts.detail === true;
-  const host = 'www.amazon.' + siteToHostSuffix(site);
-  let base;
-  if (keyword) base = 'https://' + host + '/s?k=' + encodeURIComponent(keyword) + (category ? '&i=' + encodeURIComponent(category) : '');
-  else if (category) base = 'https://' + host + '/s?k=' + encodeURIComponent(category.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''));
-  else throw new Error('请输入关键词或类目');
-
-  // 并行开 N 个标签页, 每页抓一页搜索结果
-  const tabs = [];
-  const jobs = [];
-  for (let pg = 1; pg <= pages; pg++) {
-    if (collectStopRequested()) break;
-    jobs.push((async () => {
-      let tab = null;
-      try {
-        tab = await cdpCreateTab('https://' + host + '/');
-        const { send } = await cdpConnect(tab.wsUrl);
-        const pgUrl = pg === 1 ? base : base + (base.includes('?') ? '&' : '?') + 'page=' + pg;
-    /* ★ 站点一致性校验(2026-10-04, 按《优化文档.md》§5.2): 本函数自己 Page.navigate,
-     *   不经过 cdpSetGlowAddress 主挂载点 → 这里补一次(并行采集靠 cdpCheckSiteLocale 内部去重) */
-    try { await cdpCheckSiteLocale(send, pgUrl, site); } catch (e) { console.error('[locale]', '站点一致性校验异常(已忽略):', e && e.message); }
-        await send('Page.navigate', { url: pgUrl });
-        await new Promise((r) => setTimeout(r, 9000));
-        for (let i = 0; i < 4; i++) { await send('Runtime.evaluate', { expression: `window.scrollTo(0, ${(i + 1) * 4000})` }); await new Promise((r) => setTimeout(r, 800)); }
-        await new Promise((r) => setTimeout(r, 1000));
-        const r = await send('Runtime.evaluate', {
-          expression: `(() => {
-            const out = [];
-            document.querySelectorAll('div[data-asin]').forEach(el => {
-              const asin = el.getAttribute('data-asin');
-              if (!asin || !/^[A-Z0-9]{10}$/.test(asin) || !el.querySelector('a[href*="/dp/"]')) return;
-              const t = el.querySelector('h2 span, h2');
-              const pr = el.querySelector('.a-price .a-offscreen, .a-price-whole');
-              const lk = el.querySelector('a[href*="/dp/"]');
-              const rt = el.querySelector('.a-icon-alt');
-              // 标签: A+/Best Seller/Amazon's Choice/New Release/Deal/Overall Pick/Editor's Pick/Top Rated/气候友好/小企业/#1 Best Seller
-              let badge = null;
-              const b = el.querySelector('[id*="acBadge"], .ac-badge, [class*="badge"], img[alt*="Choice"], img[alt*="Bestseller"], [id*="bestseller"]');
-              const detectBadge = (t) => {
-                if (/Amazon's Choice/i.test(t)) return 'choice';
-                if (/#1 Best Seller/i.test(t)) return 'bestseller1';
-                if (/^Best Seller/i.test(t) || /Best Seller in/i.test(t)) return 'bestseller';
-                if (/New Release/i.test(t)) return 'newrelease';
-                if (/Deal of the Day/i.test(t)) return 'dealday';
-                if (/Limited time deal/i.test(t)) return 'deal';
-                if (/Overall Pick/i.test(t)) return 'overallpick';
-                if (/Editor'?s Pick/i.test(t)) return 'editorspick';
-                if (/Top Rated/i.test(t)) return 'toprated';
-                if (/Climate Pledge Friendly/i.test(t)) return 'climate';
-                if (/Small Business/i.test(t)) return 'smallbusiness';
-                return null;
-              };
-              if (b) {
-                const bt = (b.textContent || b.getAttribute('alt') || '').trim().replace(/\\s+/g, ' ');
-                badge = detectBadge(bt);
-              }
-              if (!badge) {
-                const txt = (el.textContent || '').slice(0, 800);
-                badge = detectBadge(txt);
-              }
-              // 插件排名标签
-              const rankList = [...el.querySelectorAll('.ranktag')]
-                .map(x => (x.textContent || '').trim())
-                .map(x => { const rm = x.match(/#?([\\d.,]+)/); return rm ? parseInt(rm[1].replace(/[.,]/g, ''), 10) : null; })
-                .filter(x => x != null);
-              // ★ 2026-09 统一不跳转: 详情补全默认关 → 卡片上本来就有的字段必须就地取全
-              const _cfReviews2 = el.querySelector('a[aria-label*="ratings"], a[aria-label*="Bewertungen"], a[href*="#customerReviews"], .a-size-base.s-underline-text');
-              const _cfImg2 = el.querySelector('img.s-image');
-              let _cfBrand2 = null;
-              el.querySelectorAll('a[href*="field-keywords="]').forEach((a) => { if (_cfBrand2) return; const _t3 = (a.textContent || '').trim(); if (_t3 && _t3.length < 60) _cfBrand2 = _t3; });
-              let _cfPanel2 = '';
-              el.querySelectorAll('[class*="zying"], [class*="zy-"], [id*="zying"]').forEach((n) => {
-                const _p3 = (n.innerText || n.textContent || '').replace(/\\s+/g, ' ').trim();
-                if (/ASIN\\s*[:：]/.test(_p3) && _p3.length > _cfPanel2.length) _cfPanel2 = _p3;
-              });
-              out.push({ asin, title: t ? t.textContent.trim().slice(0, 200) : '', price: pr ? pr.textContent.trim() : '', link: lk ? lk.href : '', rating: rt ? rt.textContent.trim().slice(0, 20) : '', badge, bsr: rankList,
-                reviews: _cfReviews2 ? (_cfReviews2.textContent || '').trim().slice(0, 20) : null,
-                mainImage: _cfImg2 ? _cfImg2.getAttribute('src') : null, brand: _cfBrand2, panelTxt: _cfPanel2 || null });
-            });
-            return JSON.stringify(out);
-          })()`, returnByValue: true });
-        let items = [];
-        try { items = JSON.parse(r.result.value); } catch {}
-        normalizeListCards(items);   // ★ 统一不跳转: 卡片字段归一化 + 插件面板就地解析 (商标/月销/排名)
-        return { pg, items };
-      } catch (e) {
-        return { pg, items: [], error: e.message };
-      } finally {
-        if (tab) { try { await cdpCloseTab(tab.targetId); } catch {} }
-      }
-    })());
-  }
-  const settled = await Promise.allSettled(jobs);
-  const seen = new Set();
-  const products = [];
-  settled.forEach((st) => {
-    if (st.status !== 'fulfilled' || !st.value) return;
-    (st.value.items || []).forEach((x) => {
-      if (!x.asin || seen.has(x.asin)) return;
-      seen.add(x.asin);
-      products.push(applyRankFields(x));
-    });
-  });
-  bumpCollectProgress({ step: '并行抓取完成', items: products.length });
-  // 可选: 对前 maxItems 个商品读详情 (价格/品牌) — 串行, 每个约8秒; 同时做采集过滤
-  if (withDetail && products.length) {
-    const detail = await cdpGetTabs().then((tabs2) => {
-      const page = tabs2.find((t) => t.type === 'page' && /amazon\.(com\.au|co\.uk|com|com\.mx|com\.br|de|fr|it|es|co\.jp|ca|in|nl|se|pl)/.test(t.url)) || tabs2.find((t) => t.type === 'page');
-      return page ? cdpConnect(page.webSocketDebuggerUrl) : null;
-    });
-    if (detail) {
-      const { send } = detail;
-      for (let i = 0; i < Math.min(maxItems, products.length); i++) {
-        await cdpEnrichOne(send, host, products[i], filter);
-        bumpCollectProgress({ step: '读详情', items: products.length, detailDone: i + 1 });
-      }
-    } else if (Object.keys(filter).length) {
-      // 无可用标签连接: 仅按列表字段过滤 (价格/关键词/标签)
-      products.slice(0, maxItems).forEach((it) => { it.__skip = !applyCollectFilter(it, filter); });
-    }
-  } else if (Object.keys(filter).length) {
-    // 未开详情: 仅按列表字段过滤 (价格/关键词/标签)
-    products.slice(0, maxItems).forEach((it) => { it.__skip = !applyCollectFilter(it, filter); });
-  }
-  // 采集过滤: 被筛除的商品直接跳过 (不采集/不入库)
-  const processed = products.slice(0, maxItems);
-  const kept = processed.filter((x) => !x.__skip);
-  return { site, host, url: base, pages, productCount: kept.length, products: kept, skipped: processed.length - kept.length };
-}
 
 // ===== 详情页核心字段提取 (单一实现: 卖家/配送/自营/A+/主图/币种符号) =====
 // 提取器版本号: 提取逻辑变更时 +1 → 旧版本写入的字段视为"未验证", 详情修复会整体重判 (含清空猜值)
@@ -12997,311 +12449,6 @@ function parseTmCountries(txt) {
 
 // ===== 类目菜单导航采集: 首页 → 大类目 → 二级类目 → See all results → 并行采集商品 =====
 // 流程: 进入 amazon.de → 类目链接(等效"按部门购买") → 二级类目 → 查看所有结果 → 商品数据
-async function cdpCategoryMenuCollect(opts = {}) {
-  const site = opts.site || 'de';
-  const host = 'www.amazon.' + siteToHostSuffix(site);
-  const maxItems = Math.min(100, Math.max(1, opts.maxItems || 50));
-  const pages = Math.min(10, Math.max(1, opts.pages || 3));
-  // ★ 2026-09 改造(统一不跳转): 旧写法 `opts.detail !== false` 默认开 → 每个商品跳详情页读价格/品牌。
-  //   现在默认关, 详情字段由「补采」按需补; 需要旧行为时显式传 detail=1。
-  const withDetail = opts.detail === true;
-  // 用首页标签连接 (复用 amazon 标签页)
-  const tabs = await cdpGetTabs();
-  const page = tabs.find((t) => t.type === 'page' && /amazon\.(com\.au|co\.uk|com|com\.mx|com\.br|de|fr|it|es|co\.jp|ca|in|nl|se|pl)/.test(t.url))
-    || tabs.find((t) => t.type === 'page' && !t.url.includes('3088') && !t.url.startsWith('data:'))
-    || tabs.find((t) => t.type === 'page');
-  if (!page) throw new Error('Edge 无可用页面标签, 请确认 Edge 以 --remote-debugging-port=9222 启动');
-  const { send } = await cdpConnect(page.webSocketDebuggerUrl);
-  const steps = [];
-  // ① 首页
-    /* ★ 站点一致性校验(2026-10-04, 按《优化文档.md》§5.2): 本函数自己 Page.navigate,
-     *   不经过 cdpSetGlowAddress 主挂载点 → 这里补一次(并行采集靠 cdpCheckSiteLocale 内部去重) */
-    try { await cdpCheckSiteLocale(send, 'https://' + host + '/', site); } catch (e) { console.error('[locale]', '站点一致性校验异常(已忽略):', e && e.message); }
-  await send('Page.navigate', { url: 'https://' + host + '/' });
-  await new Promise((r) => setTimeout(r, 9000));
-  steps.push('① 进入 ' + host);
-  // ② 大类目: 从首页 nav_cs_* 链接中找目标类目 (模糊匹配类目名)
-  const catName = (opts.category || '').toLowerCase();
-  let mainUrl = null;
-  if (catName) {
-    const r1 = await send('Runtime.evaluate', {
-      expression: `(() => {
-        var out = [];
-        document.querySelectorAll('a[href*="/b/"], a[href*="node="]').forEach(function(a) {
-          var t = (a.textContent || '').trim().replace(/\\s+/g, ' ');
-          var h = (a.getAttribute('href') || '');
-          if (t && t.length > 2 && h) out.push({ t: t, h: h });
-        });
-        return JSON.stringify(out);
-      })()`, returnByValue: true });
-    let links = [];
-    try { links = JSON.parse(r1.result.value); } catch {}
-    const hit = links.find((l) => l.t.toLowerCase().includes(catName));
-    if (hit) {
-      mainUrl = hit.h.startsWith('http') ? hit.h : 'https://' + host + hit.h;
-      steps.push('② 大类目: ' + hit.t);
-    }
-  }
-  if (!mainUrl) {
-    // 无类目名 → 用第一个 nav_cs 链接或报错
-    const r1 = await send('Runtime.evaluate', {
-      expression: `(() => {
-        var a = document.querySelector('a[href*="node="][ref*="nav_cs"], a[href*="/b/"]');
-        return a ? a.getAttribute('href') : null;
-      })()`, returnByValue: true });
-    if (!r1.result.value) throw new Error('未找到类目链接');
-    mainUrl = 'https://' + host + r1.result.value;
-    steps.push('② 大类目(默认): ' + mainUrl.slice(0, 60));
-  }
-  // ③ 大类目页 → 二级类目 (sv_* 或 node 链接)
-  await send('Page.navigate', { url: mainUrl });
-  await new Promise((r) => setTimeout(r, 9000));
-  let subUrl = null;
-  if (catName) {
-    const r2 = await send('Runtime.evaluate', {
-      expression: `(() => {
-        var out = [];
-        document.querySelectorAll('a[href*="node="]').forEach(function(a) {
-          var t = (a.textContent || '').trim().replace(/\\s+/g, ' ');
-          var h = (a.getAttribute('href') || '');
-          if (t && t.length > 2 && h && h.includes('node=')) out.push({ t: t, h: h });
-        });
-        return JSON.stringify(out);
-      })()`, returnByValue: true });
-    let links2 = [];
-    try { links2 = JSON.parse(r2.result.value); } catch {}
-    // 找二级类目: 优先含目标关键词, 否则第一个 sv_ 类目
-    const subHit = links2.find((l) => l.t.toLowerCase().includes(catName) && !l.h.includes('nav_cs'));
-    const sub = subHit || links2.find((l) => l.h.includes('sv_'));
-    if (sub) {
-      subUrl = sub.h.startsWith('http') ? sub.h : 'https://' + host + sub.h;
-      steps.push('③ 二级类目: ' + sub.t);
-    }
-  }
-  if (!subUrl) {
-    // 直接在大类目页找 See all results
-    const r3 = await send('Runtime.evaluate', {
-      expression: `(() => {
-        var out = null;
-        document.querySelectorAll('a').forEach(function(a) {
-          var t = (a.textContent || '').trim().replace(/\\s+/g, ' ');
-          if (/See all results|Alle Ergebnisse|View all|查看所有结果/i.test(t)) {
-            var h = a.getAttribute('href');
-            if (h && !out) out = h;
-          }
-        });
-        return out;
-      })()`, returnByValue: true });
-    if (r3.result.value) {
-      subUrl = r3.result.value.startsWith('http') ? r3.result.value : 'https://' + host + r3.result.value;
-      steps.push('③ 直接 See all results');
-    }
-  }
-  if (!subUrl) throw new Error('未找到二级类目或 See all results 链接');
-  // ④ 打开 See all results 链接 → 商品搜索页 (找该页的 See all results 跳转)
-  let resultsUrl = subUrl;
-  await send('Page.navigate', { url: resultsUrl });
-  await new Promise((r) => setTimeout(r, 9000));
-  const r4 = await send('Runtime.evaluate', {
-    expression: `(() => {
-      var out = null;
-      document.querySelectorAll('a').forEach(function(a) {
-        var t = (a.textContent || '').trim().replace(/\\s+/g, ' ');
-        if (/See all results|Alle Ergebnisse|View all|查看所有结果/i.test(t)) {
-          var h = a.getAttribute('href');
-          if (h && !out) out = h;
-        }
-      });
-      return out;
-    })()`, returnByValue: true });
-  if (r4.result.value) {
-    resultsUrl = r4.result.value.startsWith('http') ? r4.result.value : 'https://' + host + r4.result.value;
-    steps.push('④ 查看所有结果');
-  } else {
-    // 已是搜索结果页则直接用
-    const isSearch = await send('Runtime.evaluate', { expression: 'location.href.includes("/s?")', returnByValue: true });
-    if (!isSearch.result.value) {
-      // 找 "See all N results" 或第一个 /s? 链接
-      const r5 = await send('Runtime.evaluate', {
-        expression: `(() => {
-          var a = document.querySelector('a[href*="/s?"]');
-          return a ? a.getAttribute('href') : null;
-        })()`, returnByValue: true });
-      if (r5.result.value) resultsUrl = 'https://' + host + r5.result.value;
-    }
-    steps.push('④ 商品列表页');
-  }
-  // ⑤ 并行打开 N 页采集 (复用 cdpSiteBulkCollect 的列表提取逻辑)
-  const productsOut = [];
-  const seen = new Set();
-  const jobs = [];
-  for (let pg = 1; pg <= pages; pg++) {
-    if (collectStopRequested()) break;
-    jobs.push((async () => {
-      let tab = null;
-      try {
-        tab = await cdpCreateTab('https://' + host + '/');
-        const { send: s2 } = await cdpConnect(tab.wsUrl);
-        const pgUrl = pg === 1 ? resultsUrl : resultsUrl + (resultsUrl.includes('?') ? '&' : '?') + 'page=' + pg;
-        await s2('Page.navigate', { url: pgUrl });
-        await new Promise((r) => setTimeout(r, 9000));
-        for (let i = 0; i < 4; i++) { await s2('Runtime.evaluate', { expression: `window.scrollTo(0, ${(i + 1) * 4000})` }); await new Promise((r) => setTimeout(r, 800)); }
-        const r = await s2('Runtime.evaluate', {
-          expression: `(() => {
-            const out = [];
-            document.querySelectorAll('div[data-asin]').forEach(el => {
-              const asin = el.getAttribute('data-asin');
-              if (!asin || !/^[A-Z0-9]{10}$/.test(asin) || !el.querySelector('a[href*="/dp/"]')) return;
-              const t = el.querySelector('h2 span, h2');
-              const pr = el.querySelector('.a-price .a-offscreen, .a-price-whole');
-              const lk = el.querySelector('a[href*="/dp/"]');
-              // 标题清理: 去掉 " | " 后面的变体/颜色文本, 只保留主标题
-              let title = t ? t.textContent.trim() : '';
-              const barIdx = title.indexOf(' | ');
-              if (barIdx > 10) title = title.slice(0, barIdx);
-              const rt = el.querySelector('.a-icon-alt');
-              let badge = null;
-              const detectBadge = (t) => {
-                if (/Amazon's Choice/i.test(t)) return 'choice';
-                if (/#1 Best Seller/i.test(t)) return 'bestseller1';
-                if (/^Best Seller/i.test(t) || /Best Seller in/i.test(t)) return 'bestseller';
-                if (/New Release/i.test(t)) return 'newrelease';
-                if (/Deal of the Day/i.test(t)) return 'dealday';
-                if (/Limited time deal/i.test(t)) return 'deal';
-                if (/Overall Pick/i.test(t)) return 'overallpick';
-                if (/Editor'?s Pick/i.test(t)) return 'editorspick';
-                if (/Top Rated/i.test(t)) return 'toprated';
-                if (/Climate Pledge Friendly/i.test(t)) return 'climate';
-                if (/Small Business/i.test(t)) return 'smallbusiness';
-                return null;
-              };
-              const bEl = el.querySelector('[id*="acBadge"], .ac-badge, [class*="badge"], img[alt*="Choice"], img[alt*="Bestseller"], [id*="bestseller"]');
-              if (bEl) badge = detectBadge((bEl.textContent || bEl.getAttribute('alt') || '').trim().replace(/\\s+/g, ' '));
-              if (!badge) badge = detectBadge((el.textContent || '').slice(0, 800));
-              // 插件排名标签
-              const rankList = [...el.querySelectorAll('.ranktag')]
-                .map(x => (x.textContent || '').trim())
-                .map(x => { const rm = x.match(/#?([\\d.,]+)/); return rm ? parseInt(rm[1].replace(/[.,]/g, ''), 10) : null; })
-                .filter(x => x != null);
-              // ★ 2026-09 统一不跳转: 详情补全默认关 → 卡片上本来就有的字段必须就地取全
-              const _cfReviews3 = el.querySelector('a[aria-label*="ratings"], a[aria-label*="Bewertungen"], a[href*="#customerReviews"], .a-size-base.s-underline-text');
-              const _cfImg3 = el.querySelector('img.s-image');
-              let _cfBrand3 = null;
-              el.querySelectorAll('a[href*="field-keywords="]').forEach((a) => { if (_cfBrand3) return; const _t4 = (a.textContent || '').trim(); if (_t4 && _t4.length < 60) _cfBrand3 = _t4; });
-              let _cfPanel3 = '';
-              el.querySelectorAll('[class*="zying"], [class*="zy-"], [id*="zying"]').forEach((n) => {
-                const _p4 = (n.innerText || n.textContent || '').replace(/\\s+/g, ' ').trim();
-                if (/ASIN\\s*[:：]/.test(_p4) && _p4.length > _cfPanel3.length) _cfPanel3 = _p4;
-              });
-              out.push({ asin, title: title.slice(0, 200), price: pr ? pr.textContent.trim() : '', link: lk ? lk.href : '', rating: rt ? rt.textContent.trim().match(/([\\d.,]+)\\s*out of/) : null, badge, bsr: rankList,
-                reviews: _cfReviews3 ? (_cfReviews3.textContent || '').trim().slice(0, 20) : null,
-                mainImage: _cfImg3 ? _cfImg3.getAttribute('src') : null, brand: _cfBrand3, panelTxt: _cfPanel3 || null });
-            });
-            return JSON.stringify(out);
-          })()`, returnByValue: true });
-        let items = [];
-        try { items = JSON.parse(r.result.value); } catch {}
-        normalizeListCards(items);   // ★ 统一不跳转: 卡片字段归一化 + 插件面板就地解析 (商标/月销/排名)
-        return { pg, items };
-      } catch (e) {
-        return { pg, items: [], error: e.message };
-      } finally {
-        if (tab) { try { await cdpCloseTab(tab.targetId); } catch {} }
-      }
-    })());
-  }
-  const settled = await Promise.allSettled(jobs);
-  settled.forEach((st) => {
-    if (st.status !== 'fulfilled' || !st.value) return;
-    (st.value.items || []).forEach((x) => {
-      if (!x.asin || seen.has(x.asin)) return;
-      seen.add(x.asin);
-      productsOut.push(x);
-    });
-  });
-  bumpCollectProgress({ step: '类目翻页采集', items: productsOut.length, page: pages, pages });
-  if (!productsOut.length) throw new Error('未提取到商品');
-  const list = productsOut.slice(0, maxItems);
-  // ⑥ 可选详情读取 (价格/品牌)
-  if (withDetail && list.length) {
-    for (const it of list) {
-      bumpCollectProgress({ step: '读详情', items: productsOut.length, detailDone: list.indexOf(it) + 1, detailTotal: list.length });
-      try {
-        await send('Page.navigate', { url: 'https://' + host + '/dp/' + it.asin });
-        await new Promise((r) => setTimeout(r, 7000));
-        const r = await send('Runtime.evaluate', {
-          expression: `(() => {
-            const out = { price: null, brand: null, rating: null, reviews: null };
-            const sels = ['#corePrice_feature_div .a-offscreen', '.apex-pricetopay-value', '#price_inside_buybox', '.a-price .a-offscreen'];
-            for (const sel of sels) {
-              const el = document.querySelector(sel);
-              if (el) {
-                const t = (el.textContent || '').trim().replace(/\\s+/g, ' ');
-                const m = t.match(/(?:€|£|A\\$|AU\\$|US\\$|C\\$|CA\\$|\\$|EUR|GBP|USD|AUD)\\s*([\\d.,]+)/);
-                if (m) { out.price = parseFloat(m[1].replace(/,/g, '')); break; }
-              }
-            }
-            const b = document.querySelector('#bylineInfo a, #bylineInfo_feature_div a');
-            if (b) { let bt = b.textContent.trim().replace(/\\s+/g, ' ').replace(/^Brand:\\s*/i, '').trim(); if (bt && bt.length > 1 && bt.length < 60) out.brand = bt; }
-            const rEl = document.querySelector('#acrPopover .a-icon-alt, [data-hook="rating-out-of-text"]');
-            if (rEl) { const m = rEl.textContent.match(/([\\d.,]+)\\s*out of/); if (m) out.rating = parseFloat(m[1].replace(',', '.')); }
-            const revEl = document.querySelector('#acrCustomerReviewText, [data-hook="total-review-count"]');
-            if (revEl) { const m = revEl.textContent.match(/([\\d.,]+)/); if (m) out.reviews = parseInt(m[1].replace(/[.,]/g, ''), 10); }
-            // A+ 页面标记 (只认品牌 A+ 内容区 #aplus_feature_div / #aplus, 不用宽泛的 [id*=aplus] 避免误匹配)
-            out.aplus = !!document.querySelector('#aplus_feature_div, #aplus');
-            // 配送方式: FBA / FBM
-            out.fulfill = null;
-            const mi = document.querySelector('#merchant-info, #fulfillerInfoFeature_feature_div');
-            const pageTxt = document.body ? document.body.textContent : '';
-            // 配送方式: FBA 标志 → FBA; 明确 FBM 标志(卖家自发货) → FBM; 有配送区域但无 FBA 词 → FBM; 否则 null
-            const FBA_RE = /Dispatches? from Amazon|Fulfilled by Amazon|Versand durch Amazon|Ships from Amazon|Exp[ée]di[ée] par Amazon|Vendido por Amazon|Enviado por Amazon|Venduto e spedito da Amazon|Spedito da Amazon|亚马逊配送|亚马逊物流|Verkauf und Versand durch Amazon/i;
-            const FBM_RE = /Dispatched from and sold by|Verkauf und Versand durch(?! Amazon)|Exp[ée]di[ée] (?:et vendu )?par(?!\\s*Amazon)|Vendu et exp[ée]di[ée] par(?!\\s*Amazon)|Vendido y enviado por(?!\\s*Amazon)|Venduto e spedito da(?!\\s*Amazon)|发货方和销售方/i;
-            if (mi) {
-              const mt = (mi.textContent || '');
-              if (FBA_RE.test(mt)) out.fulfill = 'FBA';
-              else if (mt.trim().length > 3) out.fulfill = 'FBM';
-            }
-            if (!out.fulfill) {
-              if (FBA_RE.test(pageTxt)) out.fulfill = 'FBA';
-              else if (FBM_RE.test(pageTxt)) out.fulfill = 'FBM';
-            }
-            // BSR 排名 (详情表)
-            out.bsr = [];
-            document.querySelectorAll('table.a-keyvalue.prodDetTable tr').forEach(function(tr) {
-              var th = tr.querySelector('th');
-              var td = tr.querySelector('td');
-              if (!th || !td) return;
-              var k = th.textContent.replace(/\\s+/g, ' ').trim().toLowerCase();
-              var v = td.textContent.replace(/\\s+/g, ' ').trim();
-              if (/best sellers rank/i.test(k)) {
-                // 新版页面无 # 前缀 ("164,986 in Automotive"); 德语页 "Nr. 187.250 in"; 数字支持 , 和 . 千分位
-                // 排除 "See Top 100 in" 里的 Top N (误抓为排名)
-                var clean = v.replace(/See Top\s+[\d.,]+\s+in\s+/gi, '').replace(/Top\s+[\d.,]+\s+in\s+/gi, '');
-                var re = /(?:#\\s*|Nr\\.?\\s*)?([\\d.,]+)\\s+in\\s+([^(]+)/g;
-                var m;
-                while ((m = re.exec(clean)) !== null) out.bsr.push({ rank: parseInt(m[1].replace(/[.,]/g, ''), 10), category: m[2].trim().slice(0, 40) });
-              }
-            });
-            return JSON.stringify(out);
-          })()`, returnByValue: true });
-        const d = JSON.parse(r.result.value);
-        if (d.price != null) it.price = d.price;
-        if (d.brand) it.brand = d.brand;
-        if (d.rating != null) it.rating = d.rating;
-        if (d.reviews != null) it.reviews = d.reviews;
-        if (d.aplus) it.aplus = true;
-        if (d.fulfill) it.fulfill = d.fulfill;
-        if (d.bsr && d.bsr.length) { it.bsr = d.bsr; ensureRankParent(it); }
-        // ===== 采集过滤: 与自定义筛选同条件, 不符合的商品标记跳过 (不采集) =====
-        it.__skip = !applyCollectFilter(it, opts.filter);
-      } catch (e) { console.error('[catmenu-detail]', it.asin, '异常:', e && e.message); }
-    }
-  }
-  // 过滤掉不符合采集条件的商品 (只保留被过滤出的)
-  const filtered = list.filter((x) => !x.__skip);
-  list.forEach((x) => delete x.__skip);
-  return { site, host, url: resultsUrl, pages, steps, productCount: filtered.length, products: filtered, skipped: list.length - filtered.length };
-}
 
 // ===== 跟卖店铺采集 (完整链路, 全程 CDP) =====
 // 流程: 商品信息(详情页 aod 面板) → 出售单位跳转链接(sellerUrl/aag) → 出售单位详情页(/sp)
@@ -14504,14 +13651,6 @@ async function listCollectPages(port) {
   } catch (e) { return []; }
 }
 let __lastTabTrimAt = 0;
-function maybeTrimTabsDuringRun() {
-  try {
-    const nowMs = Date.now();
-    if (nowMs - __lastTabTrimAt < 20000) return;   // 20 秒最多清一次
-    __lastTabTrimAt = nowMs;
-    trimCollectTabs(3).catch(() => {});
-  } catch (e) {}
-}
 
 async function trimCollectTabs(keep) {
   try {
@@ -14666,22 +13805,11 @@ async function cdpAodParallelCollectAll(aodUrls, opts = {}) {
 }
 
 // 兼容单商品调用 (旧接口名保留)
-async function cdpAodParallelCollect(aodUrl, opts = {}) {
-  const r = await cdpAodParallelCollectAll([aodUrl], opts);
-  const first = r.products[0] || {};
-  return { sellers: first.sellers || [], sellerCount: first.sellerCount || 0, added: r.added };
-}
 
 // ===== 商品输入规范化: ASIN / 普通商品链接 / aod 链接 → aod 报价链接 =====
 // 从输入 URL 推导域名 (amazon.com.au / de / co.uk ...), 保留原站点; 纯 ASIN 时用传入 host 或默认 de
 // 站点代码 → 域名 (CDP_SITE_CODE 的反向表); 未知返回空字符串 —— 由调用方跳过, 绝不擅自默认某个国家
-const SITE_HOST_OF = { uk: 'www.amazon.co.uk', us: 'www.amazon.com', de: 'www.amazon.de', fr: 'www.amazon.fr', it: 'www.amazon.it', es: 'www.amazon.es', jp: 'www.amazon.co.jp', ca: 'www.amazon.ca', in: 'www.amazon.in', au: 'www.amazon.com.au', mx: 'www.amazon.com.mx', br: 'www.amazon.com.br', nl: 'www.amazon.nl', se: 'www.amazon.se', pl: 'www.amazon.pl' };
-function siteHostOf(site) { return SITE_HOST_OF[String(site || '').toLowerCase()] || ''; }
 // 从输入链接推导站点 host (与 toAodUrl 同一套域名表); 推不出返回空 —— 用于强制"跟随用户给出的链接站点"
-function hostFromUrl(u) {
-  const dm = String(u || '').match(/^https:\/\/(www\.)?amazon\.(com\.au|co\.uk|com|com\.mx|com\.br|de|fr|it|es|co\.jp|ca|in|nl|se|pl)/);
-  return dm ? 'www.amazon.' + dm[2] : '';
-}
 function toAodUrl(input, host) {
   const u = String(input || '').trim();
   if (!u) return u;
@@ -14718,125 +13846,6 @@ function toAodUrlSmart(input) {
 // ===== 多商品并行跟卖店铺采集 + 自定义重复轮次 =====
 // 流程: 每轮处理一个商品(先用户填的链接/ASIN, 用完后自动从新增店铺商品中挑下一个) → 提取跟卖卖家 → 并行采集各店铺 → 入库
 //       → 下一轮自动找新商品继续 (含无卖家兜底跳转), 直到完成 rounds 轮
-async function cdpAodParallelCollectRounds(aodUrls, opts = {}) {
-  const rounds = opts.rounds === 0 ? Infinity : Math.min(30, Math.max(1, opts.rounds || 1));  // 自定义重复轮次 (0=无限)
-  const maxItems = opts.maxItems === 0 ? Infinity : Math.min(50, Math.max(1, opts.maxItems || 10));
-  const maxPages = opts.maxPages === 0 ? Infinity : Math.min(10, Math.max(1, opts.maxPages || 2));
-  const concurrency = Math.min(6, Math.max(1, opts.concurrency || 4));
-  // 排除指定卖家 (名称/ID, 逗号分隔)
-  const exclude = (opts.excludeSellers || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-  // 初始队列: 用户填的商品 (ASIN/普通链接/aod 链接 统一转 aod) —— 只填 ASIN 时按商品库站点拼域名(见 toAodUrlSmart)
-  const queue = (aodUrls || []).map((u) => toAodUrlSmart(u));
-  // 本次采集站点: 严格取自用户输入的链接 (推不出则不做任何默认国家假设)
-  const runHost = hostFromUrl((aodUrls || [])[0]) || hostFromUrl(queue[0]);
-  const roundsOut = [];
-  let totalAdded = 0;
-  for (let r = 1; r <= rounds; r++) {
-    if (collectStopRequested()) { roundsOut.push({ round: r, note: '用户已停止采集, 提前结束' }); break; }
-    if (!queue.length) { roundsOut.push({ round: r, note: '无更多商品可处理, 提前结束' }); break; }
-    bumpCollectProgress({ step: '第 ' + r + '/' + rounds + ' 轮 · 提取卖家', round: r, rounds });
-    const aodUrl = queue.shift();
-    const asin = (aodUrl.match(/\/dp\/([A-Z0-9]{10})/) || [])[1] || aodUrl.slice(0, 20);
-    // ① 从 aod 提取全部跟卖卖家 (内置亚马逊官方过滤 + 亚马逊词汇筛选)
-    let sellers = [];
-    let aodErr = null;
-    try {
-      sellers = await cdpExtractAodSellers(aodUrl, { amazonWords: opts.amazonWords, zip: opts.zip });
-    } catch (e) {
-      aodErr = e.message;
-    }
-    // 兜底: aod 实时提取失败 (如商品当前无可用报价) → 复用商品库历史跟卖卖家继续采集
-    let sellerFrom = 'aod';
-    if (!sellers.length) {
-      const hist = sellersFromProduct(products.find((x) => x.asin === asin));
-      if (hist.length) { sellers = hist; sellerFrom = 'history'; }
-    }
-    if (!sellers.length) {
-      const res = { round: r, asin, error: aodErr ? 'aod 提取失败: ' + aodErr : '无跟卖卖家', sellerFrom };
-      // 兜底自动跳转: 从商品库挑下一个有跟卖链接且未处理的商品 (构造 aod 链接继续)
-      if (!queue.length) {
-        const newOnes = products.filter((x) => !x.__roundDone && x.asin !== asin && x.offerPrices && x.offerPrices.length && applyCollectFilter(x, opts.filter));
-        if (newOnes.length) {
-          const next = newOnes[0];
-          next.__roundDone = true;
-          // 严格跟随输入链接站点; 站点未知宁可不跳转, 也不切到别的国家
-          const host = runHost || siteHostOf(next.site);
-          if (host) {
-            queue.push(`https://${host}/dp/${next.asin}/ref=olp-opf-redir?aod=1&ie=UTF8&condition=new`);
-            res.autoJump = true;
-            res.nextAsin = next.asin;
-          } else {
-            res.autoJumpSkipped = '输入未含可识别站点且该商品站点未知 → 已跳过自动跳转, 避免切到其他国家站点';
-          }
-        }
-      }
-      roundsOut.push(res);
-      continue;
-    }
-    // 排除指定卖家 (jianjun 等)
-    if (exclude.length) {
-      sellers = sellers.filter((s) => {
-        const nm = String(s.seller || '').toLowerCase();
-        const sid = String(s.sellerId || '').toLowerCase();
-        return !exclude.some((x) => nm.includes(x) || sid.includes(x));
-      });
-    }
-    if (!sellers.length) { roundsOut.push({ round: r, asin, error: '排除指定卖家后无剩余卖家' }); continue; }
-    const sellersOut = [];
-    // ② 分批并行开标签页采集 (每批 ≤ concurrency)
-    for (let i = 0; i < sellers.length; i += concurrency) {
-      if (collectStopRequested()) { sellersOut.push({ seller: '(停止)', note: '用户已停止, 本批跳过' }); break; }
-      const chunk = sellers.slice(i, i + concurrency);
-      const jobs = chunk.map(async (s) => {
-        let tab = null;
-        try {
-          tab = await cdpCreateTab('about:blank');
-          const out = await cdpFollowShopChain(s.sellerUrl, { maxItems, maxPages, wsUrl: tab.wsUrl, filter: opts.filter, shopAplus: opts.shopAplus, brandStore: opts.brandStore, brandShop: opts.brandShop, zip: opts.zip });
-          const added = ingestFollowShopProducts(out, true, 0);
-          return { seller: out.sellerName || s.seller || out.sellerId, sellerId: out.sellerId || s.sellerId, spUrl: out.spUrl, storeUrl: out.storeUrl, productCount: out.products.length, skipped: out.skipped || 0, shopSkipped: out.shopSkipped || 0, brandShopSkip: out.brandShopSkip || 0, brandSkip: out.brandSkip || 0, added, products: out.products.map((p) => ({ asin: p.asin, title: p.title.slice(0, 100), price: p.price })), steps: out.steps, tab };
-        } catch (e) {
-          return { seller: s.seller || s.sellerId, sellerId: s.sellerId, error: e.message, tab };
-        }
-      });
-      const settled = await Promise.allSettled(jobs);
-      for (const st of settled) {
-        const r2 = st.status === 'fulfilled' ? st.value : { seller: '?', error: st.reason && st.reason.message || '未知错误' };
-        if (r2.tab && r2.tab.targetId) { try { await cdpCloseTab(r2.tab.targetId); } catch {} }
-        sellersOut.push(r2);
-        if (r2.error) continue;
-        totalAdded += r2.added || 0;
-      }
-      const doneShops = sellersOut.filter((x) => !x.error).length;
-      const gotItems = sellersOut.reduce((n, x) => n + (x.productCount || 0), 0);
-      bumpCollectProgress({ step: '第 ' + r + '/' + rounds + ' 轮 · 采店铺', round: r, rounds, shopsDone: doneShops, shopsTotal: sellers.length, items: gotItems, added: totalAdded });
-    }
-    roundsOut.push({ round: r, asin, sellerCount: sellers.length, sellerFrom, sellers: sellersOut });
-    // ③ 自动补充下一个商品: 从本轮新增入库的店铺商品中挑一个未处理过且带跟卖链接(aod已采)的, 构造 aod 链接入队
-    // (必须要求 offerPrices 有值 — 否则跳到无跟卖的商品, 下一轮 aod 提取必然失败浪费轮次)
-    const newOnes = products.filter((x) => x.source === 'cdp-follow-shop' && !x.__roundDone && x.offerPrices && x.offerPrices.length);
-    if (!queue.length && newOnes.length) {
-      const next = newOnes[0];
-      next.__roundDone = true;
-      const nextAsin = next.asin;
-      const host = runHost || siteHostOf(next.site);
-      if (host) {
-        queue.push(`https://${host}/dp/${nextAsin}/ref=olp-opf-redir?aod=1&ie=UTF8&condition=new`);
-        roundsOut[roundsOut.length - 1].autoJump = true;
-        roundsOut[roundsOut.length - 1].nextAsin = nextAsin;
-      } else {
-        roundsOut[roundsOut.length - 1].autoJumpSkipped = '输入未含可识别站点且该商品站点未知 → 已跳过自动跳转, 避免切到其他国家站点';
-      }
-    }
-    // 每个商品之间留间隔, 避免触发风控
-    await new Promise((r) => setTimeout(r, 3000));
-  }
-  // 清理 __roundDone 标记
-  products.forEach((x) => delete x.__roundDone);
-  // 采集到商品(新增或更新)即保存入库
-  const totalCollected = roundsOut.reduce((n, r) => n + (r.sellers || []).reduce((m, s) => m + (s.productCount || 0), 0), 0);
-  if (totalAdded > 0 || totalCollected > 0) save('products.json', products);
-  return { rounds: roundsOut, added: totalAdded, okRounds: roundsOut.filter((x) => !x.error && !x.note).length, autoJumps: roundsOut.filter((x) => x.autoJump).length, stopped: collectStopRequested() };
-}
 
 // ===== 跟卖店铺批量采集 (全程 CDP) + 循环跳转 =====
 // 流程: 每轮处理一个商品 → 遍历其全部跟卖卖家(出售单位) → 逐个跳转卖家详情页(/sp) → 参观出售单位链接
@@ -15654,68 +14663,6 @@ const BRAND_LIST_JS = `(() => {
 })()`;
 
 // 真实采集主流程
-async function realCollect(opts = {}) {
-  const site = opts.site || 'uk';
-  const category = (opts.category || 'Automotive').trim();
-  const limit = Math.min(30, Math.max(1, opts.count || 10));
-  const domain = SITE_DOMAIN[site] || 'co.uk';
-  const slug = category.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  const url = `https://www.amazon.${domain}/gp/bestsellers/${slug ? slug + '/' : ''}?ref_=zg_bs_nav_0`;
-  const used = new Set(products.map((x) => x.asin));
-  const added = [];
-
-  // 1. 抓页面
-  const html = await fetchGet(url);
-  if (!html || html.length < 2000) throw new Error('页面抓取失败(长度 ' + (html || '').length + '), 可能被风控, 请稍后重试');
-  const parsed = parseBestsellersHtml(html);
-  if (!parsed.length) throw new Error('页面解析失败, 未能提取商品 (可能触发验证码)');
-
-  // 2. 逐个补全
-  for (const it of parsed.slice(0, limit)) {
-    if (collectStopRequested()) break;
-    if (used.has(it.asin)) continue;
-    used.add(it.asin);
-    const brand = (it.title.split(/[ ,|–—/•]/)[0] || '').replace(/[^A-Za-z0-9&'.\-]/g, '').trim() || 'Unknown';
-    const hist = HISTORY.find((h) => h.asin === it.asin) || {};
-    let sales = null, trademarkCount = hist.trademarkCount != null ? hist.trademarkCount : 0, shipByAmazon = hist.fba === 'FBA' ? true : hist.fba === 'FBM' ? false : null;
-
-    // 尝试智赢 API (限流 1.2s), 失败静默降级
-    // ★ 没配 ZYING_TOKEN 就整段跳过: 不再内置默认令牌, 也不发无效请求
-    if (ZYING_TOKEN) try {
-      await new Promise((r) => setTimeout(r, 1200));
-      const d = await fetchPostJson(`https://amazon.zying.net/api/zbig/MoreAboutAsin/${site}`, [{ Asin: it.asin, Brand: brand, Categories: [category], FirstCategory: category, BSR: String(it.rank) }], { 'ext_version': '5.1.6', 'token': ZYING_TOKEN, 'timestamp': String(Math.floor(Date.now() / 1000)), 'appclient': '3', 'version': 'v1.1', 'signature': '' });
-      const dd = d && d.data ? d.data : d;
-      const rec = dd[it.asin] || {};
-      sales = rec.Sales != null ? rec.Sales : sales;
-      trademarkCount = rec.BrandSourceDetails ? rec.BrandSourceDetails.length : trademarkCount;
-    } catch {}
-
-    // 榜单页只真实读到 asin/rank/title (+ 可选的智赢 API sales/商标/FBA) → 其余一律未知 (绝不随机伪造)
-    const price = null;   // 该页面无价格来源 → 未知, 不随机编价
-    const tm = false, patent = false;
-    const item = {
-      id: it.asin, asin: it.asin, rank: '#' + it.rank, title: it.title, brand,
-      brandStatus: trademarkCount > 60 ? 'registered' : trademarkCount > 0 ? 'unchecked' : 'notfound',
-      bgMark: trademarkCount > 80, tmMark: tm, patentRisk: patent, trademarkCount,
-      followCount: null, chinaSeller: null,
-      fulfill: shipByAmazon === true ? 'FBA' : shipByAmazon === false ? 'FBM' : null,
-      amazonSell: null, price, currency: siteCurrency(site),
-      monthlySales: (sales == null) ? null : (typeof sales === 'number' ? sales : (parseInt(String(sales).replace(/[^\d]/g, ''), 10) || null)),
-      reviews: null,
-      rating: null, stock: null,
-      listedAt: null, size: null, weight: null, variations: null,
-      referralFee: null, netProfit: null,
-      site, category, collectedAt: now(), source: 'real-collect', saved: false, real: true };
-    item.aiScore = Math.round(Math.min(96, Math.max(30, 80 - item.trademarkCount * 0.5 - (item.patentRisk ? 25 : 0))));
-    item.aiRiskLevel = item.patentRisk ? 'high' : item.trademarkCount > 50 || item.tmMark ? 'medium' : 'low';
-    item.aiSuggestPrice = null;   // 价格未知 → 派生字段一律 null
-    products.unshift(applyRankFields(item));
-    added.push(item);
-  }
-  save('products.json', products);
-  pushNotify('真实采集完成', `从 amazon.${domain} 榜单抓取 ${added.length} 个真实商品`, `类目: ${category} | 站点: ${site} | 当前共 ${products.length} 条`);
-  return { added: added.length, total: products.length, site, category, url, items: added.map((x) => ({ asin: x.asin, rank: x.rank, title: x.title, brand: x.brand })) };
-}
 
 // 认领 → 草稿箱
 function claim(asin, opts = {}) {
@@ -16152,21 +15099,6 @@ async function cdpReadZyPanel(send) {
  * 判定"面板就绪": 文本里出现 ASIN/店铺选品/榜单选品 任一, 且不含"正在分析/正在加载"。
  * 超时策略: 有文本就返回(尽力而为, 交给调用方决定兜底), 一个字都没有才返回 null。
  */
-async function cdpReadZyPanelWait(send, opts = {}) {
-  const maxMs = Math.max(1000, Number(opts.maxMs) || 20000);
-  const end = Date.now() + maxMs;
-  let best = null;
-  for (;;) {
-    const txt = await cdpReadZyPanel(send);
-    if (txt) {
-      best = txt;
-      const analyzing = /正在分析|正在加载/.test(txt);
-      if (!analyzing && /(ASIN\s*[:：]|店铺选品|榜单选品)/.test(txt)) return txt;
-    }
-    if (Date.now() >= end) return best;
-    await new Promise((r) => setTimeout(r, 1200));
-  }
-}
 
 /** 面板字段值清洗: 值尾部混入的下一个字段名一律切掉
  *  实测脏值: weight="0.44 pounds ( 199.99 g) color ： B size ： normal"

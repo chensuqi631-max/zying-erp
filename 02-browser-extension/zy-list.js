@@ -126,16 +126,6 @@
 
   /* ---------- 缓存 ---------- */
   var TTL = 10 * 60 * 1000;
-  function cacheKey(a) { return 'zyl3_' + siteOf() + '_' + a; }
-  function hasAnyBg(v) {
-    if (!v) return false;
-    if (v.bg && v.bg.status && v.bg.status !== 'ERROR') return true;
-    var bs = v.bgSites || {};
-    for (var k in bs) { if (bs[k] && bs[k].status && bs[k].status !== 'ERROR') return true; }
-    var mx = v.siteMatrix || {};
-    for (var s in mx) { if (mx[s] && mx[s].bg && mx[s].bg !== 'ERROR') return true; }
-    return false;
-  }
   /* ★ 2026-12-12 面板基础数据全部实时获取，不再读写 sessionStorage 本地缓存 */
   function cacheGet() { return null; }
   function cacheSet() {}

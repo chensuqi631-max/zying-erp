@@ -126,15 +126,6 @@ function splitFrames(buf) {
   }
   return out;
 }
-function balanced(text, from) {
-  let d = 0, s = -1;
-  for (let i = from; i < text.length; i++) {
-    const c = text[i];
-    if (c === '{') { if (d === 0) s = i; d++; }
-    else if (c === '}') { d--; if (d === 0 && s >= 0) return { s: text.slice(s, i + 1), end: i + 1 }; }
-  }
-  return null;
-}
 function looseJson(s) {
   const fixed = s
     .replace(/([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":')
