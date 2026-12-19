@@ -15372,7 +15372,7 @@ const opHandler = (req, res) => {
           const reply = (code, obj) => { try { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); } catch (eR) {} };
           const scriptPath = 'D:\\智赢erp\\apkstart\\pdd-wx-hotkey.ps1';
           const act = String(url.searchParams.get('action') || 'status');
-          const psCmd = "(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pdd-wx-hotkey' } | Measure-Object).Count";
+          const psCmd = "(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pdd-wx-hotkey\.ps1' -and $_.ProcessId -ne $PID } | Measure-Object).Count";
           cp.execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { timeout: 15000, windowsHide: true }, (err, so) => {
             const cnt = parseInt(String(so || '').trim(), 10) || 0;
             let payload = { ok: true, running: cnt > 0 };
@@ -15380,9 +15380,9 @@ const opHandler = (req, res) => {
               if (act === 'start') {
                 if (!fs.existsSync(scriptPath)) payload = { ok: false, error: '找不到热键脚本: ' + scriptPath };
                 else if (cnt > 0) payload = { ok: true, running: true, message: '热键已在运行（Ctrl+Alt+A）' };
-                else { const child = cp.spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], { detached: true, stdio: 'ignore', windowsHide: true }); child.unref(); payload = { ok: true, running: true, message: '已启动热键监听（Ctrl+Alt+A）' }; }
+                else { cp.execFile('powershell.exe', ['-NoProfile', '-Command', "Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','" + scriptPath + "' -WindowStyle Hidden"], { timeout: 15000, windowsHide: true }, () => {}); payload = { ok: true, running: true, message: '已启动热键监听（Ctrl+Alt+A）' }; }
               } else if (act === 'stop') {
-                const killCmd = "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pdd-wx-hotkey' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+                const killCmd = "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'pdd-wx-hotkey\.ps1' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
                 cp.execFile('powershell.exe', ['-NoProfile', '-Command', killCmd], { timeout: 15000, windowsHide: true }, () => { try { reply(200, { ok: true, running: false, message: '已停止热键监听' }); } catch (e2) {} });
                 return;
               }
