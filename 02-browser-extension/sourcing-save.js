@@ -154,6 +154,16 @@
     out.price = grabPrice();
     out.model = grabModel();
     out.freight = parseFreight(document.body ? document.body.innerText : '');
+    /* ★ 2026-12-19 淘宝：数量取详情页「数量」步进器（countValue--xxx 输入框）里的最终数量；价格 = 当前选中 SKU 显示价；运费取页面快递/运费文案 */
+    if (platform() === '淘宝') {
+      try {
+        var qInp = document.querySelector('input[class*="countValue"]');
+        if (qInp) {
+          var qv = parseInt(String(qInp.value || '').trim(), 10);
+          if (qv > 0) out.qty = String(qv);
+        }
+      } catch (eq) {}
+    }
     /* ★ 2026-12-19 1688 规格列表页：以「我选的型号 / 已选N款N件 / 商品金额 / 另需运费」为准 */
     if (platform() === '1688') {
       try {
