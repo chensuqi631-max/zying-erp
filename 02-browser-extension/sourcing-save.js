@@ -25,8 +25,44 @@
   function pickText(sel) {
     try { var el = document.querySelector(sel); return el ? String(el.innerText || el.textContent || '').trim() : ''; } catch (e) { return ''; }
   }
+  /* ★ 2026-12-19 已选型号/规格：淘宝/天猫新版 (.valueItem--xx.isSelected--xx)、1688 (.sku-filter-button.active)，通用兜底 */
+  function grabModel() {
+    var out = [];
+    function add(t) {
+      t = String(t || '').replace(/\s+/g, ' ').trim();
+      if (t && t.length <= 40 && out.indexOf(t) < 0) out.push(t);
+    }
+    try {
+      var vels = document.querySelectorAll('[class*="valueItem"]');
+      for (var i = 0; i < vels.length; i++) { if (/isSelected/i.test(String(vels[i].className || ''))) add(vels[i].textContent); }
+    } catch (e1) {}
+    try {
+      var fels = document.querySelectorAll('.sku-filter-button.active, [class*="sku-filter-button"][class*="active"]');
+      for (var j = 0; j < fels.length; j++) add(fels[j].textContent);
+    } catch (e2) {}
+    if (!out.length) {
+      var sels = ['[class*="sku"] [class*="selected"]', '[class*="sku"] [class*="active"]', '[class*="skuItem"] [class*="selected"]', '[class*="sku-item"] [class*="selected"]', '.sku-item-name.selected', '[class*="Sku"] [class*="selected"]', '[class*="sku"] [class*="isSelected"]'];
+      for (var k = 0; k < sels.length && !out.length; k++) {
+        try {
+          var els = document.querySelectorAll(sels[k]);
+          for (var m = 0; m < els.length && out.length < 3; m++) add(els[m].textContent);
+        } catch (e3) {}
+      }
+    }
+    return out.slice(0, 3).join(' / ');
+  }
+  /* ★ 2026-12-19 运费：1688「运费¥8起」/ 淘宝「快递: 免运费」等，取不到就留空让用户填 */
+  function parseFreight(body) {
+    var b = String(body || '');
+    var m1 = b.match(/(?:运费|快递费|物流费)\s*[：:]?\s*[¥￥]\s*(\d+(?:\.\d+)?)/);
+    if (m1) return m1[1];
+    if (/(?:快递|物流)\s*[：:]\s*免运费/.test(b)) return '0';
+    if (/(?:运费|快递费|物流费)\s*[：:]\s*0(?:\.0+)?\s*元?/.test(b)) return '0';
+    if (/(?:^|\s)包邮(?:\s|$)/.test(b.slice(0, 3000))) return '0';
+    return '';
+  }
   function grab() {
-    var out = { title: '', price: '', image: '', model: '' };
+    var out = { title: '', price: '', image: '', model: '', freight: '' };
     var ogt = document.querySelector('meta[property="og:title"]');
     var ogi = document.querySelector('meta[property="og:image"]');
     var t = pickText('h1') || (ogt && ogt.getAttribute('content')) || document.title || '';
@@ -41,16 +77,8 @@
       var m = txt.match(/[¥￥]?\s*\d+(?:\.\d+)?(?:\s*[-~]\s*[¥￥]?\s*\d+(?:\.\d+)?)?/);
       if (m && m[0].trim()) { out.price = m[0].replace(/\s+/g, ' ').trim(); break; }
     }
-    /* 已选型号/规格文本（尽力而为，取不到就留空让用户填） */
-    var sku = [];
-    try {
-      var sel = document.querySelectorAll('[class*="sku"] [class*="selected"], [class*="sku"] [class*="active"], [class*="Sku"] [class*="selected"], [class*="skuItem"][class*="selected"]');
-      for (var k = 0; k < sel.length && sku.length < 3; k++) {
-        var tx = String(sel[k].innerText || sel[k].textContent || '').replace(/\s+/g, ' ').trim();
-        if (tx && tx.length <= 40 && sku.indexOf(tx) < 0) sku.push(tx);
-      }
-    } catch (e) {}
-    out.model = sku.join(' / ');
+    out.model = grabModel();
+    out.freight = parseFreight(document.body ? document.body.innerText : '');
     return out;
   }
 
@@ -104,13 +132,14 @@
     }
     p.innerHTML =
       '<div style="display:flex;align-items:center;margin-bottom:8px"><b style="font-size:13.5px">🛒 加入搞薯条货源车</b>'
-      + '<span style="margin-left:auto;cursor:pointer;color:#888;padding:0 4px" id="' + PANEL_ID + '_x">✕</span></div>'
+      + '<span style="margin-left:auto;cursor:pointer;color:#7aa2ff;padding:0 6px" id="' + PANEL_ID + '_re" title="重新读取页面上的型号/价格/运费">⟳ 重读</span>'
+      + '<span style="cursor:pointer;color:#888;padding:0 4px" id="' + PANEL_ID + '_x">✕</span></div>'
       + field('平台', 'plat', platform(), '')
       + field('标题', 'title', info.title, '货源标题')
-      + field('型号/规格', 'model', info.model, '如 A款-黑色 / 30x40cm')
+      + field('型号/规格', 'model', info.model, '未读到可手填：如 A款-黑色 / 30x40cm')
       + field('价格', 'price', info.price, '如 ¥35-42')
       + field('数量', 'qty', '1', '1')
-      + field('运费¥', 'ship', '', '0')
+      + field('运费¥', 'ship', info.freight, '未读到可手填，如 8')
       + field('备注', 'note', '', '时效/起订量/账期…')
       + field('关联ASIN', 'asin', '', '可选：对应 Amazon 商品 ASIN')
       + '<div id="' + PANEL_ID + '_asin_hint" style="color:#8a8f98;font-size:11px;margin:-2px 0 6px 80px"></div>'
@@ -120,6 +149,32 @@
       + '<button id="' + PANEL_ID + '_save" style="background:#2f6feb;border:1px solid #2f6feb;border-radius:7px;color:#fff;padding:5px 14px;cursor:pointer;font-weight:600">🛒 加入货源车</button>'
       + '</div>';
     document.body.appendChild(p);
+    /* ★ 2026-12-19 面板开着时，用户切换 SKU / 改数量导致价格·型号·运费变化 → 自动跟随刷新（用户手改过的字段不动） */
+    var lastAuto = { model: info.model || '', price: info.price || '', freight: info.freight || '' };
+    var reTick = 0;
+    var reTimer = setInterval(function () {
+      if (!document.getElementById(PANEL_ID)) { clearInterval(reTimer); return; }
+      if (++reTick % 2) return;
+      var g2 = grab();
+      var pairs = [['model', 'model'], ['price', 'price'], ['ship', 'freight']];
+      for (var pi = 0; pi < pairs.length; pi++) {
+        var fid = pairs[pi][0], key = pairs[pi][1];
+        var el = document.getElementById(PANEL_ID + '_' + fid);
+        if (!el) continue;
+        var cur = String(el.value || '').trim();
+        var la = String(lastAuto[key] || '').trim();
+        var nv = String(g2[key] || '').trim();
+        if ((cur === '' || cur === la) && nv && nv !== cur) el.value = nv;
+        lastAuto[key] = nv;
+      }
+    }, 600);
+    p.querySelector('#' + PANEL_ID + '_re').onclick = function () {
+      var g3 = grab();
+      function setv(id, val) { var el = document.getElementById(PANEL_ID + '_' + id); if (el != null && val) el.value = val; }
+      setv('model', g3.model); setv('price', g3.price); setv('ship', g3.freight);
+      lastAuto = { model: g3.model || '', price: g3.price || '', freight: g3.freight || '' };
+      toast('⟳ 已重新读取页面上的型号/价格/运费', '#2f6feb');
+    };
     p.querySelector('#' + PANEL_ID + '_x').onclick = closePanel;
     p.querySelector('#' + PANEL_ID + '_cancel').onclick = closePanel;
     p.querySelector('#' + PANEL_ID + '_save').onclick = function () {
