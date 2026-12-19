@@ -37,7 +37,7 @@ Write-Host ("已选规格: " + $spec)
 Write-Host ("价格: " + $price)
 Write-Host ("数量: " + $qty)
 if(-not $price -and -not $spec){ Write-Host '没解析到价格/规格' -ForegroundColor Red; exit 3 }
-$item = [ordered]@{ platform='拼多多'; title=$title; model=$spec; priceRaw=$price; qty=([int]($qty)); url=''; note='微信拼多多小程序·热键抓取'; source='拼多多小程序' }
+$item = [ordered]@{ platform='拼多多'; title=$title; model=$spec; priceRaw=$price; qty=([int]($(if($qty){$qty}else{'1'}))); url=''; note='微信拼多多小程序·热键抓取'; source='拼多多小程序' }
 if($DryRun){ $item | ConvertTo-Json -Depth 3; exit 0 }
 $body = @{ item = $item } | ConvertTo-Json -Depth 4
 try { $r = Invoke-RestMethod -Uri ($ApiBase + '/api/sourcing/cart/add') -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 15; Write-Host ('已加入货源车: ' + ($r.ok)) ; Write-Host ($r | ConvertTo-Json -Depth 3 -Compress) } catch { Write-Host ('加入货源车失败: ' + $_.Exception.Message) -ForegroundColor Red; exit 4 }
