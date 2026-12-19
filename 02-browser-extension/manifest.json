@@ -113,7 +113,8 @@
         "https://*.pinduoduo.com/*"
       ],
       "js": [
-        "img-search-helper.js"
+        "img-search-helper.js",
+        "sourcing-save.js"
       ],
       "run_at": "document_idle"
     }

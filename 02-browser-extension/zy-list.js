@@ -335,6 +335,8 @@
       lnk.addEventListener('click', function (ev) {
         var plat = lnk.getAttribute('data-img-search');
         if (!meta.img) return;
+        /* ★ 2026-12-19 记住从哪个 ASIN 点出去找货 → 平台详情页「加入货源车」自动带关联 ASIN */
+        try { chrome.storage.local.set({ lastSourcingAsin: asin || '', lastSourcingSite: siteOf() || '', lastSourcingTitle: String(meta.title || '').slice(0, 80), lastSourcingAt: Date.now() }); } catch (eLS) {}
         /* ★ 2026-12-19 淘宝/Amazon 的 href 已是带主图 URL → 直接打开图搜结果页（淘宝用 imgSearchUrl，打开即已按图搜索）；
            1688（alibaba）与拼多多网页无可用 URL 图搜 → 走 background IMAGE_SEARCH 自动上传/填图 */
         if (plat !== 'pdd' && plat !== 'alibaba') return;

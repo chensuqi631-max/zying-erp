@@ -253,6 +253,8 @@ try {
     view: 'main', setD: null, setChs: null, setRates: null,
     collapsed: true,   /* ★ 2026-11-21 需求：进入商品页默认收起为圆球 */
     busy: false,
+    /* ★ 2026-12-19 货源车：本商品货源 / 全部货源（面板「🛒 货源」入口） */
+    cartItems: null, cartItemsAll: null, cartOpen: false, cartAll: false,
   };
   /* ★ 2026-11-23 每个填空框独立锁定（重量/采购/利润率/税率/汇率/±/承受价/初始价） */
   function fieldLockOf(asin, f) {
@@ -322,6 +324,8 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
       var p2 = S.product || {};
       var img = p2.image || p2.mainImage || '';
       var kw = String(p2.title || '').slice(0, 60);
+      /* ★ 2026-12-19 记住是从哪个 Amazon 商品点出去找货的 → 淘宝/1688 详情页「加入货源车」会自动带上关联 ASIN */
+      try { chrome.storage.local.set({ lastSourcingAsin: S.asin || '', lastSourcingSite: S.site || '', lastSourcingTitle: String(p2.title || '').slice(0, 80), lastSourcingAt: Date.now() }); } catch (eLS) {}
       if (plat === 'taobao') {
         if (!img) { try { ft.textContent = '该商品无主图，无法以图搜图'; } catch (e3) {} return; }
         /* ★ 2026-12-19 淘宝网页图搜参数是 imgSearchUrl（旧的 tab=imageSearch&imgUrl= 会被改写成文本搜索） */
@@ -356,6 +360,24 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
       } catch (e5) { try { ft.textContent = '找货失败: ' + e5.message; } catch (e6) {} }
     }, true);
   } catch (eFS) {}
+
+  /* ★ 2026-12-19 货源车面板操作：展开/收起、看全部/本商品、刷新、删除 */
+  try {
+    root.addEventListener('click', function (e) {
+      var el = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
+      if (!el) return;
+      var act = el.getAttribute('data-act');
+      if (act === 'cart-toggle') { e.preventDefault(); e.stopPropagation(); S.cartOpen = !S.cartOpen; if (S.cartOpen) loadCart(); else render(); }
+      else if (act === 'cart-toggle-all') { e.preventDefault(); e.stopPropagation(); S.cartAll = !S.cartAll; render(); }
+      else if (act === 'cart-refresh') { e.preventDefault(); e.stopPropagation(); loadCart(); }
+      else if (act === 'cart-del') {
+        e.preventDefault(); e.stopPropagation();
+        var cid = el.getAttribute('data-id');
+        if (!cid) return;
+        erp('POST', '/api/sourcing/cart/delete', { id: cid }).then(function () { loadCart(); }).catch(function () {});
+      }
+    }, true);
+  } catch (eCart) {}
 
   /* ★ 2026-11-23 收到 popup/background 消息 → 打开面板内置设置 */
   try {
@@ -440,6 +462,19 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     } catch (e) { }
   }
 
+  /* ★ 2026-12-19 货源车：本商品货源（/api/sourcing/cart?asin=）与全部货源 */
+  function loadCart() {
+    if (!S.asin) { S.cartItems = []; S.cartItemsAll = []; return; }
+    erp('GET', '/api/sourcing/cart?asin=' + encodeURIComponent(S.asin)).then(function (j) {
+      S.cartItems = (j && j.items) || [];
+      render();
+    }).catch(function () {});
+    erp('GET', '/api/sourcing/cart').then(function (j) {
+      S.cartItemsAll = (j && j.items) || [];
+      render();
+    }).catch(function () {});
+  }
+
   function loadAll(manual) {
     if (S.busy) return;
     S.busy = true;
@@ -491,6 +526,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
         }
       } catch (eDom) {}
       S.product = prod;
+      loadCart();
       S.price = num(prod.price);
       if (prod.weight != null && isFinite(Number(prod.weight)) && Number(prod.weight) > 0 && !S.weightG) {
         S.weightG = Math.round(Number(prod.weight));
@@ -1692,10 +1728,39 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="taobao" title="用本商品主图去淘宝以图搜同款">找货-淘宝</a>'
       + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="pdd" title="用本商品主图去拼多多以图搜同款">找货-拼多多</a>'
       + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="1688" title="用本商品主图去 1688 以图搜同款">找货-1688</a>'
+      /* ★ 2026-12-19 货源入口：显示该商品的货源车条目（淘宝/1688 详情页「加入货源车」保存的，或右侧找货加入的） */
+      + '<a class="note" style="color:#ffd166;cursor:pointer;margin-left:auto" data-act="cart-toggle" title="显示/隐藏该商品的货源（货源车）">🛒 货源 (' + ((S.cartItems || []).length) + ')</a>'
       + '</div>';
     html += '</div></div>';
     html += '</div>';
     }   /* end if (prod && prod.ok) */
+
+    /* ★ 2026-12-19 货源车列表（点链接行 🛒 货源 展开）：本商品货源 / 全部货源 */
+    if (S.cartOpen) {
+      var cartList = (S.cartAll ? (S.cartItemsAll || []) : (S.cartItems || []));
+      html += '<div class="sec"><h4>🛒 货源车 · ' + (S.cartAll ? '全部' : '本商品') + ' (' + cartList.length + ')'
+        + '<span class="note" style="margin-left:8px;cursor:pointer;color:#7aa2ff" data-act="cart-toggle-all">' + (S.cartAll ? '只看本商品' : '看全部货源') + '</span>'
+        + '<span class="note" style="margin-left:8px;cursor:pointer;color:#7aa2ff" data-act="cart-refresh">⟳ 刷新</span></h4>';
+      if (!cartList.length) {
+        html += '<div class="note">暂无货源 —— 在淘宝 / 1688 商品详情页点「🛒 加入货源车」保存；或点上方「找货-淘宝 / 1688」找到后加入。</div>';
+      } else {
+        cartList.forEach(function (g) {
+          html += '<div class="row" style="gap:6px;border-top:1px dashed #262a31;padding-top:3px;margin-top:3px;flex-wrap:wrap;align-items:center">'
+            + '<b class="note" style="color:#ffd166;font-size:11px">' + esc(g.platform || '—') + '</b>'
+            + '<span style="font-size:11px">' + esc(String(g.title || g.url || '').slice(0, 44)) + '</span>'
+            + (g.model ? '<span class="note">型号:' + esc(g.model) + '</span>' : '')
+            + (g.priceRaw ? '<b style="font-size:11px">' + esc(g.priceRaw) + '</b>' : '')
+            + '<span class="note">×' + esc(String(g.qty != null ? g.qty : 1)) + '</span>'
+            + (g.shipFee != null ? '<span class="note">运费¥' + esc(String(g.shipFee)) + '</span>' : '')
+            + (g.note ? '<span class="note" title="' + esc(g.note) + '">' + esc(String(g.note).slice(0, 20)) + '</span>' : '')
+            + (g.asin && S.cartAll ? '<span class="note">→' + esc(g.asin) + '</span>' : '')
+            + (g.url ? '<a class="note" style="color:#7aa2ff" target="_blank" href="' + esc(g.url) + '">打开 ↗</a>' : '')
+            + '<a class="note" style="color:#e06c72;cursor:pointer" data-act="cart-del" data-id="' + esc(g.id || '') + '">✕</a>'
+            + '</div>';
+        });
+      }
+      html += '</div>';
+    }
 
     /* ② 横排表格：多选+ASIN → 初始价 → 重量 → 运费 → 采购价 → 利润率 → 到手 → 汇率 → 承受价 → ± → 原价(红删) / 现价(绿) */
     var sym = curSym(S.site);

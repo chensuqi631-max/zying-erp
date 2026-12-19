@@ -16380,8 +16380,10 @@ const opHandler = (req, res) => {
       if (p === '/api/sourcing/cart' && req.method === 'GET') {
         const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
         const plat = String(url.searchParams.get('platform') || '').trim();
+        const asinF = String(url.searchParams.get('asin') || '').trim().toUpperCase();
         let out = __cartAllItems();
         if (plat) out = out.filter((x) => String(x.platform || '') === plat);
+        if (asinF) out = out.filter((x) => String(x.asin || '').toUpperCase() === asinF);
         if (q) out = out.filter((x) => [x.title, x.model, x.note, x.url, x.asin, x.productTitle, x.supplier, x.source].join(' ').toLowerCase().indexOf(q) >= 0);
         return send(200, { ok: true, total: out.length, items: out.slice(0, 2000) });
       }

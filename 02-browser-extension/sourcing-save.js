@@ -1,0 +1,181 @@
+// 搞薯条 · 平台商品详情页「🛒 加入货源车」按钮（淘宝 / 天猫 / 1688 / 拼多多）
+// 用途：从 Amazon 商品页点「找货-淘宝/1688/拼多多」跳到平台后，在货源商品详情页点按钮，
+//       把 链接 / 标题 / 型号规格 / 价格 / 数量 / 运费 / 备注 保存到 ERP 货源车（SQLite），
+//       并自动带上刚才那个 Amazon 商品的 ASIN（关联），可在 Amazon 商品页搞薯条面板「🛒 货源」里查看。
+(function () {
+  'use strict';
+  if (window.__ZY_SRC_SAVE__) return;
+  window.__ZY_SRC_SAVE__ = true;
+
+  function host() { return location.hostname || ''; }
+  function platform() {
+    var h = host();
+    if (/1688\.com$|alibaba\.com$/i.test(h)) return '1688';
+    if (/taobao\.com$|tmall\.com$/i.test(h)) return '淘宝';
+    if (/yangkeduo\.com$|pinduoduo\.com$/i.test(h)) return '拼多多';
+    return '';
+  }
+  function isDetailPage() {
+    var h = host(), path = location.pathname || '', search = location.search || '';
+    if (/1688\.com$/i.test(h)) return /^detail\./i.test(h) || /\/offer\/\d+\.html/i.test(path);
+    if (/taobao\.com$|tmall\.com$/i.test(h)) return /^item\./i.test(h) || /^detail\./i.test(h) || /\/item\.htm/i.test(path);
+    if (/yangkeduo\.com$|pinduoduo\.com$/i.test(h)) return /goods2?\.html/i.test(path);
+    return false;
+  }
+  function pickText(sel) {
+    try { var el = document.querySelector(sel); return el ? String(el.innerText || el.textContent || '').trim() : ''; } catch (e) { return ''; }
+  }
+  function grab() {
+    var out = { title: '', price: '', image: '', model: '' };
+    var ogt = document.querySelector('meta[property="og:title"]');
+    var ogi = document.querySelector('meta[property="og:image"]');
+    var t = pickText('h1') || (ogt && ogt.getAttribute('content')) || document.title || '';
+    out.title = String(t).replace(/\s+/g, ' ').trim().slice(0, 120);
+    var imgEl = document.querySelector('#J_ImgBooth, img[class*="preview"], img[class*="main"], img[class*="goods-img"], img[class*="mainPic"]');
+    out.image = (ogi && ogi.getAttribute('content')) || (imgEl && (imgEl.currentSrc || imgEl.src)) || '';
+    /* 价格：平台 DOM 各不相同，按常见选择器依次尝试，取第一个像价格的文本 */
+    var priceSels = ['.price-text', '[class*="priceText"]', '[class*="Price--priceText"]', '.tb-rmb-num', '.price-current', '#J_StrPrice', '.price', '[class*="price"]'];
+    for (var i = 0; i < priceSels.length; i++) {
+      var txt = pickText(priceSels[i]);
+      if (!txt) continue;
+      var m = txt.match(/[¥￥]?\s*\d+(?:\.\d+)?(?:\s*[-~]\s*[¥￥]?\s*\d+(?:\.\d+)?)?/);
+      if (m && m[0].trim()) { out.price = m[0].replace(/\s+/g, ' ').trim(); break; }
+    }
+    /* 已选型号/规格文本（尽力而为，取不到就留空让用户填） */
+    var sku = [];
+    try {
+      var sel = document.querySelectorAll('[class*="sku"] [class*="selected"], [class*="sku"] [class*="active"], [class*="Sku"] [class*="selected"], [class*="skuItem"][class*="selected"]');
+      for (var k = 0; k < sel.length && sku.length < 3; k++) {
+        var tx = String(sel[k].innerText || sel[k].textContent || '').replace(/\s+/g, ' ').trim();
+        if (tx && tx.length <= 40 && sku.indexOf(tx) < 0) sku.push(tx);
+      }
+    } catch (e) {}
+    out.model = sku.join(' / ');
+    return out;
+  }
+
+  function toast(text, color) {
+    try {
+      var el = document.getElementById('__zy_src_toast');
+      if (!el) {
+        el = document.createElement('div'); el.id = '__zy_src_toast';
+        el.style.cssText = 'position:fixed;right:18px;bottom:150px;z-index:2147483647;padding:9px 14px;border-radius:8px;color:#fff;font:13px/1.4 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.3);transition:opacity .25s';
+        document.body.appendChild(el);
+      }
+      el.style.background = color || '#2f6feb';
+      el.style.opacity = '1';
+      el.textContent = text;
+      clearTimeout(el.__t);
+      el.__t = setTimeout(function () { el.style.opacity = '0'; }, 3200);
+    } catch (e) {}
+  }
+
+  var PANEL_ID = '__zy_src_panel';
+  function closePanel() { var p = document.getElementById(PANEL_ID); if (p) p.remove(); }
+
+  function openPanel() {
+    if (document.getElementById(PANEL_ID)) { closePanel(); return; }
+    var info = grab();
+    var st = { lastSourcingAsin: '', lastSourcingTitle: '' };
+    try {
+      chrome.storage.local.get(['lastSourcingAsin', 'lastSourcingSite', 'lastSourcingTitle', 'lastSourcingAt'], function (res) {
+        if (res && res.lastSourcingAsin && Date.now() - (res.lastSourcingAt || 0) < 1000 * 60 * 60 * 3) {
+          st.lastSourcingAsin = res.lastSourcingAsin;
+          st.lastSourcingTitle = res.lastSourcingTitle || '';
+          var el = document.getElementById(PANEL_ID + '_asin');
+          if (el && !el.value) {
+            el.value = st.lastSourcingAsin;
+            el.title = '来自 Amazon 商品: ' + st.lastSourcingTitle;
+          }
+          var hint = document.getElementById(PANEL_ID + '_asin_hint');
+          if (hint) hint.textContent = st.lastSourcingTitle ? ('（来自商品：' + st.lastSourcingTitle.slice(0, 40) + '）') : '';
+        }
+      });
+    } catch (e) {}
+
+    var p = document.createElement('div');
+    p.id = PANEL_ID;
+    p.style.cssText = 'position:fixed;right:18px;bottom:150px;z-index:2147483646;width:348px;max-width:92vw;background:#17171c;border:1px solid #3a3a44;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.5);color:#ddd;font:12.5px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;padding:12px';
+    function field(label, id, val, ph) {
+      return '<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">'
+        + '<span style="width:74px;flex:none;color:#9aa0a8;font-size:12px">' + label + '</span>'
+        + '<input id="' + PANEL_ID + '_' + id + '" value="' + String(val == null ? '' : val).replace(/"/g, '&quot;') + '" placeholder="' + String(ph || '') + '" style="flex:1;min-width:0;background:#0f1014;border:1px solid #33343c;border-radius:6px;color:#e6e6e6;padding:4px 7px;font-size:12.5px">'
+        + '</div>';
+    }
+    p.innerHTML =
+      '<div style="display:flex;align-items:center;margin-bottom:8px"><b style="font-size:13.5px">🛒 加入搞薯条货源车</b>'
+      + '<span style="margin-left:auto;cursor:pointer;color:#888;padding:0 4px" id="' + PANEL_ID + '_x">✕</span></div>'
+      + field('平台', 'plat', platform(), '')
+      + field('标题', 'title', info.title, '货源标题')
+      + field('型号/规格', 'model', info.model, '如 A款-黑色 / 30x40cm')
+      + field('价格', 'price', info.price, '如 ¥35-42')
+      + field('数量', 'qty', '1', '1')
+      + field('运费¥', 'ship', '', '0')
+      + field('备注', 'note', '', '时效/起订量/账期…')
+      + field('关联ASIN', 'asin', '', '可选：对应 Amazon 商品 ASIN')
+      + '<div id="' + PANEL_ID + '_asin_hint" style="color:#8a8f98;font-size:11px;margin:-2px 0 6px 80px"></div>'
+      + '<div style="color:#8a8f98;font-size:11px;word-break:break-all;margin-bottom:8px">链接：' + location.href.slice(0, 120) + '</div>'
+      + '<div style="display:flex;gap:8px;justify-content:flex-end">'
+      + '<button id="' + PANEL_ID + '_cancel" style="background:#22232a;border:1px solid #3a3a44;border-radius:7px;color:#ccc;padding:5px 12px;cursor:pointer">取消</button>'
+      + '<button id="' + PANEL_ID + '_save" style="background:#2f6feb;border:1px solid #2f6feb;border-radius:7px;color:#fff;padding:5px 14px;cursor:pointer;font-weight:600">🛒 加入货源车</button>'
+      + '</div>';
+    document.body.appendChild(p);
+    p.querySelector('#' + PANEL_ID + '_x').onclick = closePanel;
+    p.querySelector('#' + PANEL_ID + '_cancel').onclick = closePanel;
+    p.querySelector('#' + PANEL_ID + '_save').onclick = function () {
+      function v(id) { var el = document.getElementById(PANEL_ID + '_' + id); return el ? el.value.trim() : ''; }
+      var item = {
+        platform: v('plat') || platform(),
+        url: location.href.split('#')[0],
+        title: v('title') || info.title,
+        model: v('model'),
+        priceRaw: v('price'),
+        qty: Number(v('qty')) || 1,
+        shipFee: v('ship') === '' ? null : Number(v('ship')),
+        note: v('note'),
+        img: info.image || '',
+        asin: v('asin') ? v('asin').toUpperCase() : '',
+        source: platform() + '详情页',
+      };
+      var btn = document.getElementById(PANEL_ID + '_save');
+      btn.disabled = true; btn.textContent = '保存中…';
+      try {
+        chrome.runtime.sendMessage({ type: 'ZY_API', method: 'POST', path: '/api/sourcing/cart/add', body: { item: item } }, function (res) {
+          btn.disabled = false; btn.textContent = '🛒 加入货源车';
+          if (res && res.ok && res.item) {
+            toast('✔ 已加入货源车' + (res.item.model ? ' · ' + res.item.model : '') + (res.item.asin ? ' · →' + res.item.asin : ''), '#237804');
+            closePanel();
+          } else {
+            toast('✗ 保存失败: ' + ((res && res.error) || 'ERP 未响应'), '#c0392b');
+          }
+        });
+      } catch (e) { btn.disabled = false; btn.textContent = '🛒 加入货源车'; toast('✗ 保存失败: ' + e.message, '#c0392b'); }
+    };
+  }
+
+  function ensureBtn() {
+    if (document.getElementById('__zy_src_btn')) return;
+    var b = document.createElement('div');
+    b.id = '__zy_src_btn';
+    b.textContent = '🛒 加入货源车';
+    b.title = '把这个货源（链接/型号/价格/数量/运费）保存到搞薯条货源车';
+    b.style.cssText = 'position:fixed;right:18px;bottom:96px;z-index:2147483646;background:#2f6feb;color:#fff;padding:9px 14px;border-radius:22px;font:13px/1.2 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.35);user-select:none';
+    b.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); openPanel(); });
+    document.body.appendChild(b);
+  }
+
+  var lastHref = location.href;
+  function tick() {
+    if (!platform() || !isDetailPage()) {
+      var bb = document.getElementById('__zy_src_btn'); if (bb) bb.remove();
+      closePanel();
+      return;
+    }
+    ensureBtn();
+  }
+  tick();
+  try {
+    setInterval(function () { if (location.href !== lastHref) { lastHref = location.href; closePanel(); } tick(); }, 1200);
+    document.addEventListener('DOMContentLoaded', tick);
+  } catch (e) {}
+})();

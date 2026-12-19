@@ -2275,6 +2275,22 @@ function openExternal(url, title) {      if (!url) return;
       const [gBusy, setGBusy] = React.useState(false);
       // 货源
       const [goods, setGoods] = React.useState(Array.isArray(p.sourceGoods) ? p.sourceGoods.slice() : []);
+      /* ★ 2026-12-19 独立货源车条目：在淘宝/1688/拼多多 商品详情页「🛒 加入货源车」保存、并关联本 ASIN 的货源 */
+      const [cartGoods, setCartGoods] = React.useState([]);
+      const loadCartGoods = function () {
+        return api('/api/sourcing/cart?asin=' + encodeURIComponent(p.asin), 'GET', null).then(function (r) {
+          const j = (r && r.json) || {};
+          setCartGoods((j.items || []).filter(function (x) { return x.origin === 'cart'; }));
+          return j;
+        }).catch(function () { return null; });
+      };
+      const cartPatch = function (g, patch) {
+        api('/api/sourcing/cart/update', 'POST', { id: g.id, patch: patch }).then(function () { loadCartGoods(); }).catch(function (e) { notify('✗ 保存失败: ' + String(e && e.message || e)); });
+      };
+      const cartDelG = function (g) {
+        api('/api/sourcing/cart/delete', 'POST', { id: g.id }).then(function () { loadCartGoods(); }).catch(function () {});
+      };
+      React.useEffect(function () { loadCartGoods(); }, []);
       const [gPlat, setGPlat] = React.useState('1688');
       const [gUrl, setGUrl] = React.useState('');
       const [fetchBusy, setFetchBusy] = React.useState(false);
@@ -2806,9 +2822,22 @@ h('div', { className: 'zyp-card' },
         })(),
         // ===== 货源车（购物车式货源记录）=====
         h('div', { className: 'zyp-card' },
-          h('div', { className: 'zyp-h' }, '🛒 货源车 (' + goods.length + ')'),
+          h('div', { className: 'zyp-h' }, '🛒 货源车 (' + (goods.length + cartGoods.length) + ')'),
           (function () {
-            if (!goods.length) return h('div', { className: 'zyp-note' }, '货源车是空的 — 用上方「找货源」图搜，或粘贴 1688/淘宝/拼多多 货源链接加入。');
+            /* ★ 2026-12-19 淘宝/1688 详情页「加入货源车」保存的独立条目（关联到本 ASIN） */
+            const cartRows = cartGoods.map(function (g, i) {
+              return h('div', { key: g.id || ('c' + i), style: { display: 'flex', gap: 6, alignItems: 'center', padding: '5px 0', borderBottom: '1px dashed #26262c', fontSize: 12, flexWrap: 'wrap' } },
+                h('span', { className: 'zyp-badge zyp-bz' }, g.platform || '其他'),
+                h('span', { style: { flex: 1, minWidth: 140, cursor: 'pointer', wordBreak: 'break-word' }, title: g.title || g.url, onClick: function () { if (g.url) openExternal(g.url, String(g.title || '货源').slice(0, 40)); } }, String(g.title || g.url || '').slice(0, 70)),
+                h('input', { className: 'zyp-input', defaultValue: g.model || '', placeholder: '型号/规格', title: '型号/规格', style: { width: 96, padding: '0 4px' }, onBlur: function (e) { const v2 = e.target.value.trim(); if (v2 !== (g.model || '')) cartPatch(g, { model: v2 }); }, onKeyDown: onEnterBlur }),
+                h('input', { className: 'zyp-input', type: 'number', min: 1, defaultValue: String(g.qty != null ? g.qty : 1), title: '数量', style: { width: 44, padding: '0 3px' }, onBlur: function (e) { const v2 = Math.max(1, parseInt(e.target.value, 10) || 1); if (v2 !== Number(g.qty || 1)) cartPatch(g, { qty: v2 }); }, onKeyDown: onEnterBlur }),
+                h('input', { className: 'zyp-input', defaultValue: g.priceRaw || '', placeholder: '价格', title: '价格', style: { width: 78, padding: '0 4px' }, onBlur: function (e) { const v2 = e.target.value.trim(); if (v2 !== (g.priceRaw || '')) cartPatch(g, { priceRaw: v2 }); }, onKeyDown: onEnterBlur }),
+                h('input', { className: 'zyp-input', defaultValue: g.shipFee != null ? String(g.shipFee) : '', placeholder: '运费', title: '运费', style: { width: 46, padding: '0 3px' }, onBlur: function (e) { const v2 = e.target.value.trim(); if (v2 !== (g.shipFee != null ? String(g.shipFee) : '')) cartPatch(g, { shipFee: v2 === '' ? null : Number(v2) }); }, onKeyDown: onEnterBlur }),
+                h('input', { className: 'zyp-input', defaultValue: g.note || '', placeholder: '备注', title: '备注', style: { width: 110, padding: '0 4px' }, onBlur: function (e) { const v2 = e.target.value.trim(); if (v2 !== (g.note || '')) cartPatch(g, { note: v2 }); }, onKeyDown: onEnterBlur }),
+                g.url ? h('button', { className: 'zyp-btn', title: '打开货源页', onClick: function () { openExternal(g.url, '货源'); } }, '↗') : null,
+                h('button', { className: 'zyp-btn', onClick: function () { cartDelG(g); } }, '✕'));
+            });
+            if (!goods.length && !cartRows.length) return h('div', { className: 'zyp-note' }, '货源车是空的 — 用上方「找货源」图搜 / 去淘宝·1688 商品详情页点「🛒 加入货源车」，或粘贴货源链接加入。');
             const sorted = goods.slice().sort(function (a, b) {
               const w = function (x) { return x.role === 'primary' ? 0 : x.role === 'backup' ? 1 : 2; };
               return w(a) - w(b) || ((a.priceMin || 1e9) - (b.priceMin || 1e9));
@@ -2823,7 +2852,10 @@ h('div', { className: 'zyp-card' },
             headerKids.push(h('span', null, ' · 备选 ' + bkCount + ' 个 · 比价基准 '));
             headerKids.push(h('select', { className: 'zyp-input', value: gRatioBasis, onChange: function (e) { setGRatioBasis(e.target.value); }, style: { fontSize: 11, padding: '0 2px' } },
               h('option', { value: 'buybox' }, 'BuyBox 价'), h('option', { value: 'min' }, '最低跟卖价')));
-            return h('div', null, h('div', { className: 'zyp-note', style: { marginBottom: 4 } }, headerKids), sorted.map(renderGood));
+            return h('div', null, h('div', { className: 'zyp-note', style: { marginBottom: 4 } }, headerKids), sorted.map(renderGood),
+              cartRows.length ? h('div', { style: { marginTop: 6, paddingTop: 4, borderTop: '1px dashed #333' } },
+                h('div', { className: 'zyp-note', style: { marginBottom: 2, color: '#ffd166' } }, '📌 淘宝 / 1688 详情页「加入货源车」保存的货源 (' + cartRows.length + ')：型号 / 数量 / 价格 / 运费 / 备注 可改'),
+                cartRows) : null);
           })(),
           h('div', { style: { marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
             h('select', { className: 'zyp-input', value: gPlat, onChange: function (e) { setGPlat(e.target.value); }, title: '货源平台' }, ['1688', '淘宝', '拼多多', 'Amazon', 'Alibaba', '其他'].map(function (x) { return h('option', { key: x, value: x }, x); })),
