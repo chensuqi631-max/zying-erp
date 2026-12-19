@@ -15105,6 +15105,11 @@ function ensureGoodShape(g) {
   if (o.shipFee != null && o.shipFee !== '' && !isNaN(Number(o.shipFee))) o.shipFee = Number(o.shipFee);
   else o.shipFee = null;
   if (o.note == null) o.note = null;
+  /* ★ 2026-12-19 货源车字段：型号/规格 model、数量 qty、来源 source (1688图搜/淘宝图搜/拼多多/手动/抓取) */
+  o.model = String(o.model == null ? '' : o.model).trim();
+  if (o.qty == null || o.qty === '' || !isFinite(Number(o.qty)) || Number(o.qty) <= 0) o.qty = 1;
+  else o.qty = Math.min(9999, Math.floor(Number(o.qty)));
+  if (!o.source) o.source = null;
   o.urlKey = o.urlKey || goodUrlKey(o.url);
   o.id = o.id || ('G' + Math.abs(hashStr(o.urlKey || (o.title || '') + (o.addedAt || ''))).toString(36)).slice(0, 12);
   o.checkedAt = o.checkedAt || o.addedAt || null;
@@ -16293,6 +16298,12 @@ const opHandler = (req, res) => {
             priceMax: norm.priceMax != null ? norm.priceMax : old.priceMax,
             currency: norm.currency || old.currency, moq: norm.moq || old.moq,
             supplier: norm.supplier || old.supplier, img: norm.img || old.img,
+            /* ★ 2026-12-19 货源车字段：只有显式传了才覆盖旧值 */
+            model: (g.model != null && String(g.model).trim() !== '') ? String(g.model).trim() : old.model,
+            qty: (g.qty != null && isFinite(Number(g.qty)) && Number(g.qty) > 0) ? norm.qty : old.qty,
+            note: g.note != null ? String(g.note) : old.note,
+            shipFee: (g.shipFee != null && g.shipFee !== '' && isFinite(Number(g.shipFee))) ? Number(g.shipFee) : old.shipFee,
+            source: g.source || old.source,
             checkedAt: now(),
             priceHistory: changed ? (old.priceHistory || []).concat([{ at: now(), priceRaw: old.priceRaw, priceMin: old.priceMin, priceMax: old.priceMax }]).slice(-20) : (old.priceHistory || []) });
           prod.sourceGoods[idx] = merged;
@@ -16344,6 +16355,47 @@ const opHandler = (req, res) => {
         prod.sourceGoods = list;
         save('products.json', products);
         return send(200, { ok: true, id: it.id, role: it.role, primary: primaryOf(prod), backups: backupsOf(prod).map((x) => x.id) });
+      }
+      /* ★ 2026-12-19 货源车（购物车式货源记录）：跨商品列出全部已记录货源 */
+      if (p === '/api/sourcing/cart' && req.method === 'GET') {
+        const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+        const plat = String(url.searchParams.get('platform') || '').trim();
+        const out = [];
+        for (const prod of products) {
+          const gs = (prod.sourceGoods || []).map(ensureGoodShape);
+          if (!gs.length) continue;
+          for (const g of gs) {
+            if (plat && String(g.platform || '') !== plat) continue;
+            const item = Object.assign({}, g, {
+              asin: prod.asin, site: prod.site,
+              productTitle: String(prod.title || '').slice(0, 90),
+              productCurrency: prod.currency || null,
+              productPrice: prod.price != null ? prod.price : null });
+            if (q) {
+              const hay = [item.title, item.model, item.note, item.url, item.asin, item.productTitle, item.supplier].join(' ').toLowerCase();
+              if (hay.indexOf(q) < 0) continue;
+            }
+            out.push(item);
+          }
+        }
+        out.sort((a, b) => String(b.addedAt || '').localeCompare(String(a.addedAt || '')));
+        return send(200, { ok: true, total: out.length, items: out.slice(0, 2000) });
+      }
+      /* 货源车导出 CSV */
+      if (p === '/api/sourcing/cart/export' && req.method === 'GET') {
+        const esc = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+        const head = ['平台', '型号/规格', '货源标题', '价格', '起订量', '数量', '运费(¥)', '链接', '备注', '来源', '关联ASIN', '关联商品', '核价时间'];
+        const lines = [head.map(esc).join(',')];
+        for (const prod of products) {
+          for (const g of (prod.sourceGoods || []).map(ensureGoodShape)) {
+            lines.push([g.platform || '', g.model || '', g.title || '', g.priceRaw || '', g.moq || '', g.qty || '', g.shipFee == null ? '' : g.shipFee,
+              g.url || '', g.note || '', g.source || '', prod.asin || '', String(prod.title || '').slice(0, 90), g.checkedAt || g.addedAt || ''].map(esc).join(','));
+          }
+        }
+        const stamp = now().slice(0, 16).replace(/[-: ]/g, '');
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="sourcing_cart_' + stamp + '.csv"');
+        return res.end('\ufeff' + lines.join('\r\n'));
       }
       // 货源总览 (全局视图): 覆盖率 + 平台分布 + 最划算/最贵 + 久未核价
       if (p === '/api/goods/overview' && req.method === 'GET') {

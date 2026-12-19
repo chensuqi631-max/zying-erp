@@ -2388,6 +2388,7 @@ function openExternal(url, title) {      if (!url) return;
           return null;
         }).catch(function () { return null; });
       };
+      React.useEffect(function () { loadSources(); }, []);
       // 一键去某平台以图搜图: img-url 类直接跳(已带图) / cdp 类交后端自动上传
       const goImageSearch = function (site) {
         if (site.kind === 'keyword') { openExternal(site.url, site.name + ' 关键词搜'); return; }
@@ -2574,6 +2575,15 @@ function openExternal(url, title) {      if (!url) return;
         const v = e.target.value.trim();
         if (v !== (g.note || '')) patchGood(g, { note: v || null });
       };
+      /* ★ 2026-12-19 货源车：型号/规格 + 数量（加入购物车式记录） */
+      const onModelBlur = function (g, e) {
+        const v = e.target.value.trim();
+        if (v !== (g.model || '')) patchGood(g, { model: v });
+      };
+      const onQtyBlur = function (g, e) {
+        const v = Math.max(1, Math.min(9999, parseInt(e.target.value, 10) || 1));
+        if (v !== Number(g.qty || 1)) patchGood(g, { qty: v });
+      };
       const ratioCls = function (pct) { return pct <= 15 ? 'zyp-bg' : pct <= 30 ? 'zyp-bm' : 'zyp-br'; };
       // 单条货源行 (用子元素数组构建, 避免超长嵌套导致的括号错误)
       const renderGood = function (g, i) {
@@ -2587,6 +2597,9 @@ function openExternal(url, title) {      if (!url) return;
         kids.push(h('span', { style: { flex: 1, minWidth: 140, cursor: 'pointer' }, title: g.title || g.url, onClick: function () { if (g.url) openExternal(g.url, String(g.title || '货源').slice(0, 40)); } }, String(g.title || g.url || '').slice(0, 42) + (g.url ? ' ↗' : '')));
         if (g.priceRaw) kids.push(h('span', null, g.priceRaw));
         if (g.moq) kids.push(h('span', { className: 'zyp-note' }, g.moq + '件起'));
+        /* ★ 2026-12-19 货源车字段：型号/规格 + 采购数量 */
+        kids.push(h('input', { className: 'zyp-input', defaultValue: g.model || '', placeholder: '型号/规格', title: '货源型号/规格（如 A款-黑色 / 30x40cm）', style: { width: 96, padding: '0 4px' }, onBlur: function (e) { onModelBlur(g, e); }, onKeyDown: onEnterBlur }));
+        kids.push(h('input', { className: 'zyp-input', type: 'number', min: 1, defaultValue: String(g.qty != null ? g.qty : 1), title: '采购数量（购物车数量）', style: { width: 44, padding: '0 3px' }, onBlur: function (e) { onQtyBlur(g, e); }, onKeyDown: onEnterBlur }));
         kids.push(h('span', { className: 'zyp-note', title: '供应商到货代/到仓的运费, 人民币手填' }, '运费¥'));
         kids.push(h('input', { className: 'zyp-input', defaultValue: g.shipFee != null ? String(g.shipFee) : '', placeholder: '0', style: { width: 46, padding: '0 3px' }, onBlur: function (e) { onShipFeeBlur(g, e); }, onKeyDown: onEnterBlur }));
         if (r) kids.push(h('span', { className: 'zyp-badge ' + ratioCls(r.ratioPct), title: '到货成本 ¥' + r.cny + ' = 货源 ¥' + r.goodsCny + ' + 运费 ¥' + r.fee + '; ÷ 汇率 ' + (rate || '?') + ' = ' + (Math.round(r.inSell * 100) / 100) + ' ' + cur }, '占售价 ' + (Math.round(r.ratioPct * 10) / 10) + '% (¥' + r.cny + ')'));
@@ -2751,39 +2764,52 @@ h('div', { className: 'zyp-card' },
           h('div', { className: 'zyp-note', style: { marginBottom: 6 } }, '打开对应国家/地区官方商标局 (点击在浏览器新标签打开)。查到已注册商标 = 侵权风险, 请谨慎使用该品牌。'),
           h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 5 } }, offices.map(function (o, i) { return h('button', { key: i, className: 'zyp-btn', style: { fontSize: 11.5 }, onClick: function () { openExternal(o[1], o[0]); } }, o[0] + ' ↗'); }))),
         */
-// ===== 找货 / 图搜 =====
-        /* ★ 2026-11-20 详情页不显示: 找货源/图搜
-h('div', { className: 'zyp-card' },
-          h('div', { className: 'zyp-h' }, '🛍 找货源 · 以图搜图 (点一下即在浏览器新标签打开结果页, 无需手动上传/粘贴)'),
-          h('div', { className: 'zyp-note', style: { marginBottom: 6 } }, srcList ? (srcList.hasImage ? '主图: ' + String(srcList.image).slice(0, 60) + '… (可被外部抓取, 已实测)' : '⚠ 该商品无主图 → 只能用关键词搜') : '平台清单加载中…'),
-          // 图片 URL 直通图搜 (零人工)
-          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 } },
-            h('span', { className: 'zyp-note', style: { minWidth: 96 } }, '以图搜图 (直接开浏览器):'),
-            (srcList && srcList.group.imgUrl ? srcList.group.imgUrl : []).map(function (x) {
-              return h('button', { key: x.k, className: 'zyp-btn', style: { fontSize: 11.5, opacity: x.ready ? 1 : .45 }, title: x.verified + (x.note ? ' · ' + x.note : ''), onClick: function () { goImageSearch(x); } }, x.name + ' 图搜 ↗');
-            }),
-            h('button', { className: 'zyp-btn', style: { fontSize: 11.5 }, onClick: loadSources }, '⟳')),
-          // CDP 自动上传 (后端执行, 依然零人工)
-          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 } },
-            h('span', { className: 'zyp-note', style: { minWidth: 96 } }, '其他方式 (后端执行/关键词):'),
-            btn(gBusy ? '1688 找货中…' : '1688 (解析结果入库)', do1688, gBusy ? { disabled: true } : {}),
-            (srcList && srcList.group.cdp ? srcList.group.cdp : []).map(function (x) {
-              return h('button', { key: x.k, className: 'zyp-btn', style: { fontSize: 11.5 }, title: x.verified, onClick: function () { goImageSearch(x); } }, x.name + ' 自动图搜');
-            }),
-            (srcList && srcList.group.keyword ? srcList.group.keyword : []).map(function (x) {
-              return h('button', { key: x.k, className: 'zyp-btn', style: { fontSize: 11.5, opacity: .6 }, title: '该平台网页端无图搜, 只能用关键词', onClick: function () { goImageSearch(x); } }, x.name + ' (关键词) ↗');
-            })),
-          cdpOut ? h('div', { className: 'zyp-note', style: { marginBottom: 6 } },
-            cdpOut.loading ? '⏳ ' + cdpOut.site + ' 自动上传中…'
-              : cdpOut.err ? h('span', { style: { color: '#f28b8b' } }, '✗ ' + cdpOut.site + ': ' + cdpOut.err)
-                : h('span', null, '✔ ' + cdpOut.site + ' 已自动完成图搜 → ' + (cdpOut.pageUrl ? h('span', { className: 'zyp-lnk', onClick: function () { openExternal(cdpOut.pageUrl, cdpOut.site + ' 图搜结果'); } }, '打开结果页 ↗') : '') + ' (解析到 ' + (cdpOut.results || []).length + ' 条)')) : null),
-        */
-// ===== 货源记录 =====
-        /* ★ 2026-11-20 详情页不显示: 货源记录
-h('div', { className: 'zyp-card' },
-          h('div', { className: 'zyp-h' }, '📦 货源记录 (' + goods.length + ')'),
+// ===== 找货源：淘宝 / 拼多多 / 1688 一键以图搜图 + 1688 解析结果入库 =====
+        (function () {
+          const imgU = enc(mainImg);
+          const kwU = enc((p.title || '').slice(0, 60));
+          const tbUrl = mainImg ? ('https://s.taobao.com/search?tab=imageSearch&imgUrl=' + imgU + '&q=' + kwU) : ('https://s.taobao.com/search?q=' + kwU);
+          const aliUrl = mainImg ? ('https://s.1688.com/youyuan/index.htm?tab=imageSearch&imageAddress=' + imgU) : ('https://www.1688.com/offer_search/-6D6732.html?keywords=' + kwU);
+          const pddUrl = 'https://mobile.yangkeduo.com/search_result.html?search_key=' + kwU;
+          const moreImg = ((srcList && srcList.group && srcList.group.imgUrl) || []).filter(function (x) { return x.k !== '1688'; });
+          const addFrom1688 = function (it) {
+            addGood({ platform: '1688', url: it.url, title: it.title || '', priceRaw: it.priceRaw || it.price || '', img: it.img || '', source: '1688图搜' }, String(it.title || '').slice(0, 40));
+          };
+          return h('div', { className: 'zyp-card' },
+            h('div', { className: 'zyp-h' }, '🛍 找货源 · 淘宝 / 拼多多 / 1688 一键以图搜图'),
+            h('div', { className: 'zyp-note', style: { marginBottom: 6 } },
+              mainImg ? '用本商品主图去平台搜同款；点按钮在本机浏览器打开结果页（淘宝 / 1688 直接带图搜，拼多多为关键词同款）。' : '⚠ 该商品无主图，只能用关键词搜同款。'),
+            h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 } },
+              h('button', { className: 'zyp-btn', style: { background: '#ff5000', borderColor: '#ff5000', color: '#fff' }, title: tbUrl, onClick: function () { openExternal(tbUrl, '淘宝 以图搜图'); } }, '淘宝 图搜 ↗'),
+              h('button', { className: 'zyp-btn', style: { background: '#e02e24', borderColor: '#e02e24', color: '#fff' }, title: pddUrl, onClick: function () { openExternal(pddUrl, '拼多多 找同款'); } }, '拼多多 找同款 ↗'),
+              h('button', { className: 'zyp-btn', style: { background: '#ff6a00', borderColor: '#ff6a00', color: '#fff' }, title: aliUrl, onClick: function () { openExternal(aliUrl, '1688 以图搜图'); } }, '1688 图搜 ↗'),
+              btn(gBusy ? '1688 搜图中…' : '1688 图搜并解析结果', do1688, gBusy ? { disabled: true } : {})),
+            (moreImg.length ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 } },
+              h('span', { className: 'zyp-note' }, '更多平台:'),
+              moreImg.map(function (x) { return h('button', { key: x.k, className: 'zyp-btn', style: { fontSize: 11.5, opacity: x.ready ? 1 : .45 }, title: x.verified + (x.note ? ' · ' + x.note : ''), onClick: function () { goImageSearch(x); } }, x.name + ' 图搜 ↗'); }),
+              ((srcList && srcList.group && srcList.group.cdp) || []).map(function (x) { return h('button', { key: x.k, className: 'zyp-btn', style: { fontSize: 11.5 }, title: x.verified, onClick: function () { goImageSearch(x); } }, x.name + ' 自动图搜'); }),
+              ((srcList && srcList.group && srcList.group.keyword) || []).map(function (x) { return h('button', { key: x.k, className: 'zyp-btn', style: { fontSize: 11.5, opacity: .6 }, title: '该平台网页端无图搜, 只能用关键词', onClick: function () { goImageSearch(x); } }, x.name + ' (关键词) ↗'); }),
+              h('button', { className: 'zyp-btn', style: { fontSize: 11.5 }, onClick: loadSources }, '⟳')) : null),
+            cdpOut ? h('div', { className: 'zyp-note', style: { marginBottom: 6 } },
+              cdpOut.loading ? '⏳ ' + cdpOut.site + ' 自动上传中…'
+                : cdpOut.err ? h('span', { style: { color: '#f28b8b' } }, '✗ ' + cdpOut.site + ': ' + cdpOut.err)
+                  : h('span', null, '✔ ' + cdpOut.site + ' 已自动完成图搜 · 解析到 ' + (cdpOut.results || []).length + ' 条 ',
+                    cdpOut.pageUrl ? h('span', { className: 'zyp-lnk', onClick: function () { openExternal(cdpOut.pageUrl, cdpOut.site + ' 图搜结果'); } }, '打开结果页 ↗') : null)) : null,
+            (g1688 ? h('div', { style: { marginTop: 4, borderTop: '1px dashed #333', paddingTop: 6 } },
+              g1688.err ? h('div', { className: 'zyp-note', style: { color: '#f28b8b' } }, '✗ ' + g1688.err)
+                : ((g1688.items || []).map(function (it, i) {
+                  return h('div', { key: it.url || i, style: { display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0', fontSize: 12, borderBottom: '1px dashed #223', flexWrap: 'wrap' } },
+                    h('span', { style: { flex: 1, minWidth: 160 } }, (i + 1) + '. ' + String(it.title || '').slice(0, 60)),
+                    (it.priceRaw || it.price) ? h('b', null, '¥' + (it.priceRaw || it.price)) : null,
+                    h('button', { className: 'zyp-btn', title: '把这个 1688 货源加入货源车（记录型号/价格/链接）', onClick: function () { addFrom1688(it); } }, '🛒 加入货源车'),
+                    h('button', { className: 'zyp-btn', onClick: function () { openExternal(it.url, '1688 货源'); } }, '↗'));
+                }))) : null));
+        })(),
+        // ===== 货源车（购物车式货源记录）=====
+        h('div', { className: 'zyp-card' },
+          h('div', { className: 'zyp-h' }, '🛒 货源车 (' + goods.length + ')'),
           (function () {
-            if (!goods.length) return h('div', { className: 'zyp-note' }, '暂无货源记录 — 用上方「找货」图搜或粘贴链接添加。');
+            if (!goods.length) return h('div', { className: 'zyp-note' }, '货源车是空的 — 用上方「找货源」图搜，或粘贴 1688/淘宝/拼多多 货源链接加入。');
             const sorted = goods.slice().sort(function (a, b) {
               const w = function (x) { return x.role === 'primary' ? 0 : x.role === 'backup' ? 1 : 2; };
               return w(a) - w(b) || ((a.priceMin || 1e9) - (b.priceMin || 1e9));
@@ -2801,11 +2827,11 @@ h('div', { className: 'zyp-card' },
             return h('div', null, h('div', { className: 'zyp-note', style: { marginBottom: 4 } }, headerKids), sorted.map(renderGood));
           })(),
           h('div', { style: { marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
-            h('select', { className: 'zyp-input', value: gPlat, onChange: function (e) { setGPlat(e.target.value); } }, ['1688', '淘宝', '拼多多', 'Amazon', 'Alibaba', '其他'].map(function (x) { return h('option', { key: x, value: x }, x); })),
-            h('input', { className: 'zyp-input', value: gUrl, onChange: function (e) { setGUrl(e.target.value); }, placeholder: '粘贴 1688/淘宝/拼多多 商品链接…', style: { flex: 1, minWidth: 180 } }),
-            btn(fetchBusy ? '抓取中…' : '🔍 抓取并保存', fetchGood, fetchBusy ? { disabled: true } : {}),
-            btn('➕ 添加', addManual))),
-        */
+            h('select', { className: 'zyp-input', value: gPlat, onChange: function (e) { setGPlat(e.target.value); }, title: '货源平台' }, ['1688', '淘宝', '拼多多', 'Amazon', 'Alibaba', '其他'].map(function (x) { return h('option', { key: x, value: x }, x); })),
+            h('input', { className: 'zyp-input', value: gUrl, onChange: function (e) { setGUrl(e.target.value); }, placeholder: '粘贴 1688/淘宝/拼多多 货源链接', style: { flex: 1, minWidth: 180 } }),
+            btn(fetchBusy ? '抓取中…' : '🔍 抓取并加入货源车', fetchGood, fetchBusy ? { disabled: true } : {}),
+            btn('➕ 手动加入', addManual)),
+          h('div', { className: 'zyp-note', style: { marginTop: 4 } }, '每行可填「型号/规格」「数量」「备注」「运费」；「🛒 加入货源车」记录 型号·价格·链接·平台·来源；商品管理顶部「🛒 货源车」可汇总查看全部并导出 CSV。')),
 // ===== 合规 =====
         /* ★ 2026-11-20 详情页不显示: 合规检测
 comp ? h('div', { className: 'zyp-card' },
@@ -2840,12 +2866,16 @@ comp ? h('div', { className: 'zyp-card' },
       /* ★ 2026-11-15 店铺维度: 卡片可售状态按所选店铺展示（店铺来源=账号管理） */
       const [shopAbbr, setShopAbbr] = React.useState(function () { try { return localStorage.getItem('zying.products.shopAbbr') || ''; } catch (e) { return ''; } });
       const [shops, setShops] = React.useState([]);
-      React.useEffect(function () {
-        api('/api/zy/accounts', 'GET', null).then(function (r) {
+      /* ★ 2026-12-19 BG 不可用提示（智赢 Token 过期时，商品管理工具条直接显示原因，不用点了才知道） */
+      const [zyAccErr, setZyAccErr] = React.useState(null);
+      const reloadZyAccs = function () {
+        return api('/api/zy/accounts', 'GET', null).then(function (r) {
           const j = (r && r.json) || {};
           setShops((j.accounts || []).filter(function (a) { return a && a.usable !== false; }));
+          setZyAccErr(j.ok === false ? String(j.error || '智赢账号未就绪') : null);
         }).catch(function () { });
-      }, []);
+      };
+      React.useEffect(function () { reloadZyAccs(); }, []);
       /* ★ 2026-11-22 卡片按站点显示「上架状态」: 一次拉全量 {ASIN:[已上架站点…]},
        *   不能在卡片里逐站调 /api/listing/check(一页 50 卡 × 6 站点 = 300 请求)。 */
       const [listedMap, setListedMap] = React.useState({});
@@ -3383,6 +3413,22 @@ comp ? h('div', { className: 'zyp-card' },
       const clearAll = function () { setModal2({ title: '一键清空', rows: ['⚠️ 确定清空全部商品吗? 清空后可点「↩ 重置」恢复种子数据。', '再次确认: 此操作不可撤销。'], onOk: function () { api('/api/products/clear', 'POST', {}).then(function (r) { setMsg('🧹 已清空'); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
       const resetAll = function () { setModal2({ title: '重新载入商品库', rows: ['从数据库重新读取全部商品到内存（修复页面数据异常/不同步时用）。'], onOk: function () { api('/api/products/reset', 'POST', {}).then(function (r) { const j = (r && r.json) || {}; setMsg('↩ 已重新载入 ' + (j.total != null ? j.total + ' 个商品' : '商品库')); after(); }).catch(function (e) { setMsg('✗ ' + String(e && e.message || e)); }); } }); };
       const [modal2, setModal2] = React.useState(null);
+      /* ★ 2026-12-19 货源车（购物车式货源记录，跨商品汇总查看/导出） */
+      const [cartOpen, setCartOpen] = React.useState(false);
+      const [cartData, setCartData] = React.useState(null);
+      const [cartBusy, setCartBusy] = React.useState(false);
+      const loadCart = function () {
+        setCartBusy(true);
+        api('/api/sourcing/cart', 'GET', null).then(function (r) {
+          const j = (r && r.json) || {};
+          setCartData(j && Array.isArray(j.items) ? j : { items: [] });
+          setCartBusy(false);
+        }).catch(function () { setCartBusy(false); });
+      };
+      const openCart = function () { setCartOpen(true); loadCart(); };
+      const cartDel = function (it) {
+        api('/api/products/goods/delete', 'POST', { asin: it.asin, id: it.id, urlKey: it.urlKey }).then(function () { loadCart(); load(false); }).catch(function () {});
+      };
       // ===== 导出表格: 勾选列 + 真实下载 (xlsx/csv 由后端生成, 浏览器直接落盘) =====
       // (expOpen 已在上面状态区声明)
       const [expCols, setExpCols] = React.useState(function () { const m = {}; EXPORT_COLS.forEach(function (c) { m[c[0]] = !!c[2]; }); return m; });
@@ -4278,12 +4324,14 @@ comp ? h('div', { className: 'zyp-card' },
         h('button', { className: 'zyp-btn', onClick: batchDelete }, '🗑 批量删除'),
         h('button', { className: 'zyp-btn', onClick: clearAll }, '🧹 一键清空'),
         h('button', { className: 'zyp-btn', style: expOpen ? { borderColor: '#4f8cff', color: '#8ab4ff' } : undefined, onClick: function () { setExpOpen(!expOpen); } }, '📊 导出表格'),
+        h('button', { className: 'zyp-btn', onClick: openCart, title: '已记录的全部货源（购物车）：型号/规格 · 价格 · 数量 · 链接 · 备注，可导出 CSV' }, '🛒 货源车'),
         h('button', { className: 'zyp-btn', onClick: resetAll, title: '从数据库重新载入整个商品库（数据异常/不同步时用）' }, '↩ 重载库'));
       const selBar = h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, padding: '2px 2px 10px', flexWrap: 'wrap', fontSize: 13 } },
         h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }, title: '勾选/取消本页全部商品' },
           h('input', { type: 'checkbox', checked: !!allOn, ref: function (el) { if (el) el.indeterminate = someOn && !allOn; }, onChange: toggleAll }),
           '全选本页'),
         h('span', { className: 'zyp-note' }, '本页 ' + cur.length + ' 个 · 已选 ' + selArr().length + ' 个'),
+        zyAccErr ? h('span', { className: 'zyp-note', style: { color: '#e0b25c', cursor: 'pointer' }, title: '点一下重试', onClick: function () { reloadZyAccs(); } }, '⚠ BG 不可用: ' + zyAccErr + '（点此重试）') : null,
         h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, border: '1px solid #3a3a44', borderRadius: 7, padding: '1px 6px' }, title: '放大/缩小整个商品界面(工具栏/筛选/卡片/分页一起等比缩放, 与浏览器缩放同感); 也可以按住 Ctrl 在卡片区滚轮' },
           h('span', { className: 'zyp-note', style: { fontSize: 12 } }, '界面'),
           h('button', { className: 'zyp-btn', style: { padding: '0 8px', fontSize: 13 }, disabled: cardScale <= CARD_SCALE_MIN + 1e-9, onClick: function () { stepScale(-CARD_SCALE_STEP); }, title: '缩小' }, '－'),
@@ -4564,6 +4612,34 @@ comp ? h('div', { className: 'zyp-card' },
           h('button', { className: 'zyp-btn', onClick: function () { setFull(false); } }, '✕ 退出全屏 (Esc)')),
         h('div', { style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto', padding: '8px 12px 14px' } },
           h('div', { style: { zoom: String(zoom) } }, listUI)));
+      /* ★ 2026-12-19 货源车弹窗：跨商品查看已记录货源（型号/规格 · 价格 · 数量 · 链接 · 备注）+ 导出 CSV */
+      const cartEl = !cartOpen ? null : h('div', { style: { position: 'fixed', inset: 0, zIndex: 10001, background: 'rgba(0,0,0,.66)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }, onClick: function (e) { if (e.target === e.currentTarget) setCartOpen(false); } },
+        h('div', { style: { background: '#17171c', border: '1px solid #3a3a44', borderRadius: 12, width: 'min(1080px, 96vw)', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation(); } },
+          h('div', { style: { padding: '10px 14px', borderBottom: '1px solid #333', display: 'flex', alignItems: 'center', gap: 10 } },
+            h('b', null, '🛒 货源车 (' + ((cartData && cartData.total) || 0) + ')'),
+            h('span', { className: 'zyp-note' }, '已记录的全部货源：型号/规格 · 价格 · 数量 · 链接 · 备注'),
+            h('button', { className: 'zyp-btn', style: { marginLeft: 'auto' }, onClick: function () { setCartOpen(false); } }, '✕ 关闭')),
+          h('div', { style: { padding: 12, overflow: 'auto' } },
+            cartBusy ? h('div', { className: 'zyp-note' }, '加载中…')
+              : (!cartData || !(cartData.items || []).length) ? h('div', { className: 'zyp-note' }, '货源车是空的 — 在商品详情页的「找货源」区域把货源加入货源车。')
+                : h('table', { className: 'zyp-tbl', style: { width: '100%', fontSize: 12 } },
+                  h('thead', null, h('tr', null, ['平台', '型号/规格', '货源标题', '价格', '数量', '关联商品', '备注', '操作'].map(function (t) { return h('th', { key: t, style: { textAlign: 'left', padding: '4px 6px', opacity: .65 } }, t); }))),
+                  h('tbody', null, (cartData.items || []).map(function (g, i) {
+                    return h('tr', { key: (g.asin || '') + '_' + (g.id || i), style: { borderTop: '1px dashed #2a2a30' } },
+                      h('td', { style: { padding: '4px 6px' } }, g.platform || '—'),
+                      h('td', { style: { padding: '4px 6px' } }, g.model || '—'),
+                      h('td', { style: { padding: '4px 6px', maxWidth: 260, wordBreak: 'break-word' } }, g.url ? h('span', { className: 'zyp-lnk', onClick: function () { openExternal(g.url, String(g.title || '货源').slice(0, 40)); } }, String(g.title || g.url).slice(0, 60)) : String(g.title || '—').slice(0, 60)),
+                      h('td', { style: { padding: '4px 6px' } }, g.priceRaw || (g.priceMin != null ? ('¥' + g.priceMin) : '—')),
+                      h('td', { style: { padding: '4px 6px' } }, String(g.qty != null ? g.qty : 1)),
+                      h('td', { style: { padding: '4px 6px' } }, String(g.asin || '') + (g.productTitle ? ' · ' + String(g.productTitle).slice(0, 26) : '')),
+                      h('td', { style: { padding: '4px 6px' } }, g.note || '—'),
+                      h('td', { style: { padding: '4px 6px', whiteSpace: 'nowrap' } },
+                        g.url ? h('button', { className: 'zyp-btn', onClick: function () { openExternal(g.url, '货源'); } }, '↗') : null,
+                        h('button', { className: 'zyp-btn', onClick: function () { cartDel(g); } }, '✕')));
+                  })))),
+          h('div', { style: { padding: '8px 14px', borderTop: '1px solid #333', display: 'flex', gap: 8 } },
+            h('button', { className: 'zyp-btn', onClick: loadCart }, '⟳ 刷新'),
+            h('button', { className: 'zyp-btn', onClick: function () { openExternal(dlUrl('/api/sourcing/cart/export', {}), '货源车 CSV'); } }, '📊 导出 CSV'))));
       /* 非全屏: 把这一屏的所有块装进【同一个缩放容器】—— 这样 －/＋ 缩的是整块界面
        * (工具栏/筛选/全选条/卡片/分页一起), 而不只是卡片字号。 */
       const normalView = h('div', { style: { zoom: String(zvS) } },
@@ -4580,6 +4656,7 @@ comp ? h('div', { className: 'zyp-card' },
         varModalEl,                      // ★ 变体商品（卡片格式）弹层
         rankCfgModal,                    // ★ 排名数字底色配置
         cardBgModal,                     // ★ 商品卡片底色配置
+        cartEl,                          // ★ 货源车弹窗（跨商品货源记录 / 导出）
       // 详情页操作条: 卡片上不再放快捷操作(卡片只留主图 + 7 项数据 + 勾选框), 全部收进详情页
         dtl ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', padding: '8px 16px', borderBottom: '1px solid #2a2a30' } },
           h('button', { className: 'zyp-btn', onClick: function () { api('/api/products/save', 'POST', { asins: [dtl.asin], saved: !dtl.saved }).then(function () { load(); setDtl(function (d) { return Object.assign({}, d, { saved: !d.saved }); }); }).catch(function () {}); } }, dtl.saved ? '★ 已收藏' : '☆ 收藏'),

@@ -312,6 +312,24 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
     }, true);
   } catch (eBG) {}
 
+  /* ★ 2026-12-19 找货源：点「找货-淘宝/拼多多/1688」→ 交 background 以图搜图（新开平台页 + 自动填图上传） */
+  try {
+    root.addEventListener('click', function (e) {
+      var el = e.target && e.target.closest ? e.target.closest('[data-act=find-src]') : null;
+      if (!el) return;
+      e.preventDefault(); e.stopPropagation();
+      var plat = el.getAttribute('data-plat') || '1688';
+      var p2 = S.product || {};
+      var img = p2.image || p2.mainImage || '';
+      if (!img) { try { ft.textContent = '该商品无主图，无法以图搜图（可用「1688 同款」关键词链接）'; } catch (e3) {} return; }
+      try {
+        chrome.runtime.sendMessage({ type: 'IMAGE_SEARCH', platform: plat, imgUrl: img, title: p2.title || '', host: location.hostname }, function (res) {
+          try { ft.textContent = (res && res.ok) ? ('已打开 ' + plat + ' 以图搜图结果页') : ('找货失败: ' + ((res && res.error) || '未知')); } catch (e4) {}
+        });
+      } catch (e5) { try { ft.textContent = '找货失败: ' + e5.message; } catch (e6) {} }
+    }, true);
+  } catch (eFS) {}
+
   /* ★ 2026-11-23 收到 popup/background 消息 → 打开面板内置设置 */
   try {
     chrome.runtime.onMessage.addListener(function (msg) {
@@ -1644,6 +1662,10 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
       + '<a class="note" style="color:#7aa2ff" target="_blank" href="' + esc('https://www.amazon.' + (S.site === 'UK' ? 'co.uk' : S.site.toLowerCase()) + '/dp/' + S.asin) + '">商品页</a>'
       + '<a class="note" style="color:#7aa2ff" target="_blank" href="' + esc('https://www.amazon.' + (S.site === 'UK' ? 'co.uk' : S.site.toLowerCase()) + '/s?k=' + encodeURIComponent(p.brand || '')) + '">品牌页</a>'
       + '<a class="note" style="color:#7aa2ff" target="_blank" href="https://www.1688.com/offer_search/-6D6732.html?keywords=' + encodeURIComponent((p.title || '').slice(0, 30)) + '">1688 同款</a>'
+      /* ★ 2026-12-19 找货源：一键跳转淘宝 / 拼多多 / 1688 并自动以图搜图（background IMAGE_SEARCH → 页面助手自动填图） */
+      + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="taobao" title="用本商品主图去淘宝以图搜同款">找货-淘宝</a>'
+      + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="pdd" title="用本商品主图去拼多多以图搜同款">找货-拼多多</a>'
+      + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="1688" title="用本商品主图去 1688 以图搜同款">找货-1688</a>'
       + '</div>';
     html += '</div></div>';
     html += '</div>';
