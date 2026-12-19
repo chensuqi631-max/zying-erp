@@ -312,7 +312,7 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
     }, true);
   } catch (eBG) {}
 
-  /* ★ 2026-12-19 找货源：点「找货-淘宝/拼多多/1688」→ 交 background 以图搜图（新开平台页 + 自动填图上传） */
+  /* ★ 2026-12-19 找货源：淘宝/1688 用带主图 URL 直接打开「图搜结果页」（打开即已按图搜索）；拼多多网页无 URL 图搜 → background IMAGE_SEARCH 自动填图上传 */
   try {
     root.addEventListener('click', function (e) {
       var el = e.target && e.target.closest ? e.target.closest('[data-act=find-src]') : null;
@@ -321,10 +321,28 @@ fab.innerHTML = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"
       var plat = el.getAttribute('data-plat') || '1688';
       var p2 = S.product || {};
       var img = p2.image || p2.mainImage || '';
-      if (!img) { try { ft.textContent = '该商品无主图，无法以图搜图（可用「1688 同款」关键词链接）'; } catch (e3) {} return; }
+      var kw = String(p2.title || '').slice(0, 60);
+      if (plat === 'taobao') {
+        if (!img) { try { ft.textContent = '该商品无主图，无法以图搜图'; } catch (e3) {} return; }
+        window.open('https://s.taobao.com/search?tab=imageSearch&imgUrl=' + encodeURIComponent(img) + '&q=' + encodeURIComponent(kw), '_blank', 'noopener');
+        try { ft.textContent = '已打开淘宝以图搜图结果页'; } catch (e3) {}
+        return;
+      }
+      if (plat === '1688') {
+        if (!img) { try { ft.textContent = '该商品无主图，无法以图搜图'; } catch (e3) {} return; }
+        window.open('https://s.1688.com/youyuan/index.htm?tab=imageSearch&imageAddress=' + encodeURIComponent(img), '_blank', 'noopener');
+        try { ft.textContent = '已打开 1688 以图搜图结果页'; } catch (e3) {}
+        return;
+      }
+      /* 拼多多：网页端没有 URL 图搜 → 没主图就关键词搜，有主图走 background + 页面助手自动上传 */
+      if (!img) {
+        window.open('https://mobile.yangkeduo.com/search_result.html?search_key=' + encodeURIComponent(kw), '_blank', 'noopener');
+        try { ft.textContent = '无主图：已用关键词打开拼多多'; } catch (e3) {}
+        return;
+      }
       try {
-        chrome.runtime.sendMessage({ type: 'IMAGE_SEARCH', platform: plat, imgUrl: img, title: p2.title || '', host: location.hostname }, function (res) {
-          try { ft.textContent = (res && res.ok) ? ('已打开 ' + plat + ' 以图搜图结果页') : ('找货失败: ' + ((res && res.error) || '未知')); } catch (e4) {}
+        chrome.runtime.sendMessage({ type: 'IMAGE_SEARCH', platform: 'pdd', imgUrl: img, title: kw, host: location.hostname }, function (res) {
+          try { ft.textContent = (res && res.ok) ? '已打开拼多多并自动以图搜图' : ('找货失败: ' + ((res && res.error) || '未知')); } catch (e4) {}
         });
       } catch (e5) { try { ft.textContent = '找货失败: ' + e5.message; } catch (e6) {} }
     }, true);
@@ -1661,8 +1679,7 @@ fab.addEventListener('click', function () { S.collapsed = false; wrap.classList.
     html += '<div class="row" style="gap:6px;margin-top:4px">'
       + '<a class="note" style="color:#7aa2ff" target="_blank" href="' + esc('https://www.amazon.' + (S.site === 'UK' ? 'co.uk' : S.site.toLowerCase()) + '/dp/' + S.asin) + '">商品页</a>'
       + '<a class="note" style="color:#7aa2ff" target="_blank" href="' + esc('https://www.amazon.' + (S.site === 'UK' ? 'co.uk' : S.site.toLowerCase()) + '/s?k=' + encodeURIComponent(p.brand || '')) + '">品牌页</a>'
-      + '<a class="note" style="color:#7aa2ff" target="_blank" href="https://www.1688.com/offer_search/-6D6732.html?keywords=' + encodeURIComponent((p.title || '').slice(0, 30)) + '">1688 同款</a>'
-      /* ★ 2026-12-19 找货源：一键跳转淘宝 / 拼多多 / 1688 并自动以图搜图（background IMAGE_SEARCH → 页面助手自动填图） */
+      /* ★ 2026-12-19 找货源：一键跳转淘宝 / 拼多多 / 1688 并自动以图搜图（淘宝/1688 直接带图 URL 打开图搜结果页；拼多多走 background 自动填图上传） */
       + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="taobao" title="用本商品主图去淘宝以图搜同款">找货-淘宝</a>'
       + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="pdd" title="用本商品主图去拼多多以图搜同款">找货-拼多多</a>'
       + '<a class="note" style="color:#ff9a4d;cursor:pointer" data-act="find-src" data-plat="1688" title="用本商品主图去 1688 以图搜同款">找货-1688</a>'

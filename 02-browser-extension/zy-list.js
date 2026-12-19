@@ -335,9 +335,12 @@
     });
     el.querySelectorAll('a[data-img-search]').forEach(function (lnk) {
       lnk.addEventListener('click', function (ev) {
-        if (!meta.img) return;
-        ev.preventDefault(); ev.stopPropagation();
         var plat = lnk.getAttribute('data-img-search');
+        if (!meta.img) return;
+        /* ★ 2026-12-19 淘宝/1688/Amazon 的 href 已是带主图 URL → 直接打开图搜结果页（打开即已按图搜索）；
+           拼多多网页无 URL 图搜 → 走 background IMAGE_SEARCH 自动填图上传 */
+        if (plat !== 'pdd') return;
+        ev.preventDefault(); ev.stopPropagation();
         var oldTxt = lnk.textContent;
         lnk.textContent = '搜图中…';
         send('IMAGE_SEARCH', { platform: plat, imgUrl: meta.img, title: meta.title, host: location.hostname }, function () {
